@@ -11,6 +11,10 @@ import copy
 import json
 import logging
 import os
+import threading
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from app.services.fs_utils import atomic_write_text
@@ -21,6 +25,8 @@ logger = logging.getLogger(__name__)
 # 实时行情每轮的 webhook/邮件判定会多次读 secrets, 避免每次全文件读+JSON 解析。
 _cache: dict | None = None
 _cache_sig: tuple[int, int] | None = None
+_lock = threading.RLock()
+_ai_scope: ContextVar[dict | None] = ContextVar("ai_config_scope", default=None)
 
 
 def _path() -> Path:
@@ -42,6 +48,11 @@ def file_path() -> Path:
 
 def load() -> dict:
     """读取 secrets.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。"""
+    with _lock:
+        return _load()
+
+
+def _load() -> dict:
     global _cache, _cache_sig
     p = _path()
     try:
@@ -64,30 +75,61 @@ def load() -> dict:
 
 def save(updates: dict) -> dict:
     """合并写入(不会清掉未提及的字段)。返回新内容。"""
-    current = load()
-    current.update({k: v for k, v in updates.items() if v is not None})
-    p = _path()
-    atomic_write_text(
-        p, json.dumps(current, indent=2, ensure_ascii=False), mode=0o600,
-    )
-    return current
+    return update(lambda current: current.update({k: v for k, v in updates.items() if v is not None}))
+
+
+def update(transform: Callable[[dict], None]) -> dict:
+    """Apply one read-modify-write transaction with the other local settings writers."""
+    global _cache, _cache_sig
+    with _lock:
+        current = load()
+        transform(current)
+        atomic_write_text(
+            _path(), json.dumps(current, indent=2, ensure_ascii=False), mode=0o600,
+        )
+        _cache = _cache_sig = None
+        return current
 
 
 def clear(*keys: str) -> dict:
     """清掉指定字段(留空清全部)。"""
-    p = _path()
-    if not p.exists():
-        return {}
-    if not keys:
-        p.unlink()
-        return {}
-    current = load()
-    for k in keys:
-        current.pop(k, None)
-    atomic_write_text(
-        p, json.dumps(current, indent=2, ensure_ascii=False), mode=0o600,
-    )
-    return current
+    global _cache, _cache_sig
+    with _lock:
+        p = _path()
+        if not p.exists():
+            return {}
+        if not keys:
+            p.unlink()
+            _cache = _cache_sig = None
+            return {}
+
+        def remove(current: dict) -> None:
+            for key in keys:
+                current.pop(key, None)
+
+        return update(remove)
+
+
+@contextmanager
+def ai_config_scope():
+    """Hold a lazy AI settings snapshot for a request or background model call."""
+    if _ai_scope.get() is not None:
+        yield
+        return
+    token = _ai_scope.set({})
+    try:
+        yield
+    finally:
+        _ai_scope.reset(token)
+
+
+def load_ai_config() -> dict:
+    scope = _ai_scope.get()
+    if scope is None:
+        return load()
+    if "values" not in scope:
+        scope["values"] = load()
+    return scope["values"]
 
 
 def get_tickflow_key() -> str:
@@ -101,17 +143,18 @@ def get_tickflow_key() -> str:
 
 def get_ai_key() -> str:
     """取当前 AI Key:secrets.json 优先,否则 .env。"""
-    val = load().get("ai_api_key")
-    if val:
-        return val
+    values = load_ai_config()
+    if values.get("ai_api_key") or ("ai_profile_active" in values and "ai_api_key" in values):
+        return str(values["ai_api_key"] or "")
     from app.config import settings
     return settings.ai_api_key or ""
 
 
 def get_ai_config(key: str, default: str = "") -> str:
     """取 AI 配置项:secrets.json 优先,否则 config。"""
-    val = load().get(key)
-    if val:
+    values = load_ai_config()
+    val = values.get(key)
+    if val or ("ai_profile_active" in values and key in values and isinstance(val, str)):
         return val
     from app.config import settings
     return getattr(settings, key, default) or default
@@ -119,7 +162,7 @@ def get_ai_config(key: str, default: str = "") -> str:
 
 def get_ai_config_int(key: str, default: int) -> int:
     """取 AI 数值配置项 (如 ai_max_output_tokens): secrets.json 优先,否则 config。"""
-    val = load().get(key)
+    val = load_ai_config().get(key)
     if val is not None:
         try:
             return int(val)

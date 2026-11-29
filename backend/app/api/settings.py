@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app import secrets_store
 from app.api.auth import require_management
 from app.data_providers.custom.config import MAX_TIMEOUT
+from app.services import ai_profiles
 from app.services.preferences import STOCK_PREVIEW_DAILY_BARS_MAX
 from app.services.stock_info_bar import StockInfoBarLayout
 from app.tickflow import client as tf_client
@@ -282,6 +283,11 @@ class AiTestIn(BaseModel):
     api_key: str | None = None      # 留空回退已保存 Key (改模型/协议不必重输)
     model: str = ""
     protocol: str = ""
+    profile_id: str | None = None
+
+
+class AiProfileIn(AiSettingsIn):
+    name: str = Field(min_length=1, max_length=48)
 
 
 @router.post("/ai/test")
@@ -300,9 +306,14 @@ async def test_ai_settings(req: AiTestIn) -> dict:
     )
 
     provider = req.provider or "openai_compat"
-    api_key = (req.api_key or "").strip() or (secrets_store.get_ai_key() or "")
+    api_key = (req.api_key or "").strip()
     protocol = req.protocol if req.protocol == RESPONSES_PROTOCOL else ""
     try:
+        if not api_key and provider != "codex_cli":
+            if req.profile_id is None and not secrets_store.load().get("ai_profile_active"):
+                api_key = secrets_store.get_ai_key()
+            else:
+                api_key = ai_profiles.profile_key(req.profile_id, req.base_url)
         text = await probe_ai_config(
             provider=provider,
             api_key=api_key,
@@ -318,14 +329,111 @@ async def test_ai_settings(req: AiTestIn) -> dict:
     return {"ok": True, "model": req.model.strip() or provider, "response": text[:80]}
 
 
-@router.post("/ai")
-def save_ai_settings(req: AiSettingsIn) -> dict:
-    """保存 AI 配置（全部持久化到 secrets.json）"""
-    from app.config import settings
+def _ai_updates(req: AiSettingsIn, *, named: bool = False) -> dict:
     from app.services.ai_provider import (
         CHAT_COMPLETIONS_PROTOCOL,
+        CODEX_CLI_PROVIDER,
+        OPENAI_COMPAT_PROVIDER,
         OPENAI_PROVIDER,
         RESPONSES_PROTOCOL,
+        normalize_codex_command,
+        normalize_codex_model,
+        normalize_codex_reasoning_effort,
+    )
+
+    updates: dict = {}
+    fields = req.model_fields_set
+    if req.provider and (not named or "provider" in fields):
+        if req.provider not in {OPENAI_COMPAT_PROVIDER, OPENAI_PROVIDER, CODEX_CLI_PROVIDER}:
+            raise HTTPException(status_code=400, detail="不支持的 AI 服务类型")
+        updates["ai_provider"] = req.provider
+    if req.provider == CODEX_CLI_PROVIDER:
+        try:
+            if not named or "model" in fields:
+                updates["ai_codex_model"] = normalize_codex_model(req.model)
+            if not named or "codex_command" in fields:
+                updates["ai_codex_command"] = normalize_codex_command(req.codex_command)
+            if not named or "codex_reasoning_effort" in fields:
+                updates["ai_codex_reasoning_effort"] = normalize_codex_reasoning_effort(req.codex_reasoning_effort)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        if req.base_url or (named and "base_url" in fields):
+            updates["ai_base_url"] = req.base_url.strip()
+        if req.protocol:
+            # 协议仅对 openai/openai_compat 有意义; 非法值 fail-loud, 避免静默落错协议。
+            if req.protocol not in (CHAT_COMPLETIONS_PROTOCOL, RESPONSES_PROTOCOL):
+                raise HTTPException(status_code=400, detail=f"不支持的协议: {req.protocol}")
+            updates["ai_protocol"] = req.protocol
+        if req.api_key is not None:
+            updates["ai_api_key"] = req.api_key.strip()
+        if req.model or (named and "model" in fields):
+            updates["ai_model"] = req.model.strip()
+        if req.provider == OPENAI_PROVIDER and (not named or "reasoning_effort" in fields):
+            updates["ai_reasoning_effort"] = req.reasoning_effort.strip()
+    if not named or "user_agent" in fields:
+        updates["ai_user_agent"] = req.user_agent
+
+    # 输出上限 / 输入上下文窗口 (数值配置, 缺省保持原值)
+    if req.max_output_tokens is not None:
+        if req.max_output_tokens <= 0:
+            raise HTTPException(status_code=400, detail="输出上限必须为正整数")
+        updates["ai_max_output_tokens"] = req.max_output_tokens
+    if req.context_window is not None:
+        if req.context_window <= 0:
+            raise HTTPException(status_code=400, detail="上下文窗口必须为正整数")
+        updates["ai_context_window"] = req.context_window
+    if req.round_checkpoint is not None:
+        # 0=关闭检查点(不询问), 正值须 ≥5 防误填 1/2 造成每轮都弹卡
+        if req.round_checkpoint != 0 and req.round_checkpoint < 5:
+            raise HTTPException(status_code=400, detail="轮次检查点须为 0(不检查)或不小于 5 的整数")
+        updates["ai_round_checkpoint"] = req.round_checkpoint
+    return updates
+
+
+@router.get("/ai/profiles", dependencies=_MANAGE)
+def get_ai_profiles() -> dict:
+    return ai_profiles.list_profiles()
+
+
+def _profile_response(operation, *args) -> dict:
+    try:
+        return operation(*args)
+    except ai_profiles.ProfileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/ai/profiles", dependencies=_MANAGE)
+def create_ai_profile(req: AiProfileIn) -> dict:
+    return _profile_response(ai_profiles.save_profile, req.name, _ai_updates(req, named=True))
+
+
+@router.put("/ai/profiles/{profile_id}", dependencies=_MANAGE)
+def edit_ai_profile(profile_id: str, req: AiProfileIn) -> dict:
+    return _profile_response(ai_profiles.save_profile, req.name, _ai_updates(req, named=True), profile_id)
+
+
+@router.post("/ai/profiles/{profile_id}/activate", dependencies=_MANAGE)
+def activate_ai_profile(profile_id: str) -> dict:
+    return _profile_response(ai_profiles.activate, profile_id)
+
+
+@router.post("/ai/profiles/{profile_id}/primary", dependencies=_MANAGE)
+def set_primary_ai_profile(profile_id: str) -> dict:
+    return _profile_response(ai_profiles.make_primary, profile_id)
+
+
+@router.delete("/ai/profiles/{profile_id}", dependencies=_MANAGE)
+def remove_ai_profile(profile_id: str) -> dict:
+    return _profile_response(ai_profiles.remove, profile_id)
+
+
+@router.post("/ai")
+def save_ai_settings(req: AiSettingsIn) -> dict:
+    """Preserve the legacy save endpoint for the current active configuration."""
+    from app.services.ai_provider import (
         ai_configured,
         current_ai_context_window,
         current_ai_max_output_tokens,
@@ -338,71 +446,12 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         current_codex_reasoning_effort,
         current_openai_model,
         current_openai_reasoning_effort,
-        normalize_codex_command,
-        normalize_codex_model,
-        normalize_codex_reasoning_effort,
     )
 
-    updates: dict = {}
-    if req.provider:
-        updates["ai_provider"] = req.provider
-        settings.ai_provider = req.provider
-    if req.provider == "codex_cli":
-        updates["ai_codex_model"] = normalize_codex_model(req.model)
-        try:
-            codex_command = normalize_codex_command(req.codex_command)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        codex_reasoning_effort = normalize_codex_reasoning_effort(req.codex_reasoning_effort)
-        updates["ai_codex_command"] = codex_command
-        updates["ai_codex_reasoning_effort"] = codex_reasoning_effort
-        settings.ai_codex_command = codex_command
-        settings.ai_codex_reasoning_effort = codex_reasoning_effort
-    else:
-        if req.base_url:
-            updates["ai_base_url"] = req.base_url
-            settings.ai_base_url = req.base_url
-        if req.protocol:
-            # 协议仅对 openai/openai_compat 有意义; 非法值 fail-loud, 避免静默落错协议。
-            if req.protocol not in (CHAT_COMPLETIONS_PROTOCOL, RESPONSES_PROTOCOL):
-                raise HTTPException(status_code=400, detail=f"不支持的协议: {req.protocol}")
-            updates["ai_protocol"] = req.protocol
-            settings.ai_protocol = req.protocol
-        if req.api_key is not None:
-            if req.api_key:
-                updates["ai_api_key"] = req.api_key
-                settings.ai_api_key = req.api_key
-            else:
-                secrets_store.clear("ai_api_key")
-                settings.ai_api_key = ""
-        if req.model:
-            updates["ai_model"] = req.model
-            settings.ai_model = req.model
-        if req.provider == OPENAI_PROVIDER:
-            updates["ai_reasoning_effort"] = req.reasoning_effort.strip()
-    # user_agent 允许清空(回到默认浏览器 UA),故无条件持久化
-    updates["ai_user_agent"] = req.user_agent
-    settings.ai_user_agent = req.user_agent
-
-    # 输出上限 / 输入上下文窗口 (数值配置, 缺省保持原值)
-    if req.max_output_tokens is not None:
-        if req.max_output_tokens <= 0:
-            raise HTTPException(status_code=400, detail="输出上限必须为正整数")
-        updates["ai_max_output_tokens"] = req.max_output_tokens
-        settings.ai_max_output_tokens = req.max_output_tokens
-    if req.context_window is not None:
-        if req.context_window <= 0:
-            raise HTTPException(status_code=400, detail="上下文窗口必须为正整数")
-        updates["ai_context_window"] = req.context_window
-        settings.ai_context_window = req.context_window
-    if req.round_checkpoint is not None:
-        # 0=关闭检查点(不询问), 正值须 ≥5 防误填 1/2 造成每轮都弹卡
-        if req.round_checkpoint != 0 and req.round_checkpoint < 5:
-            raise HTTPException(status_code=400, detail="轮次检查点须为 0(不检查)或不小于 5 的整数")
-        updates["ai_round_checkpoint"] = req.round_checkpoint
-        settings.ai_round_checkpoint = req.round_checkpoint
-
-    if updates:
+    updates = _ai_updates(req)
+    if updates and (secrets_store.load().get("ai_profile_active") or updates.get("ai_api_key") == ""):
+        _profile_response(ai_profiles.patch_active, updates)
+    elif updates:
         secrets_store.save(updates)
 
     provider = current_ai_provider()
@@ -425,34 +474,8 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
 
 @router.delete("/ai")
 def clear_ai_settings() -> dict:
-    """一键清空 AI 配置(provider / base_url / api_key / model)。
-
-    保留 ai_user_agent —— 自定义请求头与凭证解耦,清空凭证不影响绕过 CDN 拦截的设置。
-    """
-    from app.config import settings
-
-    secrets_store.clear(
-        "ai_provider",
-        "ai_base_url",
-        "ai_api_key",
-        "ai_model",
-        "ai_reasoning_effort",
-        "ai_codex_model",
-        "ai_codex_command",
-        "ai_codex_reasoning_effort",
-    )
-    secrets_store.clear("ai_provider", "ai_protocol", "ai_base_url", "ai_api_key", "ai_model", "ai_codex_command", "ai_codex_reasoning_effort", "ai_max_output_tokens", "ai_context_window")
-    # 同步重置运行时内存(provider 回默认值,其余置空)
-    settings.ai_provider = "openai_compat"
-    settings.ai_protocol = "chat_completions"
-    settings.ai_base_url = ""
-    settings.ai_api_key = ""
-    settings.ai_model = ""
-    settings.ai_codex_command = "codex"
-    settings.ai_codex_reasoning_effort = ""
-    settings.ai_max_output_tokens = 16384
-    settings.ai_context_window = 128000
-
+    """Clear only the active configuration, preserving saved backups."""
+    ai_profiles.reset_active()
     return {"ok": True}
 
 

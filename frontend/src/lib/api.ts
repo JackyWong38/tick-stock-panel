@@ -2171,6 +2171,30 @@ export interface SponsorModelItem {
   current_discount_rate?: number | null
 }
 
+export interface AiProfile {
+  id: string
+  name: string
+  provider: string
+  base_url: string
+  model: string
+  protocol: string
+  reasoning_effort: string
+  codex_command: string
+  codex_reasoning_effort: string
+  user_agent: string
+  max_output_tokens: number | null
+  context_window: number | null
+  round_checkpoint: number | null
+  has_api_key: boolean
+  api_key_masked: string
+}
+
+export interface AiProfilesState {
+  active_id: string
+  primary_id: string
+  profiles: AiProfile[]
+}
+
 export interface SettingsState {
   mode: 'none' | 'free' | 'api_key'
   tickflow_api_key_masked: string
@@ -2902,6 +2926,21 @@ export interface LabReport {
 }
 
 // ===== API surface =====
+export interface AiSettingsPayload {
+  provider?: string
+  base_url?: string
+  api_key?: string
+  model?: string
+  protocol?: string
+  reasoning_effort?: string
+  codex_command?: string
+  codex_reasoning_effort?: string
+  user_agent?: string
+  max_output_tokens?: number
+  context_window?: number
+  round_checkpoint?: number
+}
+
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
@@ -2971,6 +3010,17 @@ export const api = {
     }),
 
   settings: () => request<SettingsState>('/api/settings'),
+  aiProfiles: () => request<AiProfilesState>('/api/settings/ai/profiles'),
+  createAiProfile: (profile: { name: string } & AiSettingsPayload) =>
+    request<AiProfilesState>('/api/settings/ai/profiles', { method: 'POST', body: JSON.stringify(profile) }),
+  updateAiProfile: (id: string, profile: { name: string } & AiSettingsPayload) =>
+    request<AiProfilesState>(`/api/settings/ai/profiles/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(profile) }),
+  activateAiProfile: (id: string) =>
+    request<AiProfilesState>(`/api/settings/ai/profiles/${encodeURIComponent(id)}/activate`, { method: 'POST' }),
+  setPrimaryAiProfile: (id: string) =>
+    request<AiProfilesState>(`/api/settings/ai/profiles/${encodeURIComponent(id)}/primary`, { method: 'POST' }),
+  deleteAiProfile: (id: string) =>
+    request<AiProfilesState>(`/api/settings/ai/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   saveTickflowKey: (api_key: string) =>
     request<SaveTickflowKeyResult>('/api/settings/tickflow-key', {
       method: 'POST',
@@ -2986,7 +3036,7 @@ export const api = {
     ),
 
   /** 保存 AI 配置 */
-  saveAiSettings: (ai: { provider?: string; base_url?: string; api_key?: string; model?: string; protocol?: string; reasoning_effort?: string; codex_command?: string; codex_reasoning_effort?: string; user_agent?: string; max_output_tokens?: number; context_window?: number; round_checkpoint?: number }) =>
+  saveAiSettings: (ai: AiSettingsPayload) =>
     request<{ ok: boolean; ai_provider?: string; ai_protocol?: string; ai_model?: string; ai_openai_model?: string; ai_reasoning_effort?: string; ai_codex_model?: string; ai_codex_command?: string; ai_codex_reasoning_effort?: string; ai_configured?: boolean; ai_max_output_tokens?: number; ai_context_window?: number; ai_round_checkpoint?: number }>('/api/settings/ai', {
       method: 'POST',
       body: JSON.stringify(ai),
@@ -2998,7 +3048,7 @@ export const api = {
 
   /** 草稿连通性测试 — 只验证当前表单值, 不保存任何配置 */
   testAiSettings: async (
-    ai: { provider?: string; base_url?: string; api_key?: string; model?: string; protocol?: string },
+    ai: { provider?: string; base_url?: string; api_key?: string; model?: string; protocol?: string; profile_id?: string },
     opts?: { timeoutMs?: number },
   ) => {
     const invalidResponse = 'AI 连接测试未收到有效的后端响应。请确认前后端版本一致，重启 TSP 后刷新页面，并检查代理是否将 /api 请求转发到 TSP 后端。'

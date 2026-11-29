@@ -17,6 +17,7 @@ import tomllib
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 from types import TracebackType
 from urllib.parse import urlsplit, urlunsplit
@@ -165,7 +166,7 @@ def current_openai_model() -> str:
 
 
 def current_codex_model() -> str:
-    stored = secrets_store.load()
+    stored = secrets_store.load_ai_config()
     model = stored.get("ai_codex_model")
     # 旧版本的两种 provider 共用 ai_model。仅在旧配置仍启用 Codex 时回退读取,
     # 避免把正常的 OpenAI-compatible 模型误当作 Codex 模型。
@@ -208,7 +209,7 @@ def prepare_tool_messages(messages: Sequence[dict], *, model: str, base_url: str
 
 
 def current_openai_reasoning_effort() -> str:
-    stored = secrets_store.load()
+    stored = secrets_store.load_ai_config()
     if "ai_reasoning_effort" not in stored:
         return OPENAI_DEFAULT_REASONING_EFFORT
     return str(stored.get("ai_reasoning_effort") or "").strip()
@@ -408,6 +409,16 @@ def ai_configured(provider: str | None = None) -> bool:
     return bool(secrets_store.get_ai_key())
 
 
+def _with_ai_config(function):
+    @wraps(function)
+    async def scoped(*args, **kwargs):
+        with secrets_store.ai_config_scope():
+            return await function(*args, **kwargs)
+
+    return scoped
+
+
+@_with_ai_config
 async def generate_ai_text(
     messages: Sequence[Message],
     *,
@@ -443,6 +454,7 @@ async def generate_ai_text(
     )
 
 
+@_with_ai_config
 async def generate_ai_text_with_tools(
     messages: Sequence[dict],
     tools: Sequence[dict],

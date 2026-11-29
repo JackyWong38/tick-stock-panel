@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from app import __version__
+from app import __version__, secrets_store
 from app.api import (
     abnormal,
     alerts,
@@ -654,6 +654,12 @@ async def workload_middleware(request: Request, call_next):
         return await call_next(request)
     finally:
         workload.record(f"http.{group}", "request", elapsed_s=time.perf_counter() - started)
+
+
+@app.middleware("http")
+async def ai_configuration_middleware(request: Request, call_next):
+    with secrets_store.ai_config_scope():
+        return await call_next(request)
 
 
 @app.middleware("http")
