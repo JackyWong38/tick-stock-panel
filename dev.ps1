@@ -21,7 +21,9 @@ param(
     [switch]$Force,
     # 不启用 uvicorn --reload。内测/长时间运行时建议开启: 改文件不再触发
     # 进程重启, 也就不会反复做 1GB+ 的 enriched 全量预热。
-    [switch]$NoReload
+    [switch]$NoReload,
+    [switch]$Local,
+    [switch]$Stop
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,6 +32,59 @@ $Root        = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BackendDir  = Join-Path $Root 'backend'
 $FrontendDir = Join-Path $Root 'frontend'
 $EnvFile     = Join-Path $Root '.env'
+
+function Get-LocalStopEvent {
+    $signal = $null
+    if ([Threading.EventWaitHandle]::TryOpenExisting($LocalStopEventName, [ref]$signal)) {
+        return $signal
+    }
+}
+
+if ($Local -or $Stop) {
+    # Scope the stop signal to this checkout, even when multiple projects use the same ports.
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $pathBytes = [Text.Encoding]::UTF8.GetBytes($Root.ToUpperInvariant())
+        $pathHash = [BitConverter]::ToString($sha256.ComputeHash($pathBytes)).Replace('-', '')
+    } finally {
+        $sha256.Dispose()
+    }
+    $LocalStopEventName = "Local\TSP-Dev-$pathHash"
+
+    $runningSession = Get-LocalStopEvent
+    if ($Stop) {
+        if (-not $runningSession) {
+            Write-Host 'No local TSP session is running.'
+            return
+        }
+        try {
+            [void]$runningSession.Set()
+        } finally {
+            $runningSession.Dispose()
+        }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($timer.Elapsed.TotalSeconds -lt 15) {
+            $runningSession = Get-LocalStopEvent
+            if (-not $runningSession) {
+                Write-Host 'Local TSP services stopped.'
+                return
+            }
+            try {
+                # A new session may already have started after the old one stopped.
+                if (-not $runningSession.WaitOne(0)) { return }
+            } finally {
+                $runningSession.Dispose()
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        throw 'Timed out waiting for local TSP services to stop. Check the launcher window.'
+    }
+    if ($runningSession) {
+        $runningSession.Dispose()
+        Write-Host 'A local TSP session is already running.'
+        return
+    }
+}
 
 # Read only launcher-owned keys. Do not execute .env as PowerShell code.
 function Read-DotEnvValue($Path, $Name) {
@@ -52,7 +107,7 @@ function Read-DotEnvValue($Path, $Name) {
 
 $DotEnvHost = Read-DotEnvValue $EnvFile 'HOST'
 $DotEnvPort = Read-DotEnvValue $EnvFile 'PORT'
-$BindAddress = if ($env:HOST) { $env:HOST } elseif ($DotEnvHost) { $DotEnvHost } else { '0.0.0.0' }
+$BindAddress = if ($Local) { '127.0.0.1' } elseif ($env:HOST) { $env:HOST } elseif ($DotEnvHost) { $DotEnvHost } else { '0.0.0.0' }
 $DisplayHost = if ($BindAddress -in @('0.0.0.0', '::')) { 'localhost' } else { $BindAddress }
 
 # Port precedence: CLI arg > BACKEND_PORT env > PORT env > .env PORT > default
@@ -63,6 +118,9 @@ if ($BackendPort -le 0) {
     else                   { $BackendPort = 3018 }
 }
 if ($FrontendPort -le 0) { $FrontendPort = if ($env:FRONTEND_PORT) { [int]$env:FRONTEND_PORT } else { 3011 } }
+if ($Local -and $BackendPort -eq $FrontendPort) {
+    throw 'The backend and frontend must use different ports.'
+}
 
 # 单实例守卫: 重复运行 dev.ps1 会各自拉起一套后端, 每个实例常驻 1GB+;
 # 靠端口检测杀不干净 (--reload 的父进程持有 socket 并会重生子进程), 因此改为
@@ -139,6 +197,10 @@ function Free-Port($name, $port) {
         # via SO_REUSEADDR — no point waiting, just proceed.
         Log-Warn "port ${port} (${name}) - zombie socket (processes gone), starting anyway"
         return
+    }
+
+    if ($Local) {
+        throw "Port $port ($name) is already in use by PID $($alive -join ', ')."
     }
 
     Log-Warn "port $port ($name) is in use, killing PID: $($alive -join ', ')"
@@ -241,11 +303,6 @@ $BackendOutLog  = Join-Path $LogDir 'backend.out.log'
 $BackendErrLog  = Join-Path $LogDir 'backend.err.log'
 $FrontendOutLog = Join-Path $LogDir 'frontend.out.log'
 $FrontendErrLog = Join-Path $LogDir 'frontend.err.log'
-
-# 每次启动重置本会话日志 (后端自身的 data\logs\backend.log 已有轮转, 这里只放转发副本)
-foreach ($f in @($BackendOutLog, $BackendErrLog, $FrontendOutLog, $FrontendErrLog)) {
-    Remove-Item $f -Force -ErrorAction SilentlyContinue
-}
 
 $env:PYTHONUNBUFFERED = '1'
 # Start-Process 的 -ArgumentList 按空格拼接, 含空格的路径必须自带引号
@@ -357,8 +414,25 @@ function Read-NewLogLines($path, $prefix, $color) {
 # ===== 8. Launch + main loop =====
 # 启动与主循环同处一个 try/finally: 任一 Start-Process 失败或 Ctrl-C 都会走
 # Cleanup-All, 不留下半套进程。
-$prevCtrlC = [Console]::TreatControlCAsInput
+$readConsole = -not [Console]::IsInputRedirected
+$prevCtrlC = if ($readConsole) { [Console]::TreatControlCAsInput }
+$shutdownSignal = $null
+if ($Local) {
+    $newSession = $false
+    $shutdownSignal = [Threading.EventWaitHandle]::new(
+        $false, [Threading.EventResetMode]::ManualReset, $LocalStopEventName, [ref]$newSession)
+    if (-not $newSession) {
+        $shutdownSignal.Dispose()
+        Write-Host 'A local TSP session is already running.'
+        return
+    }
+}
+
 try {
+    # 每次启动重置本会话日志，后端自身的 backend.log 由应用轮转。
+    foreach ($f in @($BackendOutLog, $BackendErrLog, $FrontendOutLog, $FrontendErrLog)) {
+        Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    }
     $backendProc = Start-Process `
         -FilePath (Join-Path $BackendDir '.venv\Scripts\python.exe') `
         -ArgumentList $BackendArgs `
@@ -371,6 +445,7 @@ try {
     # 整条命令作为一个参数交给 cmd 解析, 避免 Start-Process 自行拼接时加错引号。
     $cmdExe = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
     $frontendCmd = '"{0}" dev --host {1} --port {2}' -f $pnpmExe, $BindAddress, $FrontendPort
+    if ($Local) { $frontendCmd += ' --strictPort' }
     $frontendProc = Start-Process `
         -FilePath $cmdExe `
         -ArgumentList @('/c', $frontendCmd) `
@@ -380,10 +455,11 @@ try {
         -NoNewWindow -PassThru
 
     # Treat Ctrl-C as input so try/finally is guaranteed to run.
-    [Console]::TreatControlCAsInput = $true
+    if ($readConsole) { [Console]::TreatControlCAsInput = $true }
 
     while ($true) {
-        if ([Console]::KeyAvailable) {
+        if ($shutdownSignal -and $shutdownSignal.WaitOne(0)) { break }
+        if ($readConsole -and [Console]::KeyAvailable) {
             $key = [Console]::ReadKey($true)
             if (($key.Modifiers -band [ConsoleModifiers]::Control) -and $key.Key -eq 'C') {
                 break
@@ -396,6 +472,7 @@ try {
         Read-NewLogLines $FrontendErrLog '[frontend] ' Green
 
         if ($backendProc.HasExited -or $frontendProc.HasExited) {
+            if ($Local) { throw "A TSP service exited. See the logs in $LogDir." }
             Log-Warn 'one of the processes exited; closing the other...'
             break
         }
@@ -404,6 +481,11 @@ try {
     }
 }
 finally {
-    [Console]::TreatControlCAsInput = $prevCtrlC
-    Cleanup-All
+    try {
+        if ($readConsole) { [Console]::TreatControlCAsInput = $prevCtrlC }
+    } finally {
+        try { Cleanup-All } finally {
+            if ($shutdownSignal) { $shutdownSignal.Dispose() }
+        }
+    }
 }
