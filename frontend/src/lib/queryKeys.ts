@@ -162,10 +162,11 @@ export const QK = {
                              ['kline-minute', symbol, date] as const,
   klineMinuteRange:     (symbol: string, days: number) =>
                              ['kline-minute-range', symbol, days] as const,
-  indexDaily:           (symbol: string, start: string, end: string) =>
-                             ['index-daily', symbol, start, end] as const,
-  indexMinute:          (symbol: string, date: string) =>
-                             ['index-minute', symbol, date] as const,
+  marketCatalog:        (assetType: 'index' | 'etf') => ['market-catalog', assetType] as const,
+  indexDaily:           (symbol: string, start: string, end: string, assetType = 'index') =>
+                             ['index-daily', symbol, start, end, assetType] as const,
+  indexMinute:          (symbol: string, date: string, assetType = 'index') =>
+                             ['index-minute', symbol, date, assetType] as const,
 
   // Schema
   extDataSchemaAll:     ['ext-data-schema-all'] as const,

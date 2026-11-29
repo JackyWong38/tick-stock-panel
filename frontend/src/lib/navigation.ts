@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { BarChart3, Tags } from 'lucide-react'
+import { BarChart3, Layers, Newspaper, Tags } from 'lucide-react'
 import {
   IconDashboard, IconWatchlist, IconStrategy, IconFactors, IconBacktest,
   IconIndices, IconData, type BrandIconProps,
@@ -20,6 +20,8 @@ export const CORE_NAVIGATION: NavigationEntry[] = [
   { id: '/factors', label: '因子', icon: IconFactors },
   { id: '/backtest', label: '回测', icon: IconBacktest },
   { id: '/indices', label: '指数', icon: IconIndices },
+  { id: '/etfs', label: '场内ETF', icon: Layers },
+  { id: '/market-events', label: '事件与消息', icon: Newspaper },
   { id: '/data', label: '数据', icon: IconData },
 ].map(x => ({ ...x, to: x.id, type: 'builtin', visible: true, arch: 'core' }))
 

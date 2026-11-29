@@ -1,33 +1,37 @@
-"""指数 API (核心四只固定清单, 浏览/搜索全量指数已下线; 仅保留详情读数与同步)。"""
+"""指数与场内 ETF 的目录、行情与同步。"""
+
 from __future__ import annotations
 
-import logging
 import threading
 import time
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import Annotated, Literal
 
 import polars as pl
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.indicators.pipeline import compute_enriched
 from app.market_time import cn_today
-from app.services import index_sync, kline_sync, preferences, trading_day  # noqa: F401
+from app.services import (
+    index_sync,
+    kline_sync,
+    market_catalog,
+    preferences,  # noqa: F401
+    trading_day,
+)
 from app.tickflow.capabilities import Cap
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/index", tags=["index"])
 
 # 指数分钟结果进程内缓存: 吸收板块切换卡片/指数页轮询与重挂载的重复请求
 _INDEX_MINUTE_CACHE_TTL = 10.0
 _INDEX_MINUTE_CACHE_MAX = 32
-_index_minute_cache: dict[tuple[str, str, str], tuple[float, pl.DataFrame]] = {}
+_index_minute_cache: dict[tuple[str, str, str, str], tuple[float, pl.DataFrame]] = {}
 _index_minute_cache_lock = threading.Lock()
 
 
-def _index_info(repo, symbol: str) -> dict:
-    df = repo.get_index_instruments()
+def _index_info(repo, symbol: str, asset_type: str = "index") -> dict:
+    df = repo.get_etf_instruments() if asset_type == "etf" else repo.get_index_instruments()
     if df.is_empty() or "symbol" not in df.columns:
         return {}
     hit = df.filter(pl.col("symbol") == symbol).head(1)
@@ -36,36 +40,60 @@ def _index_info(repo, symbol: str) -> dict:
     return hit.to_dicts()[0]
 
 
+@router.get("/catalog")
+def get_market_catalog(request: Request, asset_type: Literal["index", "etf"] = "index"):
+    return market_catalog.read_catalog(request.app.state.repo, asset_type)
+
 
 @router.get("/daily")
 def get_index_daily(
     request: Request,
     symbol: str = Query(..., description="指数代码, 如 000001.SH"),
     days: int = Query(120, ge=10, le=2000),
-    start_date: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
-    end_date: Optional[str] = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
+    start_date: str | None = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
+    end_date: str | None = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
+    asset_type: Literal["index", "etf"] = "index",
 ):
-    """读取指数日 K。指数数据使用独立 kline_index_* parquet。"""
+    """读取指数或 ETF 日线，每个响应使用单一来源与价格口径。"""
     repo = request.app.state.repo
     # 未传 end_date 时用北京今天。实时注入只在内存缓存命中时补当日 K,
     # 缓存冷时 parquet 当日行能否进结果取决于这个窗口右端。
-    end = date.fromisoformat(end_date) if end_date else cn_today()
-    start = date.fromisoformat(start_date) if start_date else end - timedelta(days=days)
-    info = _index_info(repo, symbol)
+    try:
+        end = date.fromisoformat(end_date) if end_date else cn_today()
+        start = date.fromisoformat(start_date) if start_date else end - timedelta(days=days)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="日期格式应为 YYYY-MM-DD") from exc
+    info = _index_info(repo, symbol, asset_type)
+    if start > end:
+        raise HTTPException(status_code=422, detail="开始日期不能晚于结束日期")
 
-    df = repo.get_index_daily(symbol, start, end)
+    if asset_type == "etf":
+        remote = market_catalog.read_daily(symbol, start, end, asset_type)
+        if not remote.is_empty():
+            return {"symbol": symbol, "name": info.get("name"), "index_info": info,
+                    "rows": remote.to_dicts(), "source": "fuyao_forward"}
+        df = repo.get_etf_daily(symbol, start, end)
+    else:
+        df = repo.get_index_daily(symbol, start, end)
     if not df.is_empty():
         from app.api.kline import _maybe_inject_live_candle
-        rows = _maybe_inject_live_candle(request, symbol, df.to_dicts(), "index")
-        return {"symbol": symbol, "name": info.get("name"), "index_info": info, "rows": rows, "source": "index_enriched"}
+        rows = _maybe_inject_live_candle(request, symbol, df.to_dicts(), asset_type)
+        return {"symbol": symbol, "name": info.get("name"), "index_info": info,
+                "rows": rows, "source": f"{asset_type}_enriched"}
+
+    if asset_type == "index":
+        remote = market_catalog.read_daily(symbol, start, end, asset_type)
+        if not remote.is_empty():
+            return {"symbol": symbol, "name": info.get("name"), "index_info": info,
+                    "rows": remote.to_dicts(), "source": "fuyao"}
 
     capset = request.app.state.capabilities
-    if not capset.has(Cap.KLINE_DAILY_BATCH):
+    if asset_type == "etf" or symbol.endswith((".TI", ".CSI")) or not capset.has(Cap.KLINE_DAILY_BATCH):
         return {"symbol": symbol, "name": info.get("name"), "index_info": info, "rows": [], "source": "none"}
 
     try:
         raw = kline_sync.sync_daily_batch([symbol], count=days + 150)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise HTTPException(status_code=502, detail=f"TickFlow fetch failed: {e}") from e
     if raw.is_empty():
         return {"symbol": symbol, "name": info.get("name"), "index_info": info, "rows": [], "source": "none"}
@@ -79,7 +107,8 @@ def get_index_daily(
 def get_index_minute(
     request: Request,
     symbol: str = Query(..., description="指数代码, 如 000001.SH"),
-    trade_date: date | None = Query(None, alias="date", description="交易日期, 休市时默认最近本地指数交易日"),
+    trade_date: Annotated[date | None, Query(alias="date", description="交易日期，休市时默认最近本地交易日")] = None,
+    asset_type: Literal["index", "etf"] = "index",
 ):
     """实时读取指数分钟 K。不写入股票分钟 parquet。
 
@@ -89,11 +118,12 @@ def get_index_minute(
     """
     repo = request.app.state.repo
     capset = request.app.state.capabilities
-    info = _index_info(repo, symbol)
+    info = _index_info(repo, symbol, asset_type)
     today = cn_today()
     day = trade_date or today
     if trade_date is None and trading_day.is_trading_day() is False:
-        daily = repo.get_index_daily(symbol, today - timedelta(days=366), today, columns=["date"])
+        read_daily = repo.get_etf_daily if asset_type == "etf" else repo.get_index_daily
+        daily = read_daily(symbol, today - timedelta(days=366), today, columns=["date"])
         if not daily.is_empty():
             day = daily["date"].max() or today
     if day > today:
@@ -105,14 +135,15 @@ def get_index_minute(
             "rows": [],
             "source": "future",
         }
-    cache_key = (symbol, day.isoformat(), kline_sync._selected_minute_provider_name())
+    cache_key = (asset_type, symbol, day.isoformat(), kline_sync._selected_minute_provider_name())
     now = time.monotonic()
     with _index_minute_cache_lock:
         hit = _index_minute_cache.get(cache_key)
     if hit is not None and now - hit[0] < _INDEX_MINUTE_CACHE_TTL:
         df = hit[1]
     else:
-        df = kline_sync.fetch_minute_single(symbol, day, asset_type="index", capset=capset)
+        options = {"raw_basis": True} if asset_type == "etf" else {}
+        df = kline_sync.fetch_minute_single(symbol, day, asset_type=asset_type, capset=capset, **options)
         with _index_minute_cache_lock:
             _index_minute_cache[cache_key] = (time.monotonic(), df)
             while len(_index_minute_cache) > _INDEX_MINUTE_CACHE_MAX:

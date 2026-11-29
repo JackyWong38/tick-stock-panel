@@ -215,11 +215,13 @@ def _cache_dir() -> Path:
     return d
 
 
-def _kline_rows(symbol: str, bars: list[dict]) -> list[dict]:
+def _kline_rows(symbol: str, bars: list[dict], *, volume_to_hand: bool = True) -> list[dict]:
     """historical/dump 原始行(价格元, volume 股) → 内部行(volume 手)。"""
     out = []
     for b in bars:
         v = _to_float(b.get("volume"))
+        if volume_to_hand and v is not None:
+            v = math.floor(v / 100.0)
         out.append(
             {
                 "symbol": symbol,
@@ -228,7 +230,7 @@ def _kline_rows(symbol: str, bars: list[dict]) -> list[dict]:
                 "high": _to_float(b.get("high_price")),
                 "low": _to_float(b.get("low_price")),
                 "close": _to_float(b.get("close_price")),
-                "volume": math.floor(v / 100.0) if v is not None else None,
+                "volume": v,
                 "amount": _to_float(b.get("turnover")),
             }
         )
@@ -333,6 +335,56 @@ class FuyaoProvider:
         if self._client is None:
             self._client = fuyao_client.FuyaoClient(api_key=get_api_key())
         return self._client
+
+    def get_market_catalog(self, asset_type: str) -> tuple[list[dict], bool]:
+        client = self._get_client()
+        feeds = {"market": lambda: client.ticker_catalog("fund-etf" if asset_type == "etf" else "a-share-index")}
+        if asset_type == "index":
+            feeds.update({
+                tag: (lambda tag=tag: client.index_catalog(tag))
+                for tag in ("cn_concept", "industry", "region", "tszs")
+            })
+        rows: dict[str, dict] = {}
+        complete = True
+        for tag, fetch in feeds.items():
+            try:
+                items = fetch()
+            except (FuyaoError, KeyError):
+                logger.warning("扶摇 %s 目录读取失败 (%s)", asset_type, tag)
+                complete = False
+                continue
+            for item in items:
+                symbol = str(item.get("thscode") or "").strip().upper()
+                if not symbol:
+                    continue
+                name = str(item.get("name") or symbol)
+                row = rows.setdefault(symbol, {
+                    "symbol": symbol, "name": name, "asset_type": asset_type,
+                    "exchange": symbol.rpartition(".")[2], "categories": [], "source": "fuyao",
+                })
+                if tag != "market":
+                    row["categories"].append(tag)
+        if not rows:
+            raise FuyaoError("标的目录不可用")
+        return list(rows.values()), complete
+
+    def get_market_daily(self, symbol: str, start: date, end: date, asset_type: str) -> pl.DataFrame:
+        from app.market_time import CN_TZ
+
+        start_ms, end_ms = (
+            int(datetime.combine(day, datetime.min.time(), tzinfo=CN_TZ).timestamp() * 1000)
+            for day in (start, end)
+        )
+        bars = self._get_client().market_daily(symbol, start_ms, end_ms, asset_type)
+        rows = _kline_rows(symbol, bars, volume_to_hand=asset_type == "etf")
+        if not rows:
+            return pl.DataFrame()
+        return (
+            pl.DataFrame(rows, infer_schema_length=None)
+            .drop_nulls(["date", "open", "high", "low", "close"])
+            .unique(subset="date", keep="last")
+            .sort("date")
+        )
 
     # ---- dump 缓存 ----
     def _ensure_dump_path(self, dump_kind: str, cache_prefix: str) -> Path:

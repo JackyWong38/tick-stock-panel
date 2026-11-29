@@ -88,6 +88,25 @@ class FuyaoClient(FuyaoHistoryClient):
         return out, server_ts
 
     # ---- 指数快照 ----
+    def ticker_catalog(self, asset_type: str) -> list[dict]:
+        limit = 1000
+        rows: list[dict] = []
+        for offset in range(0, 20000, limit):
+            page = self._get(
+                "/api/meta/tickers/list", {"asset_type": asset_type, "limit": limit, "offset": offset},
+            )["item"]
+            rows.extend(page)
+            if len(page) < limit:
+                return rows
+        raise FuyaoError("标的目录超过分页上限")
+
+    def index_catalog(self, tag: str) -> list[dict]:
+        return self._get("/api/a-share-index/catalog/ths-index-list", {"tag": tag})["item"]
+
+    def market_daily(self, symbol: str, start: int, end: int, asset_type: str) -> list[dict]:
+        endpoint = "/api/fund/market/historical" if asset_type == "etf" else "/api/a-share-index/prices/historical"
+        return self._get(endpoint, {"thscode": symbol, "interval": "1d", "start": start, "end": end})["item"]
+
     def index_snapshot(self, thscodes: list[str]) -> tuple[list[dict], int]:
         """拉取指数行情快照 (/api/a-share-index/prices/snapshot)。返回 (rows, 服务端时间戳ms)。
 

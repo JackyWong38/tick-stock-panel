@@ -12,8 +12,10 @@ from typing import Any
 import polars as pl
 from fastapi import APIRouter, Request
 
+from app.market_time import cn_now
 from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
+from app.services.market_position import position_signal
 from app.services.screener import ScreenerService
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
@@ -355,12 +357,13 @@ def _build_overview(request: Request, as_of: date | None = None) -> dict:
     使大盘复盘等无 Request 的调用方可复用同一装配逻辑。
     """
     from app.services.market_overview_builder import build_market_overview
-    return build_market_overview(
+    data = build_market_overview(
         repo=request.app.state.repo,
         quote_service=getattr(request.app.state, "quote_service", None),
         depth_service=getattr(request.app.state, "depth_service", None),
         as_of=as_of,
     )
+    return {**data, "position_signal": position_signal(data, cn_now(), historical=as_of is not None)}
 
 
 @router.get("/market")

@@ -16,6 +16,7 @@ import { useAdjFactorSyncGate } from '@/components/AdjFactorSyncGate'
 import { STAGE_LABELS } from '@/components/data/ActiveJobCard'
 import { scoreColor, quoteAge } from '@/components/dashboard/shared'
 import { DashboardGrid } from '@/components/dashboard/DashboardGrid'
+import { MarketPositionCard } from '@/components/dashboard/MarketPositionCard'
 import { AddWidgetPanel } from '@/components/dashboard/AddWidgetPanel'
 import { useDashboardLayout } from '@/components/dashboard/useDashboardLayout'
 import { DEFAULT_LAYOUT, widgetDef, type DashboardPreviewSource, type WidgetCtx } from '@/components/dashboard/registry'
@@ -80,6 +81,7 @@ export function Dashboard() {
     queryKey: QK.overviewMarket(selectedDate),
     queryFn: () => api.overviewMarket(selectedDate),
     staleTime: 5_000,
+    refetchInterval: selectedDate ? false : 30_000,
     placeholderData: (prev) => prev,
   })
   const data = overview.data
@@ -330,6 +332,7 @@ export function Dashboard() {
         </div>
       )}
 
+      <MarketPositionCard signal={data.as_of === selectedDate || !selectedDate ? data.position_signal : undefined} />
       <DashboardGrid ctx={widgetCtx} items={dashItems} onItemsChange={setDashItems} editing={dashEditing} />
 
       <StockPreviewDialog

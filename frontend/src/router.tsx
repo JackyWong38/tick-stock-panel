@@ -21,6 +21,8 @@ const Data = lazy(() => import('./pages/Data').then(m => ({ default: m.Data })))
 const Dashboard = lazy(() => import('./pages/Dashboard').then(m => ({ default: m.Dashboard })))
 const AnalysisDetail = lazy(() => import('./pages/AnalysisDetail').then(m => ({ default: m.AnalysisDetail })))
 const Indices = lazy(() => import('./pages/Indices').then(m => ({ default: m.Indices })))
+const Etfs = lazy(() => import('./pages/Indices').then(m => ({ default: m.Etfs })))
+const MarketEvents = lazy(() => import('./pages/MarketEvents').then(m => ({ default: m.MarketEvents })))
 const Branding = lazy(() => import('./pages/Branding').then(m => ({ default: m.Branding })))
 const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })))
 const Dev = lazy(() => import('./pages/Dev').then(m => ({ default: m.Dev })))
@@ -42,6 +44,8 @@ const CORE_ROUTE_PATHS = new Set([
   '/mining',
   '/data',
   '/indices',
+  '/etfs',
+  '/market-events',
   '/branding',
   '/settings',
   '/dev',
@@ -137,6 +141,8 @@ export const router = createBrowserRouter([
       { path: 'mining', element: <MiningRedirect /> },
       { path: 'data', element: <Data /> },
       { path: 'indices', element: <Indices /> },
+      { path: 'etfs', element: <Etfs /> },
+      { path: 'market-events', element: <MarketEvents /> },
       { path: 'branding', element: <Branding /> },
       { path: 'settings', element: <Settings /> },
       // 隐藏路由：开发者工具（不暴露在菜单，仅供调试）

@@ -423,8 +423,16 @@ export interface IndexInstrument {
   symbol: string
   name?: string | null
   code?: string | null
-  asset_type?: 'index'
+  asset_type?: 'index' | 'etf'
   [key: string]: any
+}
+
+export type MarketAssetType = 'index' | 'etf'
+
+export interface MarketCatalogItem extends IndexInstrument {
+  exchange: string
+  categories: string[]
+  source: 'local' | 'fuyao'
 }
 
 export interface IndexQuote {
@@ -546,6 +554,7 @@ export interface OverviewDimensionRankItem {
 
 export interface OverviewMarket {
   as_of: string | null
+  position_signal?: MarketPositionSignal
   quote_status: {
     enabled?: boolean
     running?: boolean
@@ -580,6 +589,34 @@ export interface OverviewMarket {
   active_leaders: MarketSnapshotRow[]
   concept_rank: { leading: OverviewDimensionRankItem[]; lagging: OverviewDimensionRankItem[] }
   industry_rank: { leading: OverviewDimensionRankItem[]; lagging: OverviewDimensionRankItem[] }
+}
+
+export interface MarketPositionSignal {
+  as_of: string | null
+  source: 'live' | 'historical' | 'snapshot'
+  quote_at_ms: number | null
+  stance: 'attack' | 'neutral' | 'defense' | null
+  range: [number, number] | null
+  factors: { label: string; value: number; vote: number }[]
+  reason: string | null
+}
+
+export type MarketEventDirection = 'positive' | 'negative' | 'neutral'
+export type MarketEventKind = 'notice' | 'news' | 'manual'
+export type MarketEventSource = 'eastmoney' | 'sina' | 'cninfo' | 'ths' | 'manual'
+export type MarketEventStock = { symbol: string; name: string }
+
+export interface MarketEventRow {
+  id: string
+  title: string
+  published: string
+  kind: MarketEventKind
+  direction: MarketEventDirection
+  event_type: string
+  stocks: MarketEventStock[]
+  sources: { source: MarketEventSource; url: string }[]
+  sample_size?: number
+  rates?: { up: number; down: number; flat: number } | null
 }
 
 // ===== 概念涨幅轮动矩阵 =====
@@ -3218,6 +3255,7 @@ export const api = {
       provider_effective?: string
       repair_only?: boolean
       interval_seconds?: number
+      source_delay_minutes?: number
       capability_ok?: boolean
       in_trading_hours?: boolean
       gate_reason?: string | null
@@ -3255,7 +3293,6 @@ export const api = {
     request<{
       pipeline_pull_a_share: boolean
       pipeline_pull_etf: boolean
-      source_delay_minutes?: number
       pipeline_pull_index: boolean
     }>('/api/settings/preferences/pipeline-pull-types', {
       method: 'PUT',
@@ -3622,7 +3659,9 @@ export const api = {
       `/api/kline/minute-range?symbol=${encodeURIComponent(symbol)}&days=${days}`,
       signal ? { signal } : undefined,
     ),
-  indexDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }) =>
+  marketCatalog: (assetType: MarketAssetType) =>
+    request<{ rows: MarketCatalogItem[]; complete: boolean }>(`/api/index/catalog?asset_type=${assetType}`),
+  indexDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, assetType: MarketAssetType = 'index') =>
     request<{
       symbol: string
       name?: string
@@ -3630,11 +3669,11 @@ export const api = {
       rows: KlineRow[]
       source?: string
     }>(
-      dateRange
-        ? `/api/index/daily?symbol=${encodeURIComponent(symbol)}&start_date=${dateRange.start}&end_date=${dateRange.end}`
-        : `/api/index/daily?symbol=${encodeURIComponent(symbol)}&days=${days}`,
+      `/api/index/daily?symbol=${encodeURIComponent(symbol)}&asset_type=${assetType}${
+        dateRange ? `&start_date=${dateRange.start}&end_date=${dateRange.end}` : `&days=${days}`
+      }`,
     ),
-  indexMinute: (symbol: string, date?: string) =>
+  indexMinute: (symbol: string, date?: string, assetType: MarketAssetType = 'index') =>
     request<{
       symbol: string
       name?: string
@@ -3642,7 +3681,7 @@ export const api = {
       rows: MinuteKlineRow[]
       source?: string
     }>(
-      `/api/index/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}`,
+      `/api/index/minute?symbol=${encodeURIComponent(symbol)}&asset_type=${assetType}${date ? `&date=${date}` : ''}`,
     ),
   syncIndexInstruments: () =>
     request<{ status: string; count: number }>('/api/index/sync_instruments', { method: 'POST' }),
@@ -3868,6 +3907,16 @@ export const api = {
   marketSnapshot: () =>
     request<{ as_of: string | null; rows: MarketSnapshotRow[] }>('/api/screener/market-snapshot'),
   overviewMarket: (asOf?: string) => request<OverviewMarket>(`/api/overview/market${asOf ? `?as_of=${asOf}` : ''}`),
+  marketEvents: (kind: string, direction: string, search: string, page: number, source = '') =>
+    request<{ rows: MarketEventRow[]; total: number; last_sync: string | null; min_samples: number }>(
+      `/api/market-events?${new URLSearchParams({ kind, direction, search, source, page: String(page) })}`,
+    ),
+  syncMarketEvents: (history: boolean) =>
+    request<{ counts: { notice: number; news: number }; failed: string[]; limited: boolean; sources: Partial<Record<MarketEventSource, number>> }>(
+      `/api/market-events/sync?history=${history}`, { method: 'POST', timeoutMs: 120_000 },
+    ),
+  addMarketEvent: (event: { title: string; symbol: string; direction: MarketEventDirection; url?: string }) =>
+    request<{ id: string }>('/api/market-events', { method: 'POST', body: JSON.stringify(event) }),
 
   // 概念涨幅轮动矩阵: 每列(日期)各自把所有概念按当天涨幅从高到低排序
   rpsRotation: (days: number, kind?: 'concept' | 'industry', level?: number) =>

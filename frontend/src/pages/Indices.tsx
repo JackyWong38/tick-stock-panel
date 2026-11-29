@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Activity, Loader2, Lock, RefreshCw } from 'lucide-react'
-import { api, type IndexInstrument, type KlineRow, type MinuteKlineRow } from '@/lib/api'
+import { Activity, ChevronLeft, ChevronRight, Loader2, Lock, RefreshCw, Search } from 'lucide-react'
+import { api, type KlineRow, type MarketAssetType, type MarketCatalogItem, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { useCapabilities } from '@/lib/useSharedQueries'
 import type { OHLC } from '@/lib/chart-types'
@@ -63,51 +63,91 @@ const PINNED_INDEXES = [
   { symbol: '000680.SH', name: '科创综指' },
 ]
 
+const CATALOG_PAGE_SIZE = 30
+const INDEX_FILTERS = [
+  ['all', '全部指数'], ['exchange', '交易所及其他机构'], ['cn_concept', '同花顺概念'],
+  ['industry', '同花顺行业'], ['region', '同花顺地域'], ['tszs', '同花顺特色'], ['other', '其他同花顺指数'],
+]
+const ETF_FILTERS = [['all', '全部场内ETF'], ['SH', '沪市ETF'], ['SZ', '深市ETF']]
+const DAILY_SOURCE_LABELS: Record<string, string> = {
+  fuyao: '同花顺', fuyao_forward: '同花顺 · 前复权',
+  index_enriched: '本地', etf_enriched: '本地 · 前复权', live: 'TickFlow',
+}
+
 export function Indices() {
+  return <MarketInstruments assetType="index" />
+}
+
+export function Etfs() {
+  return <MarketInstruments assetType="etf" />
+}
+
+function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
+  const isIndex = assetType === 'index'
+  const title = isIndex ? '指数' : '场内ETF'
   const qc = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
-  const symbolParam = searchParams.get('symbol') ?? ''
-  const [selected, setSelected] = useState<string>(symbolParam)
+  const [search, setSearch] = useState('')
+  const [category, setCategory] = useState('all')
+  const [page, setPage] = useState(0)
   const [range, setRange] = useState(defaultRange)
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
   const [linkedPrice, setLinkedPrice] = useState<number | null>(null)
 
-  // 分时数据依赖分钟K批量数据 (kline.minute.batch)
   const caps = useCapabilities()
-  const hasMinuteCap = !!caps.data?.capabilities?.['kline.minute.batch']
-
-  // 指数标的固定核心四只 (产品契约, 不再提供全指数搜索/浏览)
-  const topRows: IndexInstrument[] = PINNED_INDEXES.map(p => ({
-    symbol: p.symbol, name: p.name, asset_type: 'index' as const,
-  }))
-
-  const selectedSymbol = selected || topRows[0]?.symbol || ''
-
-  useEffect(() => {
-    if (symbolParam && symbolParam !== selected) setSelected(symbolParam)
-  }, [selected, symbolParam])
+  const catalog = useQuery({
+    queryKey: QK.marketCatalog(assetType),
+    queryFn: () => api.marketCatalog(assetType),
+    staleTime: 5 * 60_000,
+  })
+  const instruments = useMemo(() => {
+    const official = catalog.data?.rows ?? []
+    if (!isIndex) return official
+    const pinned = PINNED_INDEXES.map(p => official.find(item => item.symbol === p.symbol) ?? {
+      ...p, asset_type: 'index' as const, exchange: p.symbol.slice(-2), categories: [], source: 'local' as const,
+    })
+    const pinnedCodes = new Set(pinned.map(item => item.symbol))
+    return [...pinned, ...official.filter(item => !pinnedCodes.has(item.symbol))]
+  }, [catalog.data?.rows, isIndex])
+  const selectedSymbol = searchParams.get('symbol')?.trim().toUpperCase()
+    || (isIndex ? instruments[0]?.symbol : instruments.find(item => item.symbol === '510300.SH')?.symbol ?? instruments[0]?.symbol)
+    || ''
+  const minuteSupported = selectedSymbol.endsWith('.SH') || selectedSymbol.endsWith('.SZ') || selectedSymbol.endsWith('.BJ')
+  const hasMinuteCap = !!caps.data?.capabilities?.['kline.minute.batch'] && minuteSupported
+  const filtered = useMemo(() => {
+    const term = search.trim().toUpperCase()
+    return instruments.filter(item => {
+      if (term && !item.symbol.includes(term) && !item.name?.toUpperCase().includes(term)) return false
+      if (category === 'all') return true
+      if (category === 'exchange') return item.exchange !== 'TI'
+      if (category === 'other') return item.exchange === 'TI' && item.categories.length === 0
+      return item.exchange === category || item.categories.includes(category)
+    })
+  }, [instruments, search, category])
+  const pageCount = Math.max(1, Math.ceil(filtered.length / CATALOG_PAGE_SIZE))
+  const visiblePage = Math.min(page, pageCount - 1)
+  const pageStart = visiblePage * CATALOG_PAGE_SIZE
 
   const selectIndex = (symbol: string) => {
-    setSelected(symbol)
     setSearchParams({ symbol })
   }
 
   const quotes = useQuery({
     queryKey: QK.indexQuotes,
     queryFn: () => api.indexQuotes(),
+    enabled: isIndex,
     placeholderData: (prev) => prev,
   })
 
   const daily = useQuery({
-    queryKey: QK.indexDaily(selectedSymbol, range.start, range.end),
-    queryFn: () => api.indexDaily(selectedSymbol, 180, range),
-    enabled: !!selectedSymbol,
-    placeholderData: (prev) => prev,
+    queryKey: QK.indexDaily(selectedSymbol, range.start, range.end, assetType),
+    queryFn: () => api.indexDaily(selectedSymbol, 180, range, assetType),
+    enabled: !!selectedSymbol && !!range.start && !!range.end && range.start <= range.end,
   })
 
   const minute = useQuery({
-    queryKey: QK.indexMinute(selectedSymbol, selectedDate ?? ''),
-    queryFn: () => api.indexMinute(selectedSymbol, selectedDate ?? undefined),
+    queryKey: QK.indexMinute(selectedSymbol, selectedDate ?? '', assetType),
+    queryFn: () => api.indexMinute(selectedSymbol, selectedDate ?? undefined, assetType),
     enabled: !!selectedSymbol && !!selectedDate && hasMinuteCap,
   })
 
@@ -116,6 +156,7 @@ export function Indices() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.indexQuotes })
       qc.invalidateQueries({ queryKey: ['index-daily'] })
+      qc.invalidateQueries({ queryKey: QK.marketCatalog('index') })
     },
   })
 
@@ -124,12 +165,14 @@ export function Indices() {
     for (const q of quotes.data?.rows ?? []) m.set(q.symbol, q)
     return m
   }, [quotes.data?.rows])
-  const selectedQuote = selectedSymbol ? quoteBySymbol.get(selectedSymbol) : null
-  const selectedQuoteValue = selectedQuote?.last_price ?? selectedQuote?.price ?? selectedQuote?.close
-  const selectedQuotePct = selectedQuote?.change_pct ?? selectedQuote?.pct
-
+  const selectedQuote = isIndex ? quoteBySymbol.get(selectedSymbol) : null
   const chartRows = useMemo(() => toOHLC(daily.data?.rows ?? []), [daily.data?.rows])
-  const selectedInfo = topRows.find(r => r.symbol === selectedSymbol) || daily.data?.index_info
+  const last = chartRows.at(-1)
+  const previous = chartRows.at(-2)
+  const selectedQuoteValue = selectedQuote?.last_price ?? selectedQuote?.price ?? selectedQuote?.close ?? last?.close
+  const selectedQuotePct = selectedQuote?.change_pct ?? selectedQuote?.pct
+    ?? (last && previous && previous.close > 0 ? ((last.close - previous.close) / previous.close) * 100 : undefined)
+  const selectedInfo = instruments.find(r => r.symbol === selectedSymbol) ?? daily.data?.index_info
   const minuteRows: MinuteKlineRow[] = minute.data?.symbol === selectedSymbol
     && minute.data?.date === selectedDate && daily.data?.symbol === selectedSymbol
     ? minute.data.rows : []
@@ -150,24 +193,26 @@ export function Indices() {
       setSelectedDate(chartRows[chartRows.length - 1].date)
     }
   }, [chartRows, daily.data?.symbol, selectedDate, selectedSymbol])
-  const renderIndexItem = (item: IndexInstrument) => {
-    const q = quoteBySymbol.get(item.symbol)
+  const renderIndexItem = (item: MarketCatalogItem) => {
+    const q = isIndex ? quoteBySymbol.get(item.symbol) : null
     const pct = q?.change_pct ?? q?.pct
     const current = q?.last_price ?? q?.price ?? q?.close
     const active = item.symbol === selectedSymbol
     return (
       <button
         key={item.symbol}
+        type="button"
         onClick={() => selectIndex(item.symbol)}
+        aria-pressed={active}
         className={`w-full rounded-btn px-2 py-2 text-left transition-colors ${active ? 'bg-accent/15 text-foreground' : 'hover:bg-elevated text-secondary'}`}
       >
         <div className="flex items-center justify-between gap-2">
           <span className="truncate text-xs font-medium">{item.name || item.symbol}</span>
-          <span className={`text-[10px] font-mono ${Number(pct ?? 0) >= 0 ? 'text-bull' : 'text-bear'}`}>{fmtPct(pct)}</span>
+          {pct != null && <span className={`text-[10px] font-mono ${pct >= 0 ? 'text-bull' : 'text-bear'}`}>{fmtPct(pct)}</span>}
         </div>
         <div className="mt-0.5 flex items-center justify-between text-[10px] font-mono text-muted">
           <span>{item.symbol}</span>
-          <span>{fmtNum(current)}</span>
+          {current != null && <span>{fmtNum(current)}</span>}
         </div>
       </button>
     )
@@ -176,10 +221,10 @@ export function Indices() {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col bg-base">
       <PageHeader
-        title="指数"
-        subtitle="核心指数行情 · 日K与分时"
+        title={title}
+        subtitle={isIndex ? '交易所指数和同花顺板块' : '沪深交易所上市基金'}
         className="shrink-0 max-md:pl-16"
-        right={
+        right={isIndex && (
           <button
             type="button"
             onClick={() => syncDaily.mutate()}
@@ -190,31 +235,70 @@ export function Indices() {
             {syncDaily.isPending ? <Loader2 aria-hidden="true" className="size-3.5 animate-spin" /> : <RefreshCw aria-hidden="true" className="size-3.5" />}
             同步指数日K
           </button>
-        }
+        )}
       />
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 content-start gap-3 overflow-auto p-3 md:px-5 lg:grid-cols-[15rem_minmax(0,1fr)]">
-        <aside className="rounded-card border border-border bg-surface p-3">
-          <div className="mb-2 px-1 text-[11px] uppercase tracking-wider text-muted">核心指数</div>
-          <div className="grid grid-cols-2 gap-1 lg:block lg:space-y-1">
-            {topRows.map(renderIndexItem)}
+      <div className="grid min-h-0 flex-1 grid-cols-1 content-start items-start gap-3 overflow-auto p-3 md:px-5 lg:grid-cols-[17rem_minmax(0,1fr)]">
+        <aside aria-label={`${title}列表`} className="rounded-card border border-border bg-surface p-3">
+          <div className="relative">
+            <Search aria-hidden="true" className="absolute left-2.5 top-2.5 size-3.5 text-muted" />
+            <input
+              type="search"
+              aria-label="搜索名称或代码"
+              placeholder="搜索名称或代码"
+              value={search}
+              onChange={e => { setSearch(e.target.value); setPage(0) }}
+              className="h-9 w-full rounded-btn border border-border bg-base pl-8 pr-2 text-xs text-foreground outline-none focus:border-accent"
+            />
+          </div>
+          <select
+            aria-label="筛选分类"
+            value={category}
+            onChange={e => { setCategory(e.target.value); setPage(0) }}
+            className="mt-2 h-8 w-full rounded-btn border border-border bg-base px-2 text-xs text-secondary"
+          >
+            {(isIndex ? INDEX_FILTERS : ETF_FILTERS).map(([value, label]) => (
+              <option key={value} value={value}>{label}</option>
+            ))}
+          </select>
+          <div className="mt-2 flex items-center justify-between gap-2 px-1 text-[11px] text-muted">
+            <span>{catalog.isLoading ? '正在加载目录…' : `${filtered.length.toLocaleString()} / ${instruments.length.toLocaleString()} 个`}</span>
+            {catalog.data?.complete === false && <span>部分目录可用</span>}
+          </div>
+          {catalog.isError && (
+            <button type="button" onClick={() => void catalog.refetch()} className="mt-2 text-xs text-accent">
+              目录加载失败，点击重试
+            </button>
+          )}
+          <div className="mt-2 grid max-h-64 grid-cols-2 content-start gap-1 overflow-auto lg:max-h-[33rem] lg:grid-cols-1">
+            {filtered.slice(pageStart, pageStart + CATALOG_PAGE_SIZE).map(renderIndexItem)}
+            {!catalog.isLoading && !catalog.isError && filtered.length === 0 && (
+              <p className="p-2 text-xs text-muted">没有匹配的标的</p>
+            )}
+          </div>
+          <div className="mt-2 flex items-center justify-between gap-2 border-t border-border pt-2 text-xs text-muted">
+            <button type="button" aria-label="上一页" disabled={visiblePage === 0} onClick={() => setPage(visiblePage - 1)}
+              className="rounded-btn p-2 hover:bg-elevated disabled:opacity-35"><ChevronLeft className="size-4" /></button>
+            <span>{visiblePage + 1} / {pageCount}</span>
+            <button type="button" aria-label="下一页" disabled={visiblePage + 1 >= pageCount} onClick={() => setPage(visiblePage + 1)}
+              className="rounded-btn p-2 hover:bg-elevated disabled:opacity-35"><ChevronRight className="size-4" /></button>
           </div>
         </aside>
 
-        <section aria-label="指数行情" className="min-w-0 rounded-card border border-border bg-surface p-3">
+        <section aria-label={`${title}行情`} className="min-w-0 rounded-card border border-border bg-surface p-3">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <Activity className="h-4 w-4 text-accent" />
                 <h2 className="truncate text-sm font-semibold text-foreground">
-                  {selectedInfo?.name || selectedSymbol || '未选择指数'}
+                  {selectedInfo?.name || selectedSymbol || '未选择标的'}
                 </h2>
                 {selectedSymbol && <span className="font-mono text-xs text-muted">{selectedSymbol}</span>}
                 {selectedSymbol && <span className="font-mono text-xs text-foreground">{fmtNum(selectedQuoteValue)}</span>}
                 {selectedSymbol && <span className={`font-mono text-xs ${Number(selectedQuotePct ?? 0) >= 0 ? 'text-bull' : 'text-bear'}`}>{fmtPct(selectedQuotePct)}</span>}
               </div>
               <div className="mt-1 text-xs text-muted">
-                实时缓存 {quotes.data?.count ?? 0} 只指数 · 日K来源 {daily.data?.source ?? '--'}
+                {last ? `${last.date} 日K · ${DAILY_SOURCE_LABELS[daily.data?.source ?? ''] ?? '--'}` : '日K'}
               </div>
             </div>
             <div className="flex min-w-0 items-center gap-2 text-xs">
@@ -237,10 +321,11 @@ export function Indices() {
           </div>
 
           {daily.isLoading && <div className="py-10 text-center text-sm text-muted">日K加载中…</div>}
-          {daily.isError && <div className="py-4 text-sm text-danger">指数日K加载失败</div>}
+          {daily.isError && <div className="py-4 text-sm text-danger">日K加载失败</div>}
+          {syncDaily.isError && <div className="py-4 text-sm text-danger">本地指数日K同步失败</div>}
           {!daily.isLoading && !daily.isError && chartRows.length === 0 && (
             <div className="rounded-card bg-elevated p-6 text-center text-sm text-muted">
-              暂无日K数据。可以先同步指数日K，或选择其他指数。
+              {selectedSymbol ? '所选日期范围内暂无日K数据。' : '从列表选择一个标的查看行情。'}
             </div>
           )}
           {chartRows.length > 0 && (
@@ -265,8 +350,9 @@ export function Indices() {
                 {!hasMinuteCap ? (
                   <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
                     <Lock className="h-5 w-5 text-muted" />
-                    <div className="text-xs text-secondary">指数分时数据不可用</div>
-                    <div className="text-[10px] text-muted">分钟K(批量)数据不可用</div>
+                    <div className="text-xs text-secondary">
+                      {minuteSupported ? '分钟K数据源不可用' : '当前分钟源未覆盖该指数'}
+                    </div>
                   </div>
                 ) : (
                   <>
@@ -280,10 +366,10 @@ export function Indices() {
                       <LightweightIntraday
                         key={`${selectedSymbol}:${selectedDate}`}
                         symbol={selectedSymbol}
-                        assetType="index"
+                        assetType={assetType}
                         data={minuteRows}
                         height={620}
-                        prevClose={prevClose}
+                        prevClose={isIndex ? prevClose : undefined}
                         date={selectedDate ?? undefined}
                         showLimitLines={false}
                         showAvgLine={false}

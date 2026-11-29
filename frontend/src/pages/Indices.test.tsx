@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Indices } from './Indices'
+import { Etfs, Indices } from './Indices'
 
 type MinuteResponse = {
   symbol: string
@@ -18,6 +18,13 @@ const fixtures = vi.hoisted(() => ({
 
 vi.mock('@/lib/api', () => ({
   api: {
+    marketCatalog: async (assetType: string) => ({
+      complete: true,
+      rows: assetType === 'etf' ? [
+        { symbol: '510300.SH', name: '沪深300ETF', exchange: 'SH', categories: [], source: 'fuyao' },
+        { symbol: '159915.SZ', name: '创业板ETF', exchange: 'SZ', categories: [], source: 'fuyao' },
+      ] : [],
+    }),
     indexQuotes: async () => ({ rows: [] }),
     indexDaily: async (symbol: string) => ({
       symbol,
@@ -122,4 +129,27 @@ it('keeps selected dates isolated across delayed, out-of-order and cached respon
   await resolveDay('2026-09-11', 12)
   expect(chart()?.textContent).toBe('2026-09-11|2026-09-11T09:35:00|12')
   expect(chart()?.dataset.mount).toBe(mount11)
+})
+
+it('filters the ETF directory without filtering the current chart', async () => {
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={client}><Etfs /></QueryClientProvider></MemoryRouter>,
+  ))
+  await settle()
+  const list = host.querySelector('aside')!
+  const filter = list.querySelector('select')!
+  expect(list.textContent).toContain('510300.SH')
+  expect(list.textContent).toContain('159915.SZ')
+
+  await act(async () => {
+    filter.value = 'SZ'
+    filter.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(list.textContent).not.toContain('510300.SH')
+  expect(host.querySelector('section h2')?.textContent).toBe('沪深300ETF')
+
+  const target = Array.from(list.querySelectorAll('button')).find(button => button.textContent?.includes('159915.SZ'))
+  await act(async () => target!.click())
+  await settle()
+  expect(host.querySelector('section h2')?.textContent).toBe('创业板ETF')
 })
