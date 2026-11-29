@@ -1537,6 +1537,20 @@ wheels = [
 ]
 
 [[package]]
+name = "pytdxdata"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e9/7a/6f8056f11dfa3f18f07df99322472974e7f92510119cbb294e553bdbe985/pytdxdata-1.0.0.tar.gz", hash = "sha256:b9104e21e5e345fe8f0d000aa206af031f717a7010861790baef9598059140c4", size = 214706, upload-time = "2026-11-28T19:22:20.786Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d9/f5/9df0bb49dcf756a00896f677e989ffb0a6fd35190aa6fc3555ce24c202a3/pytdxdata-1.0.0-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:f4b75cf8aca4bdabee916818a7eb7420afeeda33a476edbe0c7f4abe776ea70d", size = 4342445, upload-time = "2026-11-28T19:22:07.875Z" },
+    { url = "https://files.pythonhosted.org/packages/51/2c/482dc516b66bff87820465348db421a715918ee698c33a6e7d73da47475e/pytdxdata-1.0.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:2332283bbe751a1cc24556c089694c21e0a0fca647661b72390a2304eac757bd", size = 4142845, upload-time = "2026-11-28T19:22:09.614Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/a0/677a6378037085d38cb46d315c3d3745380d51880b2e8dd371f6a1c4e7bc/pytdxdata-1.0.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:40bf77703c9ba492a2b3b2df2f29a8d4f70e436455301238226d8eee705581e0", size = 4302330, upload-time = "2026-11-28T19:22:11.902Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/06/44b09954f6b01e1ffc94e1e11dd4512f8844224171f73f9f5a8a3285f526/pytdxdata-1.0.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:6b7c58c8e0dc26a402357b2ead7f68f7e3fd4ba30fdaeb2c721ca918f8687bc0", size = 4684408, upload-time = "2026-11-28T19:22:14.933Z" },
+    { url = "https://files.pythonhosted.org/packages/84/9b/67b33341295a211531f4663abe1982f3043a1ee5def55ab8a1677da5e5d6/pytdxdata-1.0.0-cp311-abi3-win_amd64.whl", hash = "sha256:658c32f3decfa0a76e1ec7cb84e3cef0ad859b4ae0ef4b45722245bb3c847ee7", size = 4388977, upload-time = "2026-11-28T19:22:17.12Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/df/e5917180528b5bb8b616fe1482dc958a0a2c98036dca8b4507a8bcafa830/pytdxdata-1.0.0-cp311-abi3-win_arm64.whl", hash = "sha256:db46796dc018f2fc25cd8b5ae9c7adfdf3dbe36cdd17302f769a49f41b2e3162", size = 4028745, upload-time = "2026-11-28T19:22:18.957Z" },
+]
+
+[[package]]
 name = "pytesseract"
 version = "0.3.13"
 source = { registry = "https://pypi.org/simple" }
@@ -1862,6 +1876,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "pypinyin" },
+    { name = "pytdxdata" },
     { name = "pytesseract" },
     { name = "python-dotenv" },
     { name = "python-multipart" },
@@ -1915,6 +1930,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pydantic-settings", specifier = ">=2.4" },
     { name = "pypinyin", specifier = ">=0.50" },
+    { name = "pytdxdata", specifier = "==1.0.0" },
     { name = "pytesseract", specifier = ">=0.3.10" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },

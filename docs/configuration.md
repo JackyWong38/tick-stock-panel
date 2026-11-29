@@ -35,21 +35,33 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 
 ### 全量分钟 (full_minute)
 
-「全量分钟」是一项**独立能力**(能力键 `full_minute`,探测名 `intraday.universe`),与其他能力同样**可路由**:盘中把全市场当日 1 分钟 K 持续增量落盘到本地 `data/kline_minute/` 当日分区,分钟策略(`minute_filter`)与分时视图即可读到新鲜数据。接入方式二选一:
+「全量分钟」是一项**独立能力**(能力键 `full_minute`,探测名 `intraday.universe`),按所选来源持续把 A 股股票当日 1 分钟 K 落盘到 `data/kline_minute/`。可用来源如下。
 
 - **TickFlow Expert**:配置 Expert 档 Key,零配置即用(修复轮 `intraday.batch` + 稳态 `intraday.universe` 单请求增量)
+- **通达信公开行情（延时、免 Key）**。随项目安装，通过 pytdxdata 分批采集沪深京 A 股，约延时 15 分钟，每 120 秒采集一轮。按延时调整午间与收盘的采集窗口，写入未复权分钟线。免费源的逐股覆盖以实际回包为准。需要实时行情的功能继续使用普通分钟 K 路由。[pytdxdata 数据说明](https://openbot-coder.github.io/pytdxdata/faq/)
 - **插件/自定义源**:声明 `full_minute` 数据集并在 **设置 → 数据源 → 全量分钟** 路由到该源 — Python 插件实现 `get_intraday_batch`(必需)/`get_intraday_latest`(可选,未实现自动降级仅修复轮、节奏下限 60s);YAML 声明式源数据集配置与 `minute` 同形(仅修复轮语义)。契约细节见 [plugin-development.md](./plugin-development.md) 与 [custom-data-source.md](./custom-data-source.md)
 
 接入步骤:
 
 1. **设置 → 数据源 → TickFlow**(TickFlow 路径)配置 API Key(Expert 档),或在 **设置 → 数据源** 声明/安装提供 `full_minute` 的源并路由;点「重新检测」后能力列表出现「全量分钟」
-2. **开启实时行情**后落盘服务自动启动;仅连续竞价时段(9:30–11:30 / 13:00–15:00)运行,午休/收盘自动暂停与恢复
-3. 冷启动(如 10 点才开服务)自动触发**全天修复轮**,一次批量补齐 9:30 起的全部缺口;稳态走**增量轮**(默认 6 秒一轮,可配 3–120 秒),幂等合并滚出全天
+2. 在 **设置 → 实时监控**打开**全量分钟落盘**。采集时段跟随行情源，午休和收盘自动暂停。
+3. 冷启动或发现覆盖滞后时运行**全天修复轮**，回补当日已可用的分钟。稳态走**增量轮**，默认 6 秒一轮，允许数据源设置更长的间隔。
 4. 与盘后分钟同步写同一分区(`unique(symbol, datetime)` 幂等合并),互不冲突
 
 说明:标的池为 A 股股票(CN_Equity_A),ETF 不在内(分时走批量补拉路径);覆盖滞后超阈值或连续空轮会自动再跑修复轮自愈。
 
 ---
+
+## 免 Key 的分钟 K 与五档盘口
+
+在「设置 → 数据源」中，分钟 K 可选新浪财经或腾讯财经，五档盘口可选腾讯财经。两者使用项目已有 HTTP 客户端，按标的或小批量请求。
+
+| 数据源 | 能力 | 数据范围 |
+| --- | --- | --- |
+| 新浪财经 | 1 分钟 K | 近期最多 1023 根，可见 OHLC、成交量和成交额。已抽查沪深京股票、ETF 与指数。 |
+| 腾讯财经 | 1 分钟 K、五档 | 分钟 K 覆盖沪深，每标的最近最多 320 根，成交额为空。五档使用源报价时间，已抽查沪深京股票和沪深 ETF。 |
+
+选择新数据源前，可以在设置页用代表标的「试拉」。[腾讯接口参考](https://github.com/simonlin1212/a-stock-data/blob/main/SKILL.md) · [新浪接口参考](https://akshare.akfamily.xyz/data/stock/stock.html)
 
 ## AI(可选)
 

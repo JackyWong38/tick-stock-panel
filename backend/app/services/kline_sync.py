@@ -1314,7 +1314,7 @@ def fetch_intraday_custom_batch(
         method = getattr(provider, "get_intraday_batch", None)
         if callable(method):
             df = method(symbols)
-            requests = 1
+            requests = len(symbols) if getattr(provider, "full_minute_uses_local_universe", False) else 1
         else:
             counted = {"requests": 0}
 
@@ -1344,6 +1344,7 @@ def fetch_intraday_custom_latest(
     provider_name: str,
     *,
     count: int = 3,
+    symbols: list[str] | None = None,
 ) -> tuple[pl.DataFrame, int] | None:
     """自定义源全量分钟稳态增量轮 (不落盘)。
 
@@ -1355,7 +1356,7 @@ def fetch_intraday_custom_latest(
     if not callable(method):
         return None
     try:
-        df = method(count=count)
+        df = method(count=count) if symbols is None else method(symbols=symbols, count=count)
     except Exception as e:  # noqa: BLE001
         logger.warning("custom full_minute latest via %s failed: %s", provider_name, e)
         return (pl.DataFrame(), 0)
@@ -1364,7 +1365,7 @@ def fetch_intraday_custom_latest(
     except Exception as e:  # noqa: BLE001
         logger.warning("custom full_minute datetime 契约校验失败 (%s): %s", provider_name, e)
         return (pl.DataFrame(), 0)
-    return (df, 1)
+    return (df, 1 if symbols is None else len(symbols))
 
 
 def fetch_minute_single(

@@ -1,0 +1,12 @@
+name: tdx_public_minute
+display_name: "通达信公开行情（延时、免 Key）"
+runtime: none
+entry: app.plugins.tdx_public_minute.provider:TdxPublicMinuteProvider
+datasets: [full_minute]
+description: "通达信公开行情支持沪深京 A 股全市场 1 分钟原始行情。约延时 15 分钟，适合持续落盘、回放和回测。"
+usage_notes:
+  - "运行机制：从 Panel 标的维表取股票池，按批读取当日分钟或最近几根。轮询间隔至少 120 秒。"
+  - "历史服务为延时行情。分时实时刷新和实时监控继续使用普通分钟 K 路由。"
+  - "免费行情不保证逐标的覆盖，状态中的覆盖数以返回结果为准。"
+homepage: "https://openbot-coder.github.io/pytdxdata/faq/"
+homepage_label: "pytdxdata 数据来源与延时"

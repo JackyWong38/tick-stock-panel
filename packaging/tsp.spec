@@ -87,6 +87,9 @@ hiddenimports += collect_submodules("polars")
 datas += [
     (str(ROOT / "backend" / "app" / "plugins" / "fuyao" / "plugin.yaml"), "app/plugins/fuyao"),
     (str(ROOT / "backend" / "app" / "plugins" / "tdxquant" / "plugin.yaml"), "app/plugins/tdxquant"),
+    (str(ROOT / "backend" / "app" / "plugins" / "tencent_public" / "plugin.yaml"), "app/plugins/tencent_public"),
+    (str(ROOT / "backend" / "app" / "plugins" / "sina_public" / "plugin.yaml"), "app/plugins/sina_public"),
+    (str(ROOT / "backend" / "app" / "plugins" / "tdx_public_minute" / "plugin.yaml"), "app/plugins/tdx_public_minute"),
 ]
 hiddenimports += [
     "app.plugins.fuyao.provider",
@@ -95,7 +98,12 @@ hiddenimports += [
     "app.plugins.tdxquant.provider",
     "app.plugins.tdxquant.client",
     "app.plugins.tdxquant.probe",
+    "app.plugins.tencent_public.provider",
+    "app.plugins.sina_public.provider",
+    "app.plugins.tdx_public_minute.provider",
 ]
+datas += collect_data_files("pytdxdata", includes=["servers.json"])
+hiddenimports += collect_submodules("pytdxdata")
 
 # ── 后端源码扩展 (app/custom/*) ──────────────────────────────────────
 # extensions/loader.py 运行时用 importlib.import_module + pkgutil.iter_modules

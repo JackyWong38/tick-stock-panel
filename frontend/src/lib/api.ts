@@ -3255,6 +3255,7 @@ export const api = {
     request<{
       pipeline_pull_a_share: boolean
       pipeline_pull_etf: boolean
+      source_delay_minutes?: number
       pipeline_pull_index: boolean
     }>('/api/settings/preferences/pipeline-pull-types', {
       method: 'PUT',

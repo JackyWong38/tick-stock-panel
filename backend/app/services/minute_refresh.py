@@ -3,7 +3,7 @@
 两段式拉取 (见 feat/minute-strategy 方案):
 - 全天修复轮: 全市场日内分时批量并发脉冲一次拉当日全部分钟K — 冷启动
   (如 10 点才开服务, 补 9:30 起缺口) / 覆盖滞后超阈值 / 连续空轮自愈时触发。
-- 稳态增量轮: 传标的池/universe 单请求返回全市场每只最新 3 根, 靠
+- 稳态增量轮: 拉取各标的最近若干根分钟 K，靠
   _write_minute_partition 的 unique(symbol,datetime) 幂等合并滚出全天。
 
 单轮合并写入当日 kline_minute 分区, 供分钟策略 (minute_filter) 读到新鲜数据。
@@ -27,7 +27,7 @@
   服务端响应 ~5s 时自动退化为响应节奏, 不会重叠请求。
 - 固定节奏: 默认 6s 一轮 (clamp [3, 120]), 不补跑 (missed 轮次直接跳过);
   仅修复轮的自定义源下限抬到 60s (全天批量打不住 6s 节奏)。
-- 仅连续竞价时段运行 (9:30-11:30 / 13:00-15:00), 午休/收盘自动暂停与恢复;
+- 实时源仅连续竞价时段运行，延时源按其延时调整采集时段。
   午休后恢复因覆盖滞后会多跑一次修复轮, 幂等无害。
 - 不与其他分钟能力冲突: 与 盘后分钟同步 (kline.minute.batch) / 分时监控路径
   分属不同限流池; 落盘走 _write_minute_partition 的 unique(symbol,datetime)
@@ -45,6 +45,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 import polars as pl
@@ -84,8 +85,9 @@ class _RefreshState:
     last_round_ms: float | None = None      # 单轮耗时
     last_rows: int = 0                      # 上轮写入行数 (合并后)
     last_symbols: int = 0                   # 上轮覆盖标的数
-    last_requests: int = 0                  # 上轮请求数 (增量恒 1, 修复=分块数+重试)
+    last_requests: int = 0                  # 上轮请求数 (按数据源统计)
     last_mode: str | None = None            # 上轮模式: "increment" / "full"
+    last_source_delayed: bool = False
     last_error: str | None = None
     next_round_at: float | None = None      # epoch 秒
     extra: dict[str, Any] = field(default_factory=dict)
@@ -197,11 +199,22 @@ class MinuteRefreshService:
         return provider is not None and not self._custom_supports_increment(provider)
 
     def _effective_interval(self) -> int:
-        """本轮间隔: 偏好值; 仅修复轮的自定义源下限 60s (全天批量打不住 6s 节奏)。"""
-        interval = preferences.get_minute_refresh_interval()
-        if self.repair_only():
-            return max(interval, _REPAIR_ONLY_MIN_INTERVAL_S)
-        return interval
+        """取用户设置与数据源下限中的较长间隔。"""
+        provider, _name = self._resolve_custom()
+        minimum = getattr(provider, "full_minute_min_interval", 0)
+        if provider is not None and not self._custom_supports_increment(provider):
+            minimum = max(minimum, _REPAIR_ONLY_MIN_INTERVAL_S)
+        return max(preferences.get_minute_refresh_interval(), minimum)
+
+    @staticmethod
+    def _in_collection_session(delay_minutes: int) -> bool:
+        if not delay_minutes:
+            return _in_continuous_session()
+        source_now = cn_now() - timedelta(minutes=delay_minutes)
+        # 多留一个轮询间隔，确保午间和收盘最后一批延时分钟线能落盘。
+        return _in_continuous_session(source_now) or _in_continuous_session(
+            source_now - timedelta(seconds=REFRESH_INTERVAL_MAX),
+        )
 
     def _gate_reason(self) -> str | None:
         """返回本轮不执行的原因 (None = 放行)。"""
@@ -209,7 +222,8 @@ class MinuteRefreshService:
             return "disabled"
         if not self.capability_ok():
             return "capability"
-        if not _in_continuous_session():
+        provider, _name = self._resolve_custom()
+        if not self._in_collection_session(getattr(provider, "full_minute_delay_minutes", 0)):
             return "outside_trading_hours"
         # 节假日 (工作日但休市): 周几门控覆盖不到, 由交易日探针剔除。
         # 未知 (None) 维持现状 — 空轮升级机制兜底 (探针失灵时的第二道防线)。
@@ -274,7 +288,7 @@ class MinuteRefreshService:
             return (cn_now().replace(tzinfo=None) - mx).total_seconds() / 60
         return None
 
-    def _select_mode(self) -> str:
+    def _select_mode(self, source_delay_minutes: int = 0) -> str:
         """选轮次模式: 稳态增量 (universe 单请求) vs 全天修复 (burst 脉冲)。
 
         当日已有数据且覆盖滞后 ≤ _REPAIR_LAG_MINUTES (≈ 3 根余量) → 增量;
@@ -283,7 +297,7 @@ class MinuteRefreshService:
         if self._empty_rounds >= _EMPTY_ROUNDS_TO_REPAIR:
             return "full"
         lag = self._today_coverage_lag_minutes()
-        if lag is None or lag > _REPAIR_LAG_MINUTES:
+        if lag is None or lag > _REPAIR_LAG_MINUTES + source_delay_minutes:
             return "full"
         return "increment"
 
@@ -297,7 +311,9 @@ class MinuteRefreshService:
             self._state.last_requests = 0
             self._state.last_symbols = 0
             return
-        mode = self._select_mode()
+        delay_minutes = getattr(custom, "full_minute_delay_minutes", 0)
+        local_universe = getattr(custom, "full_minute_uses_local_universe", False)
+        mode = self._select_mode(delay_minutes)
         if mode == "increment" and custom is not None and not self._custom_supports_increment(custom):
             # 无廉价增量端点的源: 增量轮退化为修复轮 (全天批量幂等覆盖, 数据不丢)
             mode = "full"
@@ -307,7 +323,8 @@ class MinuteRefreshService:
                 # fetch 计时只覆盖网络取数; full 分支的 universe 维表读取不计入
                 fetch_started = time.perf_counter()
                 if custom is not None:
-                    latest = kline_sync.fetch_intraday_custom_latest(custom, provider_name)
+                    options = {"symbols": self._universe()} if local_universe else {}
+                    latest = kline_sync.fetch_intraday_custom_latest(custom, provider_name, **options)
                     df, requests = latest if latest is not None else (pl.DataFrame(), 0)
                 else:
                     df, requests = kline_sync.fetch_intraday_universe_increment()
@@ -329,6 +346,8 @@ class MinuteRefreshService:
                 else:
                     capset = getattr(self._app_state, "capabilities", None) if self._app_state else None
                     df, requests = kline_sync.fetch_intraday_full_market_burst(symbols, capset)
+                if local_universe:
+                    self._state.last_symbols = df["symbol"].n_unique() if not df.is_empty() else 0
             fetch_ms = (time.perf_counter() - fetch_started) * 1000
             self._state.last_requests = requests
             if df.is_empty():
@@ -340,25 +359,31 @@ class MinuteRefreshService:
                 )
                 return
             self._empty_rounds = 0
+            write_started = time.perf_counter()
             # 基准可见性: intraday 端点的价格基准未签约 (SDK 无 adjust 参数),
             # 本地库未迁移 raw (.raw_basis 缺失) 时服务写入与端点补拉 (forward)
             # 可能混基准 —— 只暴露状态与一次性警告, 不阻断 (阻断属功能变更, 另行决策)。
-            basis_raw = minute_adjust.minute_basis_is_raw(self._repo.store.data_dir)
-            if not basis_raw and not self._state.basis_warned:
-                logger.warning(
-                    "全量分钟: 本地分钟库未迁移 raw 基准 (.raw_basis 缺失), intraday "
-                    "价格基准未签约, 服务写入可能与端点补拉混基准; 建议先运行分钟基准迁移"
-                )
-                self._state.basis_warned = True
-            self._state.minute_basis_raw = basis_raw
-            write_started = time.perf_counter()
             # 读-改-写必须持仓库写锁 (与 minute-batch 补拉 / 盘后同步同一纪律):
             # 无互斥的两个写者并发替换同一分区时, 后写者以过期基底覆盖丢整批行,
             # 且会共用同一 tmp 文件交错损坏。实测增量轮落盘 ~10ms, 锁占用可忽略。
             with self._repo._write_lock:
-                written = kline_sync._write_minute_partition(
-                    df, self._repo.store.data_dir / "kline_minute",
-                )
+                data_dir = self._repo.store.data_dir
+                minute_dir = data_dir / "kline_minute"
+                basis_raw = minute_adjust.minute_basis_is_raw(data_dir)
+                if getattr(custom, "full_minute_requires_raw_basis", False) and not basis_raw:
+                    if any(minute_dir.rglob("*.parquet")):
+                        self._state.last_error = "现有分钟库需要先迁移为原始价格基准"
+                        return
+                    minute_adjust.mark_minute_basis_raw(data_dir)
+                    basis_raw = True
+                if not basis_raw and not self._state.basis_warned:
+                    logger.warning(
+                        "全量分钟: 本地分钟库未迁移 raw 基准 (.raw_basis 缺失), intraday "
+                        "价格基准未签约, 服务写入可能与端点补拉混基准; 建议先运行分钟基准迁移"
+                    )
+                    self._state.basis_warned = True
+                self._state.minute_basis_raw = basis_raw
+                written = kline_sync._write_minute_partition(df, minute_dir)
             write_ms = (time.perf_counter() - write_started) * 1000
 
         self._state.rounds += 1
@@ -366,6 +391,7 @@ class MinuteRefreshService:
         self._state.last_round_ms = (time.perf_counter() - t0) * 1000
         self._state.last_rows = written
         self._state.last_mode = mode
+        self._state.last_source_delayed = bool(delay_minutes)
         self._state.last_error = None
         logger.info(
             "全量分钟[%s] 第 %d 轮: 取数 %.0fms (%d 请求, %d 标的), "
@@ -400,14 +426,12 @@ class MinuteRefreshService:
         if self._thread is None or not self._thread.is_alive():
             return False
         last = self._state.last_round_at
-        if last is None:
+        if last is None or self._state.last_source_delayed:
             return False
         interval = preferences.get_minute_refresh_interval()
         return (time.time() - float(last)) <= max(2.0 * interval, 30.0)
 
     def status(self) -> dict[str, Any]:
-        import contextlib
-
         # 偏好/能力探测异常不让状态接口 500 — 运维排障最需要它的时刻恰是
         # 配置坏掉时; 各字段降级为关闭/未知而不是抛错。
         enabled = False
@@ -419,17 +443,20 @@ class MinuteRefreshService:
             gate = self._gate_reason()
         interval_seconds = 0.0
         with contextlib.suppress(Exception):
-            interval_seconds = preferences.get_minute_refresh_interval()
+            interval_seconds = self._effective_interval()
+        provider, provider_name = self._resolve_custom()
+        delay_minutes = getattr(provider, "full_minute_delay_minutes", 0)
         return {
             "enabled": enabled,
             "running": running,
-            "healthy": self.is_healthy(),
+            "healthy": not delay_minutes and self.is_healthy(),
             "provider": self.active_provider(),
-            "provider_effective": self._resolve_custom()[1],
-            "repair_only": self.repair_only(),
+            "provider_effective": provider_name,
+            "repair_only": provider is not None and not self._custom_supports_increment(provider),
             "interval_seconds": interval_seconds,
+            "source_delay_minutes": delay_minutes,
             "capability_ok": self.capability_ok(),
-            "in_trading_hours": _in_continuous_session(),
+            "in_trading_hours": self._in_collection_session(delay_minutes),
             "gate_reason": gate if (enabled and running) else (gate or "disabled"),
             "rounds": self._state.rounds,
             "last_round_at": self._state.last_round_at,

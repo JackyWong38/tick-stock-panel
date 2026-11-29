@@ -33,6 +33,7 @@ dependencies = [
     "tickflow[all]>=0.1.23",
     # TdxQuant 内置数据源插件的原生 TCP 客户端 (wheel 自带跨平台库, 无需系统依赖)
     "tdxaidata>=1.2.2",
+    "pytdxdata==1.0.0",           # 通达信公开延时分钟线，不需要 API Key
     # Scheduling
     "apscheduler>=3.10",
     # Config

@@ -1,0 +1,11 @@
+name: sina_public
+display_name: "新浪财经（免 Key）"
+runtime: none
+entry: app.plugins.sina_public.provider:SinaPublicProvider
+datasets: [minute]
+description: "新浪公开 1 分钟 K，提供不复权开高低收、成交量与成交额。已抽查沪深京股票、ETF 与指数。"
+usage_notes:
+  - "每标的最多 1023 根，通常覆盖最近约 4 个交易日；历史补拉按标的进行。"
+  - "收盘集合竞价按源记录在 15:00，缺失分钟保留为空。"
+homepage: "https://akshare.akfamily.xyz/data/stock/stock.html"
+homepage_label: "新浪分钟行情接口参考"

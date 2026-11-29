@@ -469,6 +469,7 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
             label="全量分钟落盘"
             desc={
               !hasFullMinuteCap ? '需要全量分钟能力 (TickFlow Expert 或声明该能力的自定义源)'
+              : rs?.source_delay_minutes ? `行情约延时 ${rs.source_delay_minutes} 分钟 · ${rs.interval_seconds}s 一轮${!rs.enabled ? ' · 已关闭' : !rs.in_trading_hours ? ' · 非采集时段暂停' : ''}`
               : rs?.repair_only ? `服务运行中 · ${rs?.provider ?? '自定义源'} 无廉价增量端点, 按 ≥60s 全天批量节奏`
               : rs?.running ? (rs?.in_trading_hours ? '服务运行中' : '运行中 · 非连续竞价时段暂停')
               : '已关闭'
@@ -482,11 +483,12 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
               <div className="min-w-0">
                 <div className="text-sm text-foreground">刷新间隔</div>
                 <div className="text-[11px] text-muted">
-                  交易时段内全市场分钟K增量落盘的间隔; 稳态单请求增量, 冷启动/断档自动全天回补
+                  按数据源的采集时段增量落盘，冷启动或断档时回补当日分钟。
                 </div>
               </div>
               <span className="text-[11px] font-mono text-foreground shrink-0 tabular-nums">
-                {minuteRefreshIntervalDraft >= 60 && minuteRefreshIntervalDraft % 60 === 0 ? `${minuteRefreshIntervalDraft / 60}m` : `${minuteRefreshIntervalDraft}s`}
+                {rs?.source_delay_minutes ? `${rs.interval_seconds}s`
+                  : minuteRefreshIntervalDraft >= 60 && minuteRefreshIntervalDraft % 60 === 0 ? `${minuteRefreshIntervalDraft / 60}m` : `${minuteRefreshIntervalDraft}s`}
               </span>
             </div>
             <div className="flex items-center gap-3 mt-2">
@@ -495,22 +497,23 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
                 min={3}
                 max={120}
                 step={3}
-                value={minuteRefreshIntervalDraft}
-                disabled={!hasFullMinuteCap}
+                value={rs?.source_delay_minutes ? rs.interval_seconds : minuteRefreshIntervalDraft}
+                disabled={!hasFullMinuteCap || !!rs?.source_delay_minutes}
                 onChange={(e) => setMinuteRefreshIntervalDraft(parseInt(e.target.value, 10))}
                 className="flex-1 h-1 accent-accent cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               />
               <span className="text-[10px] text-muted shrink-0">
-                {minuteRefreshIntervalDraft !== minuteRefreshInterval ? '2秒后保存' : '3s — 120s'}
+                {rs?.source_delay_minutes ? '数据源间隔'
+                  : minuteRefreshIntervalDraft !== minuteRefreshInterval ? '2秒后保存' : '3s — 120s'}
               </span>
             </div>
             {rs?.available && rs.rounds != null && rs.rounds > 0 && (
               <div className="mt-2 text-[10px] text-muted">
                 已 {rs.rounds} 轮 · 最近 {rs.last_symbols} 标的 / {rs.last_rows} 行 / {rs.last_requests} 请求
                 {rs.last_round_ms != null ? ` · ${(rs.last_round_ms / 1000).toFixed(1)}s` : ''}
-                {rs.last_error ? ` · ${rs.last_error}` : ''}
               </div>
             )}
+            {rs?.last_error && <div className="mt-2 text-[10px] text-muted">{rs.last_error}</div>}
           </div>
         </Card>
 

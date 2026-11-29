@@ -1,0 +1,11 @@
+name: tencent_public
+display_name: "腾讯财经（免 Key）"
+runtime: none
+entry: app.plugins.tencent_public.provider:TencentPublicProvider
+datasets: [minute, depth5]
+description: "腾讯公开行情。沪深股票、ETF、指数提供近期 1 分钟 K。沪深京个股和沪深 ETF 提供五档盘口。"
+usage_notes:
+  - "分钟 K 每标的最多最近 320 根，不复权；成交额未提供。北交所分钟 K 可选新浪财经。"
+  - "五档时间使用源的报价时间；非交易时段通常返回上一交易日的快照。"
+homepage: "https://github.com/simonlin1212/a-stock-data/blob/main/SKILL.md"
+homepage_label: "a-stock-data 接口参考"

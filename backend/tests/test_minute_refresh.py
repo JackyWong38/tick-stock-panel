@@ -15,6 +15,7 @@ monkeypatch 替换; 自定义源侧用内存 fake provider 走真实边界包装
 from __future__ import annotations
 
 from datetime import datetime
+from types import SimpleNamespace
 
 import polars as pl
 
@@ -350,6 +351,47 @@ def test_custom_provider_increment_round_via_latest(tmp_path, monkeypatch):
     assert st["last_mode"] == "increment"
     assert st["last_requests"] == 1
     assert st["repair_only"] is False
+
+
+def test_delayed_source_lands_minutes_with_local_universe(tmp_path, monkeypatch):
+    requested = []
+
+    def fetch_latest(symbols, count):
+        requested.extend(symbols)
+        return _inc_df()
+
+    provider = SimpleNamespace(
+        full_minute_delay_minutes=15,
+        full_minute_min_interval=120,
+        full_minute_uses_local_universe=True,
+        full_minute_requires_raw_basis=True,
+        get_intraday_latest=fetch_latest,
+    )
+    svc = _svc(tmp_path, monkeypatch, full_minute_provider="delayed", custom=provider)
+    svc._repo.store.data_dir = tmp_path
+    monkeypatch.setattr(svc, "_today_coverage_lag_minutes", lambda: 16.0)
+    svc._thread = SimpleNamespace(is_alive=lambda: True)
+
+    svc._run_round()
+
+    assert requested == ["600000.SH"]
+    status = svc.status()
+    assert status["last_mode"] == "increment"
+    assert status["rounds"] == status["last_requests"] == 1
+    assert status["minute_basis_raw"] is True
+    assert status["source_delay_minutes"] == 15
+    assert status["interval_seconds"] == 120
+    assert not svc.is_healthy()
+    assert status["last_round_at"] is not None
+    assert len(list((tmp_path / "kline_minute").glob("date=*/part.parquet"))) == 1
+
+
+def test_delayed_collection_window_includes_close(monkeypatch):
+    for hour, minute, expected in [(9, 44, False), (9, 45, True), (11, 46, True),
+                                    (11, 48, False), (15, 16, True), (15, 18, False)]:
+        stamp = datetime(2026, 8, 25, hour, minute)
+        monkeypatch.setattr(minute_refresh, "cn_now", lambda stamp=stamp: stamp)
+        assert MinuteRefreshService._in_collection_session(15) is expected
 
 
 def test_custom_provider_latest_missing_forces_full_with_minute_fallback(tmp_path, monkeypatch):
