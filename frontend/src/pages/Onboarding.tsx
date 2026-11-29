@@ -202,9 +202,9 @@ function DisclaimerStep({ onNext }: { onNext: () => void }) {
           <h2 id="onboarding-notice-title" className="text-lg font-semibold text-violet-950 dark:text-violet-100">开始前，请了解</h2>
           <dl className="mt-5 divide-y divide-violet-200/70 text-sm dark:divide-violet-400/15 [&_dt]:font-semibold [&_dt]:text-amber-800 dark:[&_dt]:text-amber-300">
             <div className="pb-5">
-              <dt>不内置策略</dt>
+              <dt>默认示例策略</dt>
               <dd className="mt-2 leading-6 text-violet-950/75 dark:text-violet-100/80">
-                初次安装的策略库为空，策略由你自行创建或导入。
+                首次启动会在策略库中添加 25 个可编辑、可删除的示例策略。你也可以自行创建或导入策略。
                 第三方策略和 AI 生成内容均需自行审查与验证。
               </dd>
             </div>
