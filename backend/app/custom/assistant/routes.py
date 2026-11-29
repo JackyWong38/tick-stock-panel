@@ -43,6 +43,7 @@ class AssistantContext(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: list[HistoryMessage] = Field(min_length=1, max_length=200)
+    conversation_id: str | None = Field(default=None, max_length=64)
     context: AssistantContext | None = None
 
 
@@ -76,6 +77,7 @@ def build_router() -> APIRouter:
         async def gen():
             async for line in with_heartbeat(chat_stream(
                 history=[m.model_dump(exclude_none=True) for m in req.messages],
+                conversation_id=req.conversation_id,
                 context=context,
                 engine=engine,
                 data_dir=data_dir,

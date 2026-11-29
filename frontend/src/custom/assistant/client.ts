@@ -92,7 +92,7 @@ export async function decideAssistantAction(callId: string, approve: boolean): P
 
 /** 对话主入口: POST NDJSON, 逐行 yield 事件; signal 支持中断。 */
 export async function* assistantChatStream(
-  body: { messages: ChatHistoryMessage[]; context?: AssistantContext },
+  body: { messages: ChatHistoryMessage[]; context?: AssistantContext; conversation_id?: string },
   signal?: AbortSignal,
 ): AsyncGenerator<AssistantEvent> {
   const res = await fetch('/api/custom/assistant/chat', {

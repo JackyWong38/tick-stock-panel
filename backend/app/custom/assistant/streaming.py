@@ -35,6 +35,7 @@ from app.services.ai_provider import (
     current_openai_reasoning_effort,
     is_responses_protocol,
     normalize_openai_base_url,
+    openai_request_headers,
     prepare_tool_messages,
 )
 
@@ -74,15 +75,13 @@ def _client(timeout: float) -> AsyncOpenAI:
     ai_key = secrets_store.get_ai_key()
     if not ai_key:
         raise RuntimeError("AI API Key 未配置, 请在设置页配置")
-    user_agent = secrets_store.get_ai_config("ai_user_agent", "") or settings.ai_user_agent
+    base_url = normalize_openai_base_url(secrets_store.get_ai_config("ai_base_url", settings.ai_base_url))
     return AsyncOpenAI(
         api_key=ai_key,
-        base_url=normalize_openai_base_url(
-            secrets_store.get_ai_config("ai_base_url", settings.ai_base_url),
-        ),
+        base_url=base_url,
         timeout=timeout,
         max_retries=2,
-        default_headers={"User-Agent": user_agent},
+        default_headers=openai_request_headers(base_url),
     )
 
 

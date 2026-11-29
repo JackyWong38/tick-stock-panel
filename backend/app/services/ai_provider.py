@@ -15,11 +15,14 @@ import tempfile
 import time
 import tomllib
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from types import TracebackType
 from urllib.parse import urlsplit, urlunsplit
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from app import secrets_store
+from app import __version__, secrets_store
 from app.config import settings
 
 OPENAI_COMPAT_PROVIDER = "openai_compat"
@@ -33,6 +36,7 @@ OPENAI_DEFAULT_REASONING_EFFORT = "high"
 CHAT_COMPLETIONS_PROTOCOL = "chat_completions"
 RESPONSES_PROTOCOL = "responses"
 _SUPPORTED_PROTOCOLS = {CHAT_COMPLETIONS_PROTOCOL, RESPONSES_PROTOCOL}
+_OPENAI_SESSION: ContextVar[str | None] = ContextVar("openai_session", default=None)
 
 _CODEX_ENV_ALLOWLIST = (
     "PATH",
@@ -330,11 +334,47 @@ def normalize_openai_base_url(url: str) -> str:
     不存在的 /api/paas/v4/v1/chat/completions 导致 404。仅在无版本段时才补 /v1。
     """
     base = (url or "").strip().rstrip("/")
-    if base.endswith("/chat/completions"):
-        base = base[: -len("/chat/completions")].rstrip("/")
+    for suffix in ("/chat/completions", "/responses"):
+        if base.endswith(suffix):
+            base = base.removesuffix(suffix).rstrip("/")
+            break
+    parsed = urlsplit(base)
+    if _is_opencode_go_url(base) and parsed.path in {"/inference/go", "/inference/go/v1"}:
+        base = urlunsplit(parsed._replace(path="/inference/go/openai/v1"))
     if _VERSION_SEGMENT_RE.search(base):
         return base
     return f"{base}/v1"
+
+
+def _is_opencode_go_url(base_url: str) -> bool:
+    parsed = urlsplit(base_url)
+    path = parsed.path.strip("/").split("/")
+    return parsed.scheme == "https" and parsed.hostname == "opencode.ai" and path[:2] in (
+        ["inference", "go"], ["zen", "go"],
+    )
+
+
+@contextmanager
+def ai_request_session(conversation_id: str | None = None):
+    """Keep the upstream routing ID stable across the requests in a conversation."""
+    if conversation_id:
+        session = uuid5(NAMESPACE_URL, f"tick-stock-panel:assistant:{conversation_id}").hex
+    else:
+        session = _OPENAI_SESSION.get() or uuid4().hex
+    token = _OPENAI_SESSION.set(session)
+    try:
+        yield
+    finally:
+        _OPENAI_SESSION.reset(token)
+
+
+def openai_request_headers(base_url: str) -> dict[str, str]:
+    if _is_opencode_go_url(base_url):
+        return {
+            "User-Agent": f"TickStockPanel/{__version__}",
+            "x-opencode-session": _OPENAI_SESSION.get() or uuid4().hex,
+        }
+    return {"User-Agent": secrets_store.get_ai_config("ai_user_agent", "") or settings.ai_user_agent}
 
 
 def codex_cli_available() -> bool:
@@ -432,69 +472,70 @@ async def generate_ai_text_with_tools(
     req_messages: list[dict] = [dict(m) for m in messages]
     tool_schemas = list(tools)
 
-    for _ in range(max_rounds):
-        _check_input_budget(req_messages, max_tokens=max_tokens)
-        if is_codex_cli_provider():
-            from app.services import ai_codex_tools
+    with ai_request_session():
+        for _ in range(max_rounds):
+            _check_input_budget(req_messages, max_tokens=max_tokens)
+            if is_codex_cli_provider():
+                from app.services import ai_codex_tools
 
-            message = await ai_codex_tools.run_message_once(
-                req_messages, tool_schemas, max_tokens=max_tokens, timeout=timeout,
-            )
-        elif is_responses_protocol():
-            from app.services import ai_responses
+                message = await ai_codex_tools.run_message_once(
+                    req_messages, tool_schemas, max_tokens=max_tokens, timeout=timeout,
+                )
+            elif is_responses_protocol():
+                from app.services import ai_responses
 
-            message = await ai_responses.run_message_once(
-                req_messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=timeout,
-                tools=tool_schemas,
-            )
-        else:
-            message = await _run_openai_message_once(
-                req_messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                timeout=timeout,
-                tools=tool_schemas,
-            )
-        if message is None:
-            return req_messages
+                message = await ai_responses.run_message_once(
+                    req_messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                    tools=tool_schemas,
+                )
+            else:
+                message = await _run_openai_message_once(
+                    req_messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                    tools=tool_schemas,
+                )
+            if message is None:
+                return req_messages
 
-        tool_calls = getattr(message, "tool_calls", None) or []
-        if not tool_calls:
-            # 模型不再请求工具, 产出最终文本, 结束循环。
-            assistant = {"role": "assistant", "content": message.content or ""}
+            tool_calls = getattr(message, "tool_calls", None) or []
+            if not tool_calls:
+                # 模型不再请求工具, 产出最终文本, 结束循环。
+                assistant = {"role": "assistant", "content": message.content or ""}
+                reasoning = getattr(message, "reasoning_content", None)
+                if reasoning is not None:
+                    assistant["reasoning_content"] = reasoning
+                req_messages.append(assistant)
+                return req_messages
+
+            assistant = {
+                "role": "assistant",
+                "tool_calls": [_assistant_tool_call(tc) for tc in tool_calls],
+            }
+            if message.content:
+                assistant["content"] = message.content
+            # DeepSeek 思考模式要求工具轮的 reasoning_content 原样回传, 否则下一轮 400。
             reasoning = getattr(message, "reasoning_content", None)
             if reasoning is not None:
                 assistant["reasoning_content"] = reasoning
             req_messages.append(assistant)
-            return req_messages
 
-        assistant = {
-            "role": "assistant",
-            "tool_calls": [_assistant_tool_call(tc) for tc in tool_calls],
-        }
-        if message.content:
-            assistant["content"] = message.content
-        # DeepSeek 思考模式要求工具轮的 reasoning_content 原样回传, 否则下一轮 400。
-        reasoning = getattr(message, "reasoning_content", None)
-        if reasoning is not None:
-            assistant["reasoning_content"] = reasoning
-        req_messages.append(assistant)
-
-        for tc in tool_calls:
-            tool_result = await execute_tool(
-                tc.function.name,
-                _parse_tool_arguments(tc.function.arguments),
-            )
-            req_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": json.dumps(tool_result, ensure_ascii=False),
-                }
-            )
+            for tc in tool_calls:
+                tool_result = await execute_tool(
+                    tc.function.name,
+                    _parse_tool_arguments(tc.function.arguments),
+                )
+                req_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(tool_result, ensure_ascii=False),
+                    }
+                )
 
     return req_messages
 
@@ -738,16 +779,16 @@ async def _iter_openai_text(stream) -> AsyncIterator[str]:
 def _openai_client(api_key: str, timeout: float):
     from openai import AsyncOpenAI
 
-    user_agent = secrets_store.get_ai_config("ai_user_agent", "") or settings.ai_user_agent
+    base_url = normalize_openai_base_url(secrets_store.get_ai_config("ai_base_url", settings.ai_base_url))
     return AsyncOpenAI(
         api_key=api_key,
-        base_url=normalize_openai_base_url(secrets_store.get_ai_config("ai_base_url", settings.ai_base_url)),
+        base_url=base_url,
         timeout=timeout,
         # SDK 层重试仅覆盖首包前的连接错误/超时/429/5xx, 此时尚未产出任何内容,
         # 重试安全; 首 chunk 之后的断流不在此列, 由上层协议报错处理。
         # 根因: DeepSeek 等上游高峰过载时首包失败率高, max_retries=0 导致一次抖动即终止。
         max_retries=2,
-        default_headers={"User-Agent": user_agent},
+        default_headers=openai_request_headers(base_url),
     )
 
 
@@ -799,13 +840,13 @@ async def probe_ai_config(
 
     from openai import AsyncOpenAI
 
-    user_agent = secrets_store.get_ai_config("ai_user_agent", "") or settings.ai_user_agent
+    base_url = normalize_openai_base_url(base_url)
     client = AsyncOpenAI(
         api_key=api_key,
-        base_url=normalize_openai_base_url(base_url),
+        base_url=base_url,
         timeout=timeout,
         max_retries=0,
-        default_headers={"User-Agent": user_agent},
+        default_headers=openai_request_headers(base_url),
     )
     prompt = [{"role": "user", "content": "Reply exactly: OK"}]
     if protocol == RESPONSES_PROTOCOL:

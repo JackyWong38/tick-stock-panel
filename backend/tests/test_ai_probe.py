@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app import secrets_store
@@ -134,6 +135,54 @@ async def test_probe_responses_protocol_calls_responses(monkeypatch):
     assert text == "ok"
     assert calls[0]["model"] == "draft-model"
     assert calls[0]["input"] == [{"role": "user", "content": "Reply exactly: OK"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base", [
+    "https://opencode.ai/inference/go",
+    "https://opencode.ai/inference/go/openai/v1/chat/completions",
+    "https://opencode.ai/zen/go/v1",
+])
+async def test_opencode_go_probe_sends_session_and_own_user_agent(monkeypatch, base):
+    import openai
+
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    sdk = openai.AsyncOpenAI
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
+        monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: sdk(http_client=transport, **kwargs))
+        text = await ai_provider.probe_ai_config(
+            provider="openai_compat", api_key="test-key", base_url=base, model="test-model",
+        )
+
+    req, = requests
+    expected = "/zen/go/v1" if "/zen/go" in base else "/inference/go/openai/v1"
+    assert req.url.path == f"{expected}/chat/completions"
+    assert req.headers["User-Agent"].startswith("TickStockPanel/")
+    assert len(req.headers["x-opencode-session"]) == 32
+    assert text == "OK"
+
+
+def test_opencode_go_session_is_shared_by_both_request_adapters(monkeypatch):
+    from app.custom.assistant import streaming
+
+    base = "https://opencode.ai/inference/go/openai/v1"
+    monkeypatch.setattr(secrets_store, "get_ai_key", lambda: "test-key")
+    monkeypatch.setattr(secrets_store, "get_ai_config", lambda key, default: base if key == "ai_base_url" else default)
+    with ai_provider.ai_request_session("conversation-a"):
+        first = ai_provider._openai_client("test-key", 3).default_headers["x-opencode-session"]
+        streamed = streaming._client(3).default_headers["x-opencode-session"]
+        assert streamed == first
+        assert "x-opencode-session" not in ai_provider.openai_request_headers("https://opencode.ai.example/v1")
+        assert "x-opencode-session" not in ai_provider.openai_request_headers("https://api.deepseek.com/v1")
+    with ai_provider.ai_request_session("conversation-a"):
+        assert ai_provider.openai_request_headers(base)["x-opencode-session"] == first
+    with ai_provider.ai_request_session("conversation-b"):
+        assert ai_provider.openai_request_headers(base)["x-opencode-session"] != first
 
 
 @pytest.mark.asyncio

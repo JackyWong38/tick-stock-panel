@@ -26,6 +26,7 @@ from app.custom.assistant.prompt import build_system_prompt
 from app.custom.assistant.streaming import stream_openai_round
 from app.services.ai_provider import (
     ai_configured,
+    ai_request_session,
     current_ai_context_window,
     current_ai_max_output_tokens,
     current_reasoning_context_key,
@@ -153,6 +154,7 @@ def _assistant_tool_call(call: dict[str, Any]) -> dict[str, Any]:
 async def chat_stream(
     *,
     history: list[dict[str, str]],
+    conversation_id: str | None = None,
     context: dict | None = None,
     engine: Any = None,
     data_dir: str | None = None,
@@ -356,7 +358,8 @@ async def chat_stream(
             await queue.put({"type": "done"})
             await queue.put(sentinel)
 
-    task = asyncio.create_task(run())
+    with ai_request_session(conversation_id):
+        task = asyncio.create_task(run())
     try:
         while True:
             item = await queue.get()

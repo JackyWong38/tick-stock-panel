@@ -266,7 +266,7 @@ async function runGeneration() {
   abortController = new AbortController()
   try {
     for await (const event of assistantChatStream(
-      { messages: history, context: pageContext },
+      { messages: history, context: pageContext, conversation_id: generationSessionId },
       abortController.signal,
     )) {
       applyEvent(event, cursor)
