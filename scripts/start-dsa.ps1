@@ -1,4 +1,7 @@
-param([ValidateRange(1, 65535)][int]$PanelPort = 3011)
+param(
+    [ValidateRange(1, 65535)][int]$PanelPort = 3011,
+    [ValidateRange(1, 65535)][int]$BackendPort = 3018
+)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -58,12 +61,13 @@ try {
     }
 
     $env:ENV_FILE = $config
-    $panelPorts = @($PanelPort, 3018) | Select-Object -Unique
+    $panelPorts = @($PanelPort, $BackendPort) | Select-Object -Unique
     $origins = foreach ($localPort in $panelPorts) {
         "http://127.0.0.1:$localPort"
         "http://localhost:$localPort"
     }
     $env:CORS_ORIGINS = $origins -join ','
     Write-Host "Daily Stock Analysis: http://127.0.0.1:$port (Ctrl+C to stop)"
-    Invoke-Checked $python @('main.py', '--serve-only', '--host', '127.0.0.1', '--port', [string]$port)
+    $bootstrap = Join-Path $PSScriptRoot 'dsa_ai_config.py'
+    Invoke-Checked $python @($bootstrap, '--checkout', $checkout, '--backend-port', [string]$BackendPort, '--web-port', [string]$port)
 } finally { Pop-Location }

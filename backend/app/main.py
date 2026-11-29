@@ -619,6 +619,8 @@ _AUTH_WHITELIST_EXACT = (
     # 一次性票据, 端点内校验 (api/events.py); POST /api/events/ticket 不在
     # 白名单, 仍走网关 Bearer 通道
     "/api/events",
+    # DSA's desktop process uses a dedicated loopback credential checked by the route.
+    "/api/custom/daily-stock-analysis/v1/chat/completions",
 )
 
 

@@ -1,0 +1,128 @@
+"""Launch the unmodified DSA checkout with the local TSP model route."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import runpy
+import secrets
+import sys
+import tempfile
+from functools import wraps
+from pathlib import Path
+
+import yaml
+
+
+TOKEN_FILENAME = ".tsp-ai-bridge-token"
+CONFIG_FILENAME = ".tsp-litellm-config.yaml"
+ROUTE_ALIAS = "tsp-shared"
+
+
+def _read_or_create_token(path: Path) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="ascii", newline="\n") as token_file:
+            token = secrets.token_urlsafe(48)
+            token_file.write(token + "\n")
+            token_file.flush()
+            os.fsync(token_file.fileno())
+            return token
+    except FileExistsError:
+        token = path.read_text(encoding="ascii").strip()
+        if len(token) != 64 or not token.isascii() or any(character.isspace() for character in token):
+            raise ValueError(f"The existing bridge token is invalid: {path}")
+        return token
+
+
+def _write_config(path: Path, config: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f"{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as config_file:
+            config_file.write(serialized)
+            config_file.flush()
+            os.fsync(config_file.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def prepare(checkout: Path, backend_port: int) -> tuple[Path, str]:
+    data_directory = checkout / "data"
+    token_path = checkout / TOKEN_FILENAME
+    config_path = data_directory / CONFIG_FILENAME
+    token = _read_or_create_token(token_path)
+    base_url = (
+        f"http://127.0.0.1:{backend_port}/api/custom/"
+        "daily-stock-analysis/v1"
+    )
+    config = {
+        "model_list": [
+            {
+                "model_name": ROUTE_ALIAS,
+                "litellm_params": {
+                    "model": f"openai/{ROUTE_ALIAS}",
+                    "api_base": base_url,
+                    "api_key": "os.environ/TSP_AI_BRIDGE_TOKEN",
+                    "timeout": 180,
+                },
+                "model_info": {"supports_function_calling": True, "supports_response_schema": True},
+            }
+        ],
+        "litellm_settings": {"drop_params": True},
+    }
+    _write_config(config_path, config)
+    return config_path, token
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkout", required=True, type=Path)
+    parser.add_argument("--backend-port", required=True, type=int)
+    parser.add_argument("--web-port", required=True, type=int)
+    arguments = parser.parse_args()
+
+    if not all(1 <= port <= 65535 for port in (arguments.backend_port, arguments.web_port)):
+        parser.error("ports must be between 1 and 65535")
+
+    checkout = arguments.checkout.resolve()
+    config_path, token = prepare(checkout, arguments.backend_port)
+    overrides = {
+        "TSP_AI_BRIDGE_TOKEN": token,
+        "LITELLM_CONFIG": str(config_path),
+        "LITELLM_MODEL": ROUTE_ALIAS,
+        "LITELLM_FALLBACK_MODELS": "",
+        "AGENT_LITELLM_MODEL": ROUTE_ALIAS,
+        "AGENT_BACKEND": "litellm",
+        "AGENT_GENERATION_BACKEND": "auto",
+        "VISION_MODEL": "",
+        "OPENAI_VISION_MODEL": "",
+    }
+    os.environ.update(overrides)
+
+    sys.path.insert(0, str(checkout))
+    from src import config  # The original DSA checkout is installed alongside Panel.
+
+    setup_env = config.setup_env
+
+    @wraps(setup_env)
+    def setup_shared_env(override: bool = False):
+        result = setup_env(override=override)
+        # DSA reloads .env after its settings page saves unrelated settings.
+        os.environ.update(overrides)
+        return result
+
+    config.setup_env = setup_shared_env
+    entrypoint = checkout / "main.py"
+    sys.argv = [str(entrypoint), "--serve-only", "--host", "127.0.0.1", "--port", str(arguments.web_port)]
+    runpy.run_path(str(entrypoint), run_name="__main__")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
