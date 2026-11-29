@@ -17,6 +17,7 @@ import { STAGE_LABELS } from '@/components/data/ActiveJobCard'
 import { scoreColor, quoteAge } from '@/components/dashboard/shared'
 import { DashboardGrid } from '@/components/dashboard/DashboardGrid'
 import { MarketPositionCard } from '@/components/dashboard/MarketPositionCard'
+import { DashboardForecast } from '@/custom/limit-forecast/DashboardForecast'
 import { AddWidgetPanel } from '@/components/dashboard/AddWidgetPanel'
 import { useDashboardLayout } from '@/components/dashboard/useDashboardLayout'
 import { DEFAULT_LAYOUT, widgetDef, type DashboardPreviewSource, type WidgetCtx } from '@/components/dashboard/registry'
@@ -333,6 +334,7 @@ export function Dashboard() {
       )}
 
       <MarketPositionCard signal={data.as_of === selectedDate || !selectedDate ? data.position_signal : undefined} />
+      {!selectedDate && extensionPaths.has('/limit-forecast') && <DashboardForecast />}
       <DashboardGrid ctx={widgetCtx} items={dashItems} onItemsChange={setDashItems} editing={dashEditing} />
 
       <StockPreviewDialog

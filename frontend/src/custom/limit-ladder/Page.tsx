@@ -11,6 +11,7 @@ import { DimensionMembersDialog, type DimensionKind, type DimensionMembersTarget
 import { QK } from '@/lib/queryKeys'
 import { storage } from '@/lib/storage'
 import { fmtPct, priceColorClass } from '@/lib/format'
+import { cnToday } from '@/lib/kline'
 import { EmptyState } from '@/components/EmptyState'
 import { ErrorState } from '@/components/ErrorState'
 import { useTheme } from '@/lib/theme'
@@ -18,6 +19,7 @@ import { useCapabilities, usePreferences } from '@/lib/useSharedQueries'
 import { SealedBadge } from '@/components/SealedBadge'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import type { ExtColumnDisplayConfig } from '@/lib/watchlist-columns'
+import { formatForecastProbability, getLiveForecast, limitForecastKeys, type ForecastRow } from '@/custom/limit-forecast/client'
 import './ReviewBoard.css'
 
 // ===== Ext 字段配置 =====
@@ -172,8 +174,10 @@ function useSealedDegrade(asOf: string, latestDate: string | undefined, sealedRe
 
 // ===== 单只股票卡片 =====
 
-const StockCard = React.memo(function StockCard({ stock, extFields, direction, sealMode, monitored, monitorRule, onMonitorChange, hasDepth, onClick, onDimensionClick, active }: {
+const StockCard = React.memo(function StockCard({ stock, forecast, showForecast, extFields, direction, sealMode, monitored, monitorRule, onMonitorChange, hasDepth, onClick, onDimensionClick, active }: {
   stock: LimitLadderStock
+  forecast?: ForecastRow
+  showForecast?: boolean
   extFields: ExtFieldConfig
   direction: Direction
   sealMode: 'vol' | 'amount'
@@ -282,6 +286,9 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
           )}
         </span>
       </div>
+      {showForecast && <div className="review-stock-forecast" title={forecast ? `历史样本 ${forecast.samples} 个` : '当前未取得足够数据'}>
+        <span>下一交易日收盘涨停</span><strong>{formatForecastProbability(forecast?.probability) ?? '—'}</strong>
+      </div>}
       {/* 标签行 */}
       {hasTags && (
         <div className="flex flex-col gap-0.5 w-full">
@@ -814,9 +821,10 @@ function sortLadderStocks(
     })
 }
 
-function TierGroup({ tier, referenceStocks, extFields, bf, onStockClick, selectedTag, onSelectTag, onDimensionClick, direction, sealMode, monitoredSymbols, ladderRules, onMonitorChange, hasDepth, activeSymbol }: {
+function TierGroup({ tier, referenceStocks, forecasts, extFields, bf, onStockClick, selectedTag, onSelectTag, onDimensionClick, direction, sealMode, monitoredSymbols, ladderRules, onMonitorChange, hasDepth, activeSymbol }: {
   tier: LimitLadderTier
   referenceStocks: LimitLadderStock[]
+  forecasts?: Map<string, ForecastRow>
   extFields: ExtFieldConfig
   bf?: BrokenFailedConfig
   onStockClick: (symbol: string, name?: string) => void
@@ -964,6 +972,8 @@ function TierGroup({ tier, referenceStocks, extFields, bf, onStockClick, selecte
                 <StockCard
                   key={`${s.symbol}-${s.status}`}
                   stock={s}
+                  forecast={direction === 'up' ? forecasts?.get(s.symbol) : undefined}
+                  showForecast={direction === 'up' && Boolean(forecasts)}
                   extFields={extFields}
                   direction={direction}
                   sealMode={sealMode}
@@ -1394,6 +1404,26 @@ function LimitLadderView({ search }: { search: string }) {
     () => tiers.map(t => ({ ...t, stocks: sortLadderStocks(t.stocks, { monitoredSymbols, sealMode, selectedTag, extFields: resolvedExtFields }) })),
     [tiers, monitoredSymbols, sealMode, selectedTag, resolvedExtFields],
   )
+  const forecastSymbols = useMemo(
+    () => direction === 'up' && (!asOf || asOf === cnToday())
+      ? [...new Set(rawTiers.flatMap(tier => tier.stocks.map(stock => stock.symbol)))].sort()
+      : [],
+    [asOf, direction, rawTiers],
+  )
+  const forecast = useQuery({
+    queryKey: limitForecastKeys.live(forecastSymbols),
+    queryFn: () => getLiveForecast(forecastSymbols),
+    enabled: forecastSymbols.length > 0,
+    staleTime: 10_000,
+    refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
+  })
+  const ladderForecasts = useMemo(
+    () => forecastSymbols.length > 0
+      ? new Map((forecast.data && forecast.data.feature_date === displayDate ? forecast.data.requested : []).map(row => [row.symbol, row]))
+      : undefined,
+    [displayDate, forecast.data, forecastSymbols.length],
+  )
 
   // 切股导航列表: 由 sortedTiers 展平 (顺序 = 卡片展示顺序)
   const ladderNavItems = useMemo(
@@ -1528,6 +1558,7 @@ function LimitLadderView({ search }: { search: string }) {
             <TierGroup
               key={tier.boards}
               tier={tier}
+              forecasts={ladderForecasts}
               referenceStocks={rawTiers.find(row => row.boards === tier.boards)?.stocks ?? tier.stocks}
               extFields={resolvedExtFields}
               bf={extFields.bf}

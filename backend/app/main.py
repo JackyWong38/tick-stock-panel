@@ -263,6 +263,21 @@ async def _application_lifespan(app: FastAPI):
         logger.warning("scheduler not started: %s", e)
         app.state.scheduler = None
 
+    if app.state.scheduler is not None:
+        try:
+            from app.custom.limit_forecast.runtime import ForecastRuntime
+
+            forecast = ForecastRuntime(repo, store.data_dir)
+            app.state.scheduler.add_job(
+                forecast.run, "interval", seconds=20, id="limit-forecast", max_instances=1, coalesce=True,
+            )
+            app.state.scheduler.add_job(
+                forecast.weekly_report, "interval", minutes=10, id="limit-forecast-ai", max_instances=1,
+            )
+            app.state.limit_forecast = forecast
+        except Exception:  # noqa: BLE001 — optional forecasting must not disable the Panel
+            logger.exception("limit forecast scheduler not started")
+
     # depth sealed: 启动补跑(当天文件不存在) + 盘中轮询(有能力时)
     try:
         depth_service.boot_check()
