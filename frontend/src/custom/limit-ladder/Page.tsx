@@ -4,14 +4,13 @@ import { useLocation } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { RefreshCw, ChevronDown, Flame, Settings2, X, Bell, BellOff, AlertCircle } from 'lucide-react'
 import { DatePicker } from '@/components/DatePicker'
-import { api, type LimitLadderTier, type LimitLadderStock, type MonitorRule } from '@/lib/api'
+import { api, type LimitLadderTier, type LimitLadderStock, type MonitorRule, type OverviewMarket } from '@/lib/api'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import { DimensionMembersDialog, type DimensionKind, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { QK } from '@/lib/queryKeys'
 import { storage } from '@/lib/storage'
 import { fmtPct, priceColorClass } from '@/lib/format'
-import { PageHeader } from '@/components/PageHeader'
 import { EmptyState } from '@/components/EmptyState'
 import { ErrorState } from '@/components/ErrorState'
 import { useTheme } from '@/lib/theme'
@@ -19,6 +18,7 @@ import { useCapabilities, usePreferences } from '@/lib/useSharedQueries'
 import { SealedBadge } from '@/components/SealedBadge'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import type { ExtColumnDisplayConfig } from '@/lib/watchlist-columns'
+import './ReviewBoard.css'
 
 // ===== Ext 字段配置 =====
 
@@ -70,8 +70,11 @@ const DEFAULT_BF: BrokenFailedConfig = {
 }
 
 function loadExtFields(): ExtFieldConfig {
-  const raw = storage.limitLadderExtFields.get({}) as any
-  if (!raw) return {}
+  const defaults: ExtFieldConfig = {
+    concept: { field: 'ext_gn_ths.所属概念', display: { displayMode: 'tag', separator: ';', maxTags: 2 } },
+    industry: { field: 'ext_hy_ths.所属同花顺行业', display: { displayMode: 'tag', separator: '-', maxTags: 1 } },
+  }
+  const raw = storage.limitLadderExtFields.get(defaults) ?? defaults
   // 兼容旧格式 { concept: "id.field", conceptSep: "x" }
   if (typeof raw.concept === 'string') {
     return {
@@ -98,7 +101,7 @@ export function buildExtColumnsParam(fields: ExtFieldConfig): string | undefined
 }
 
 /** 从 stock row 中取出 ext 字段值，按配置渲染 */
-function getExtTags(stock: LimitLadderStock, item?: ExtFieldItem): string[] {
+function getExtTags(stock: LimitLadderStock, item?: ExtFieldItem, full = false): string[] {
   if (!item?.field) return []
   const key = item.field.replace('.', '__')
   const v = (stock as unknown as Record<string, unknown>)[key]
@@ -114,7 +117,7 @@ function getExtTags(stock: LimitLadderStock, item?: ExtFieldItem): string[] {
     ? str.split(sep).map(s => s.trim()).filter(Boolean)
     : str.split(/[、,，;；-]/).map(s => s.trim()).filter(Boolean)
 
-  const maxTags = cfg?.maxTags ?? 0
+  const maxTags = full ? 0 : cfg?.maxTags ?? 0
   const sliced = maxTags > 0 ? tags.slice(0, maxTags) : tags
   const hiddenIndices = maxTags > 0 ? cfg?.hiddenIndices : undefined
   return hiddenIndices?.length
@@ -150,60 +153,6 @@ function boardTag(symbol: string): { label: string; cls: string } | null {
 }
 
 // ===== 状态标识 + 卡片样式 =====
-
-const STATUS_STYLE: Record<string, { bg: string; bar: string; nameCls: string; codeCls: string; badge: string; badgeText: string | ((d: Direction) => string); cardStyle?: React.CSSProperties; hoverShadow?: string }> = {
-  limit_up: {
-    bg: '',
-    bar: 'border-l-2 border-bull/50',
-    // 亮色用深酒红, 暗色保持近白 — 卡片底是淡红渐变, 双主题都要有对比度
-    nameCls: 'text-rose-900 dark:text-rose-50 text-[13px]',
-    codeCls: 'text-muted/80',
-    badge: '',
-    badgeText: '',
-    cardStyle: {
-      background: 'linear-gradient(105deg, hsl(4 60% 45% / 0.14) 0%, hsl(6 50% 30% / 0.09) 40%, hsl(220 15% 12% / 0.0) 100%)',
-      boxShadow: 'inset 1px 0 0 hsl(4 80% 55% / 0.12), 0 0 10px -4px hsl(4 80% 50% / 0.10)',
-    },
-    hoverShadow: 'inset 1px 0 0 hsl(4 80% 55% / 0.30), 0 0 18px -4px hsl(4 80% 50% / 0.28)',
-  },
-  limit_down: {
-    bg: '',
-    bar: 'border-l-2 border-bear/50',
-    nameCls: 'text-emerald-900 dark:text-green-50 text-[13px]',
-    codeCls: 'text-muted/80',
-    badge: '',
-    badgeText: '',
-    cardStyle: {
-      background: 'linear-gradient(105deg, hsl(152 60% 45% / 0.14) 0%, hsl(150 50% 30% / 0.09) 40%, hsl(220 15% 12% / 0.0) 100%)',
-      boxShadow: 'inset 1px 0 0 hsl(152 80% 45% / 0.12), 0 0 10px -4px hsl(152 80% 45% / 0.10)',
-    },
-    hoverShadow: 'inset 1px 0 0 hsl(152 80% 45% / 0.30), 0 0 18px -4px hsl(152 80% 45% / 0.28)',
-  },
-  broken: {
-    bg: 'opacity-75',
-    bar: 'border-l border-purple-400/30',
-    nameCls: 'text-foreground/70 text-xs',
-    codeCls: 'text-muted/60',
-    badge: 'text-purple-400',
-    badgeText: d => d === 'down' ? '撬' : '炸',
-  },
-  recovery: {
-    bg: 'opacity-75',
-    bar: 'border-l border-purple-400/30',
-    nameCls: 'text-foreground/70 text-xs',
-    codeCls: 'text-muted/60',
-    badge: 'text-purple-400',
-    badgeText: '撬',
-  },
-  failed: {
-    bg: 'opacity-75',
-    bar: 'border-l border-muted/25',
-    nameCls: 'text-foreground/70 text-xs',
-    codeCls: 'text-muted/60',
-    badge: 'text-muted/80',
-    badgeText: d => d === 'down' ? '止' : '断',
-  },
-}
 
 // ===== sealed 降级标识 =====
 
@@ -243,8 +192,7 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
   const name = stock.name?.trim() || undefined
   const tag = boardTag(stock.symbol)
   const status = stock.status || (direction === 'down' ? 'limit_down' : 'limit_up')
-  const style = STATUS_STYLE[status] || STATUS_STYLE[direction === 'down' ? 'limit_down' : 'limit_up']
-  const isLimitHit = status === 'limit_up' || status === 'limit_down'
+  const statusLabel = stock.is_one_word ? '一字板' : statusTabs(direction).find(tab => tab.key === status)?.label
   const conceptTags = getExtTags(stock, extFields.concept)
   const industryTags = getExtTags(stock, extFields.industry)
   const isTextConcept = extFields.concept?.display?.displayMode === 'text'
@@ -254,13 +202,7 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
 
   // 连板数: 按 direction 选字段
   const consecNum = direction === 'down' ? stock.consecutive_limit_downs : stock.consecutive_limit_ups
-  // badgeText 可能是函数(涨跌停共用 status 如 failed/broken)
-  const badgeText = typeof style.badgeText === 'function' ? style.badgeText(direction) : style.badgeText
-
-  const tagCls = 'text-[9px] leading-none px-1 py-px rounded-sm'
-  const conceptCls = 'text-[10px] leading-none px-1.5 py-0.5 rounded-sm text-orange-800 bg-orange-100/80 dark:text-orange-200/60 dark:bg-orange-400/[0.05]'
-  const industryCls = 'text-[10px] leading-none px-1.5 py-0.5 rounded-sm text-sky-800 bg-sky-100/80 dark:text-sky-300/90 dark:bg-sky-400/10'
-  const textCls = `${tagCls} text-secondary bg-elevated/60 dark:text-secondary/60`
+  const tagCls = 'review-stock-tag'
 
   const hasTags = conceptTags.length > 0 || industryTags.length > 0
 
@@ -276,8 +218,8 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
           setShowMonitorMenu(v => !v)
         }}
         title={monitored ? '封单监控已开启' : '开启封单监控'}
-        className={`absolute top-1 right-1 z-20 p-0.5 rounded transition-opacity cursor-pointer ${
-          monitored ? 'opacity-100 text-amber-400' : 'opacity-0 group-hover:opacity-70 text-muted hover:!opacity-100'
+        className={`review-monitor absolute right-1.5 top-1.5 z-20 rounded p-1 transition-colors ${
+          monitored ? 'text-amber-500' : 'text-muted'
         }`}
       >
         {monitored ? <Bell className="h-3 w-3" /> : <BellOff className="h-3 w-3" />}
@@ -300,47 +242,30 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
       tabIndex={0}
       onClick={() => onClick(stock.symbol, name)}
       onKeyDown={event => {
-        if (event.key !== 'Enter' && event.key !== ' ') return
+        if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
         event.preventDefault()
         onClick(stock.symbol, name)
       }}
-      className={`w-full flex flex-col items-start gap-1 px-2.5 py-2 rounded-md transition-all duration-200 cursor-pointer hover:opacity-100 ${style.bg} ${style.bar} ${monitored ? 'ring-1 ring-amber-400/50 ring-inset' : ''} ${active ? 'ring-1 ring-accent/60 ring-inset' : ''}`}
-      style={style.cardStyle ? { ...style.cardStyle } : undefined}
-      onMouseEnter={e => {
-        if (!style.cardStyle || !style.hoverShadow) return
-        e.currentTarget.style.boxShadow = style.hoverShadow
-      }}
-      onMouseLeave={e => {
-        if (!style.cardStyle) return
-        e.currentTarget.style.boxShadow = style.cardStyle.boxShadow ?? ''
-      }}
+      data-status={status}
+      data-active={active || undefined}
+      className="review-stock"
     >
-      {/* 名称行 */}
+      <div className="flex min-h-5 w-full items-center gap-1.5 pr-5">
+        {statusLabel && <span className="review-status">{statusLabel}</span>}
+        {tag && <span className={`rounded border px-1 py-px text-[9px] leading-none ${tag.cls}`}>{tag.label}</span>}
+        {consecNum != null && consecNum > 1 && <span className="review-streak">{tierLabel(consecNum, direction)}</span>}
+      </div>
       <div className="flex items-center gap-1.5 w-full min-w-0 pr-4">
-        <span className={`${style.nameCls} font-medium truncate`}
-          title={name ? undefined : '名称数据缺失，请同步标的信息'}>
+        <span className="review-stock-name truncate"
+          title={name || '名称数据缺失，请同步标的信息'}>
           {name || '名称待同步'}
         </span>
-        {stock.is_one_word && (
-          <span className={`shrink-0 rounded-sm border px-1 py-px text-[9px] font-medium leading-none ${
-            direction === 'down'
-              ? 'border-bear/25 bg-bear/10 text-bear'
-              : 'border-bull/25 bg-bull/10 text-bull'
-          }`}>一字</span>
-        )}
-        {tag && (
-          <span className={`shrink-0 text-[9px] px-1 py-px rounded-full border leading-none ${tag.cls}`}>{tag.label}</span>
-        )}
       </div>
       {/* 代码 + 数字行 */}
       <div className="flex items-center gap-1.5 w-full">
-        <span className={`${style.codeCls} font-mono text-[10px] tracking-tight`}>{code}</span>
+        <span className="review-muted font-mono text-[11px]">{code}</span>
         <span className="ml-auto flex items-center gap-1">
-          {!isLimitHit ? (
-            <span className={`text-[10px] font-semibold tabular-nums ${priceColorClass(stock.change_pct)}`}>
-              {fmtPct(stock.change_pct)}
-            </span>
-          ) : stock.sealed_status === 'real' && stock.sealed_vol != null ? (
+          {stock.sealed_status === 'real' && stock.sealed_vol != null ? (
             /* 已修正真封板: 右侧显示封单(量或额, 替代连板数)。
                sealed_vol 单位是手, 1手=100股, 算金额需 ×100 */
             <span className="text-[10px] font-semibold tabular-nums text-accent/80">
@@ -351,41 +276,37 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
           ) : stock.sealed_status === 'pending' ? (
             <span className="text-[9px] text-yellow-500/60 leading-none">待确认</span>
           ) : (
-            /* 未修正: 显示连板数 */
-            <span className="text-[10px] font-semibold tabular-nums text-accent/80">
-              {consecNum}
-            </span>
-          )}
-          {badgeText && (
-            <span className={`text-[9px] font-medium ${style.badge}`}>{badgeText}</span>
+            stock.change_pct != null && (
+              <span className={`text-[11px] font-semibold tabular-nums ${priceColorClass(stock.change_pct)}`}>{fmtPct(stock.change_pct)}</span>
+            )
           )}
         </span>
       </div>
       {/* 标签行 */}
       {hasTags && (
         <div className="flex flex-col gap-0.5 w-full">
-          {conceptTags.length > 0 && (
-            <div className={`flex gap-0.5 ${conceptLayout === 'vertical' ? 'flex-col items-start' : 'flex-wrap'}`}>
-              {conceptTags.map((t, i) => (
+          {industryTags.length > 0 && (
+            <div className={`flex gap-1 ${industryLayout === 'vertical' ? 'flex-col items-start' : 'flex-wrap'}`}>
+              {industryTags.map((t, i) => (
                 <button
                   key={i}
                   type="button"
-                  onClick={event => { event.stopPropagation(); onDimensionClick('concept', t, extFields.concept?.field) }}
-                  className={`${isTextConcept ? textCls : conceptCls} hover:brightness-95`}
+                  onClick={event => { event.stopPropagation(); onDimensionClick('industry', t, extFields.industry?.field) }}
+                  className={`${tagCls} ${isTextIndustry ? 'review-muted' : 'review-industry'}`}
                 >
                   {t}
                 </button>
               ))}
             </div>
           )}
-          {industryTags.length > 0 && (
-            <div className={`flex gap-0.5 ${industryLayout === 'vertical' ? 'flex-col items-start' : 'flex-wrap'}`}>
-              {industryTags.map((t, i) => (
+          {conceptTags.length > 0 && (
+            <div className={`flex gap-1 ${conceptLayout === 'vertical' ? 'flex-col items-start' : 'flex-wrap'}`}>
+              {conceptTags.map((t, i) => (
                 <button
                   key={i}
                   type="button"
-                  onClick={event => { event.stopPropagation(); onDimensionClick('industry', t, extFields.industry?.field) }}
-                  className={`${isTextIndustry ? textCls : industryCls} hover:brightness-95`}
+                  onClick={event => { event.stopPropagation(); onDimensionClick('concept', t, extFields.concept?.field) }}
+                  className={`${tagCls} ${isTextConcept ? 'review-muted' : 'review-concept'}`}
                 >
                   {t}
                 </button>
@@ -747,194 +668,100 @@ function loadFilterKeys(): Set<FilterKey> {
 
 // ===== 梯队颜色 =====
 
-const TIER_COLORS: Record<number, string> = {
-  1: 'border-border',
-  2: 'border-yellow-600/40',
-  3: 'border-orange-500/50',
-}
-
-const TIER_TEXT: Record<number, string> = {
-  1: 'text-muted',
-  2: 'text-yellow-500',
-  3: 'text-orange-400',
-}
-
-function tierBorder(n: number): string {
-  for (let i = Math.min(n, 20); i >= 1; i--) {
-    if (TIER_COLORS[i]) return TIER_COLORS[i]
-  }
-  return 'border-border'
-}
-
-function tierTextCls(n: number): string {
-  for (let i = Math.min(n, 20); i >= 1; i--) {
-    if (TIER_TEXT[i]) return TIER_TEXT[i]
-  }
-  return 'text-muted'
-}
-
 function tierLabel(n: number, direction: Direction): string {
   if (direction === 'down') return n === 1 ? '首跌' : `${n}连跌`
   return n === 1 ? '首板' : `${n}板`
 }
 
-// ===== 梯队总览条 =====
-
-function OverviewBar({ tiers, dateValue, onDateChange, filterKeys, bf, direction }: {
-  tiers: LimitLadderTier[]
-  dateValue: string
-  onDateChange: (v: string) => void
-  filterKeys: Set<FilterKey>
-  bf?: BrokenFailedConfig
-  direction: Direction
-}) {
-  if (tiers.length === 0) return null
-  const cfg = { ...DEFAULT_BF, ...bf }
-  const mainStatus = direction === 'down' ? 'limit_down' : 'limit_up'
-  const brokenStatus = direction === 'down' ? 'recovery' : 'broken'
-  // 命中数: 涨停/跌停主状态(含无 status 兜底)
-  const limitUpCounts = tiers.map(t => t.stocks.filter(s => s.status === mainStatus || !s.status).length)
-  const maxCount = Math.max(...limitUpCounts, 1)
-  const showBroken = (filterKeys.has('broken') || filterKeys.has('recovery')) && cfg.brokenShow
-  const showFailed = filterKeys.has('failed') && cfg.failedShow
-  const totalBroken = cfg.brokenCount
-    ? tiers.reduce((s, t) => s + t.stocks.filter(st => st.status === brokenStatus).length, 0)
-    : 0
-  const totalFailed = cfg.failedCount
-    ? tiers.reduce((s, t) => s + t.stocks.filter(st => st.status === 'failed').length, 0)
-    : 0
-  const brokenLabel = direction === 'down' ? '翘板' : '炸板'
-  const failedLabel = direction === 'down' ? '止跌' : '断板'
-
+function MarketPulse({ market, counts }: { market?: OverviewMarket; counts?: { up: number; down: number } }) {
+  const index = market?.indices.find(quote => quote.symbol === '000001.SH')
+  const price = index?.last_price ?? index?.close
+  const breadth = market?.breadth
+  const limitUp = counts?.up ?? market?.limit?.limit_up
+  const limitDown = counts?.down ?? market?.limit?.limit_down
   return (
-    <div className="flex items-center gap-4 px-5 py-2">
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-secondary">
-        {tiers.map((t, idx) => {
-          const luCount = limitUpCounts[idx]
-          return (
-            <div key={t.boards} className="flex items-center gap-1">
-              <span className={`font-medium ${tierTextCls(t.boards)}`}>{tierLabel(t.boards, direction)}</span>
-              <div
-                className="h-2 rounded-sm bg-accent/40"
-                style={{ width: `${Math.max(8, (luCount / maxCount) * 48)}px` }}
-              />
-              <span className="text-muted">{luCount}</span>
-            </div>
-          )
-        })}
-        {showBroken && totalBroken > 0 && (
-          <span className="text-purple-400 font-medium">{brokenLabel} {totalBroken}</span>
-        )}
-        {showFailed && totalFailed > 0 && (
-          <span className="text-yellow-500 font-medium">{failedLabel} {totalFailed}</span>
-        )}
+    <div className="review-pulse" aria-label="市场概况">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="review-muted text-xs font-semibold">上证指数</span>
+        <div className="flex flex-wrap items-baseline justify-end gap-x-2 tabular-nums">
+          <strong className="text-2xl font-black leading-none">{price?.toFixed(2) ?? '—'}</strong>
+          {index?.change_pct != null && (
+            <span className={`text-xs font-bold ${priceColorClass(index.change_pct)}`}>{fmtPct(index.change_pct / 100)}</span>
+          )}
+        </div>
       </div>
-      <div className="ml-auto">
-        <DatePicker value={dateValue} onChange={onDateChange} />
+      {breadth && breadth.total > 0 && (
+        <div className="review-breadth">
+          <span className="text-bull">涨 <strong>{breadth.up}</strong></span>
+          <div className="review-breadth-track" aria-hidden="true">
+            <span className="bg-bull" style={{ width: `${breadth.up_pct}%` }} />
+            <span className="grow" />
+            <span className="bg-bear" style={{ width: `${breadth.down_pct}%` }} />
+          </div>
+          <span className="text-bear">跌 <strong>{breadth.down}</strong></span>
+        </div>
+      )}
+      <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] tabular-nums review-muted">
+        {limitUp != null && <span>涨停 <b className="review-accent">{limitUp}</b></span>}
+        {limitDown != null && <span>跌停 <b className="review-accent">{limitDown}</b></span>}
+        {breadth && <span>平 <b>{breadth.flat}</b></span>}
       </div>
     </div>
   )
 }
 
-// ===== 标签统计面板 =====
-
-function TagStats({ title, tiers, extFields, fieldKey, color, selectedTag, onSelect, onDimensionClick, direction }: {
+function TagStats({ title, tiers, extFields, fieldKey, selectedTag, onSelect, onDimensionClick, direction }: {
   title: string
   tiers: LimitLadderTier[]
   extFields: ExtFieldConfig
   fieldKey: 'concept' | 'industry'
-  /** text=暗色文字, textLight=亮色文字 (亮底需要更深的色阶), bg=底色 */
-  color: { text: [number, number, number]; textLight: [number, number, number]; bg: [number, number, number] }
   selectedTag: { fieldKey: 'concept' | 'industry'; tag: string } | null
   onSelect: (sel: { fieldKey: 'concept' | 'industry'; tag: string } | null) => void
   onDimensionClick: (kind: DimensionKind, value: string, sourceField?: string) => void
   direction: Direction
 }) {
   const [expanded, setExpanded] = useState(false)
-  const isDark = useTheme() === 'dark'
   const mainStatus = direction === 'down' ? 'limit_down' : 'limit_up'
-
-  const stats = useMemo(() => {
-    const item = extFields[fieldKey]
-    if (!item?.field) return [] as [string, number][]
+  const field = extFields[fieldKey]
+  const { stats, total } = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const t of tiers) {
-      for (const s of t.stocks) {
-        if (s.status && s.status !== mainStatus) continue
-        const tags = getExtTags(s, item)
-        for (const tag of tags) {
-          counts.set(tag, (counts.get(tag) || 0) + 1)
-        }
+    let total = 0
+    for (const tier of tiers) {
+      for (const stock of tier.stocks) {
+        if (stock.status && stock.status !== mainStatus) continue
+        total++
+        for (const tag of new Set(getExtTags(stock, field, true))) counts.set(tag, (counts.get(tag) ?? 0) + 1)
       }
     }
-    return [...counts.entries()].sort((a, b) => b[1] - a[1])
-  }, [tiers, extFields, fieldKey, mainStatus])
-
-  if (stats.length === 0) return null
-
-  const maxCount = stats[0]?.[1] ?? 1
-  const [r, g, b] = isDark ? color.text : color.textLight
-  const [br, bg, bb] = color.bg
-  const needsExpand = stats.length > 10
+    return { stats: [...counts.entries()].sort((a, b) => b[1] - a[1]), total }
+  }, [tiers, field, mainStatus])
+  if (!stats.length) return null
+  const selected = selectedTag?.fieldKey === fieldKey ? selectedTag.tag : null
+  const shown = expanded ? stats : stats.filter(([name], idx) => idx < 10 || name === selected)
 
   return (
-    <div className="px-4">
-      <button
-        onClick={() => needsExpand && setExpanded(v => !v)}
-        className={`flex items-center gap-1.5 mb-1.5 w-full group ${needsExpand ? 'cursor-pointer' : 'cursor-default'}`}
-      >
-        <span className="text-[10px] tracking-wider text-muted">{title}</span>
-        <span className="text-[10px] text-muted/50">{stats.length}</span>
-        {needsExpand && (
-          <span className="text-[10px] text-muted/60 group-hover:text-muted ml-auto flex items-center gap-0.5 transition-colors">
-            {expanded ? '收起' : '展开'}
-            <ChevronDown className={`h-3 w-3 transition-transform ${expanded ? 'rotate-180' : ''}`} />
-          </span>
-        )}
+    <div className="review-topics" role="group" aria-label={title}>
+      <span className="review-topic-label">{title}</span>
+      <button type="button" className="review-pill" aria-pressed={!selectedTag} onClick={() => onSelect(null)}>
+        全部 <span>{total}</span>
       </button>
-      <div className="relative">
-        <div
-          className={`flex flex-wrap gap-1.5 pt-0.5 pl-1 transition-all duration-300 ${
-            expanded ? 'pb-2.5' : 'pb-0.5 max-h-[3.5rem] overflow-hidden'
-          }`}
-        >
-          {stats.map(([name, count]) => {
-            const intensity = Math.max(0.15, count / maxCount)
-            const isSelected = selectedTag?.fieldKey === fieldKey && selectedTag?.tag === name
-            return (
-              <button
-                key={name}
-                onClick={() => {
-                  onSelect(isSelected ? null : { fieldKey, tag: name })
-                  onDimensionClick(fieldKey, name, extFields[fieldKey]?.field)
-                }}
-                className="text-[11px] px-2 py-1 rounded-sm whitespace-nowrap cursor-pointer hover:brightness-110 transition-all"
-                style={{
-                  // 亮色: 深色阶文字 + 更淡的底; 选中态不用白字 (黄底白字在亮色下不可读)
-                  color: isSelected
-                    ? (isDark ? '#fff' : `rgb(${r},${g},${b})`)
-                    : `rgba(${r},${g},${b},${isDark ? 0.6 + intensity * 0.4 : 0.75 + intensity * 0.25})`,
-                  backgroundColor: isSelected
-                    ? `rgba(${br},${bg},${bb},${isDark ? 0.7 : 0.28})`
-                    : `rgba(${br},${bg},${bb},${intensity * (isDark ? 0.2 : 0.14)})`,
-                  outline: isSelected ? `1px solid rgba(${r},${g},${b},0.8)` : 'none',
-                  outlineOffset: 1,
-                }}
-              >
-                {name}
-                <span className="ml-1" style={{ opacity: isSelected ? 0.8 : 0.6 }}>{count}</span>
-              </button>
-            )
-          })}
-        </div>
-        {/* 折叠渐变遮罩 */}
-        {needsExpand && !expanded && (
-          <div
-            className="absolute bottom-0 left-0 right-0 h-4 pointer-events-none"
-            style={{ background: 'linear-gradient(to bottom, transparent 0%, hsl(var(--surface)) 100%)' }}
-          />
-        )}
-      </div>
+      {shown.map(([name, count], idx) => (
+        <button key={name} type="button" className="review-pill" data-tone={idx % 5}
+          aria-pressed={selected === name} onClick={() => onSelect({ fieldKey, tag: name })}>
+          {name} <span>{count}</span>
+        </button>
+      ))}
+      {stats.length > 10 && (
+        <button type="button" className="review-pill review-more" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
+          {expanded ? '收起' : `更多 ${stats.length - shown.length}`}
+          <ChevronDown className={`size-3 ${expanded ? 'rotate-180' : ''}`} />
+        </button>
+      )}
+      {selected && (
+        <button type="button" className="review-pill review-more" onClick={() => onDimensionClick(fieldKey, selected, field?.field)}>
+          查看成分股
+        </button>
+      )}
     </div>
   )
 }
@@ -956,7 +783,7 @@ function sortLadderStocks(
       if (!opts.selectedTag) return true
       const item = opts.extFields[opts.selectedTag.fieldKey]
       if (!item) return true
-      const tags = getExtTags(s, item)
+      const tags = getExtTags(s, item, true)
       return tags.includes(opts.selectedTag.tag)
     })
     .sort((a, b) => {
@@ -987,11 +814,10 @@ function sortLadderStocks(
     })
 }
 
-function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick, selectedTag, onSelectTag, onDimensionClick, direction, sealMode, monitoredSymbols, ladderRules, onMonitorChange, hasDepth, activeSymbol }: {
+function TierGroup({ tier, referenceStocks, extFields, bf, onStockClick, selectedTag, onSelectTag, onDimensionClick, direction, sealMode, monitoredSymbols, ladderRules, onMonitorChange, hasDepth, activeSymbol }: {
   tier: LimitLadderTier
-  defaultOpen: boolean
+  referenceStocks: LimitLadderStock[]
   extFields: ExtFieldConfig
-  filterKeys: Set<FilterKey>
   bf?: BrokenFailedConfig
   onStockClick: (symbol: string, name?: string) => void
   selectedTag: { fieldKey: 'concept' | 'industry'; tag: string } | null
@@ -1007,18 +833,15 @@ function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick,
   activeSymbol?: string | null
 }) {
   const isDarkTheme = useTheme() === 'dark'
-  const [open, setOpen] = useState(defaultOpen)
+  const [open, setOpen] = useState(true)
   const cfg = { ...DEFAULT_BF, ...bf }
   const mainStatus = direction === 'down' ? 'limit_down' : 'limit_up'
   const brokenStatus = direction === 'down' ? 'recovery' : 'broken'
-  const brokenBadge = direction === 'down' ? '撬' : '炸'
-  const failedBadge = direction === 'down' ? '止' : '断'
-  const showBroken = (filterKeys.has('broken') || filterKeys.has('recovery')) && cfg.brokenShow
-  const showFailed = filterKeys.has('failed') && cfg.failedShow
-
-  const luCount = tier.stocks.filter(s => s.status === mainStatus || !s.status).length
-  const brCount = cfg.brokenCount ? tier.stocks.filter(s => s.status === brokenStatus).length : 0
-  const faCount = cfg.failedCount ? tier.stocks.filter(s => s.status === 'failed').length : 0
+  const luCount = referenceStocks.filter(s => s.status === mainStatus || !s.status).length
+  const brCount = referenceStocks.filter(s => s.status === brokenStatus).length
+  const faCount = referenceStocks.filter(s => s.status === 'failed').length
+  const eligible = luCount + brCount + faCount
+  const rate = tier.boards > 1 && eligible > 0 ? (luCount / eligible * 100).toFixed(1) : null
 
   // 分组概念/行业统计
   const groupConceptStats = useMemo(() => {
@@ -1048,40 +871,29 @@ function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick,
   const hasGroupStats = groupConceptStats.length > 0 || groupIndustryStats.length > 0
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      className={`border-l-2 ${tierBorder(tier.boards)} rounded-r-lg bg-surface/50`}
-    >
-      {/* 头部 */}
+    <section className="review-tier">
       <button
+        type="button"
         onClick={() => setOpen(v => !v)}
-        className="w-full flex items-center gap-2 px-3 py-2 hover:bg-surface/80 transition-colors"
+        aria-expanded={open}
+        aria-controls={`ladder-tier-${tier.boards}`}
+        className="review-tier-label"
       >
-        <Flame className={`h-3.5 w-3.5 ${tier.boards >= 5 ? 'text-orange-500' : tier.boards >= 3 ? 'text-yellow-500' : 'text-muted'}`} />
-        <span className={`text-sm font-bold tabular-nums ${tierTextCls(tier.boards)}`}>{tierLabel(tier.boards, direction)}<span className="text-muted/40 mx-1">·</span>{luCount}</span>
-        {(showBroken && brCount > 0) || (showFailed && faCount > 0) ? (
-          <span className="text-[11px] text-muted/60">
-            {showBroken && brCount > 0 && <span className="text-purple-400">{brCount}{brokenBadge}</span>}
-            {showBroken && brCount > 0 && showFailed && faCount > 0 && <span className="text-muted/40"> · </span>}
-            {showFailed && faCount > 0 && <span className="text-muted/80">{faCount}{failedBadge}</span>}
+        <span className="review-tier-number">{tierLabel(tier.boards, direction)}</span>
+        <span className="review-tier-stats">
+          <span>{luCount}{direction === 'down' ? '跌停' : '封板'}</span>
+          {cfg.brokenCount && brCount > 0 && <span>{brCount}{direction === 'down' ? '翘板' : '炸板'}</span>}
+          {cfg.failedCount && faCount > 0 && <span>{faCount}{direction === 'down' ? '止跌' : '断板'}</span>}
+        </span>
+        {rate != null && (
+          <span className="review-tier-rate" title="按本档全部触板和晋级候选统计">
+            {direction === 'down' ? '续跌率' : '晋级率'} {rate}%
           </span>
-        ) : null}
-        <ChevronDown
-          className={`h-3.5 w-3.5 ml-auto text-muted transition-transform ${open ? 'rotate-180' : ''}`}
-        />
+        )}
+        <ChevronDown className={`review-tier-chevron size-3.5 ${open ? 'rotate-180' : ''}`} aria-hidden="true" />
       </button>
-
-      {/* 股票列表 */}
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 'auto', opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.15 }}
-            className="overflow-hidden"
-          >
+      {open && (
+          <div id={`ladder-tier-${tier.boards}`} className="review-tier-content">
             {/* 分组统计 */}
             {hasGroupStats && (
               <div className="px-3 pt-1 pb-2 space-y-1">
@@ -1147,7 +959,7 @@ function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick,
                 )}
               </div>
             )}
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(140px,1fr))] gap-3 px-3 pb-3">
+            <div className="review-stock-grid">
               {tier.stocks.map(s => (
                 <StockCard
                   key={`${s.symbol}-${s.status}`}
@@ -1165,10 +977,9 @@ function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick,
                 />
               ))}
             </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </motion.div>
+          </div>
+      )}
+    </section>
   )
 }
 
@@ -1603,240 +1414,137 @@ function LimitLadderView({ search }: { search: string }) {
   // sealed 降级判定
   const sealedDegrade = useSealedDegrade(asOf, data?.as_of, data?.sealed_ready, data?.sealed_counts)
 
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center h-full">
-        <RefreshCw className="h-5 w-5 animate-spin text-muted" />
-      </div>
-    )
-  }
-
+  const { data: market } = useQuery({
+    queryKey: QK.overviewMarket(asOf || undefined),
+    queryFn: () => api.overviewMarket(asOf || undefined),
+    enabled: !!data?.as_of,
+    staleTime: 15_000,
+  })
   const dateValue = displayDate || new Date().toISOString().slice(0, 10)
-
-  // 请求失败与空数据分开呈现: 失败显示错误态 + 重试, 而非误导性的「暂无连板数据」
-  if (isError) {
-    return (
-      <div className="flex flex-col h-full">
-        <PageHeader title={direction === 'down' ? '连跌梯队' : '连板梯队'} />
-        <ErrorState
-          title={direction === 'down' ? '连跌数据加载失败' : '连板数据加载失败'}
-          hint="行情接口暂时不可用，请重试；多次失败可检查数据源配置与网络"
-          retrying={isFetching}
-          onRetry={() => refetch()}
-        />
-      </div>
-    )
-  }
-
-  if (!data || rawTiers.length === 0) {
-    return (
-      <div className="flex flex-col h-full">
-        <PageHeader title={direction === 'down' ? '连跌梯队' : '连板梯队'} />
-        <EmptyState icon={Flame} title={direction === 'down' ? '暂无连跌数据' : '暂无连板数据'} hint={direction === 'down' ? '该日期无跌停股或 enriched 数据未就绪' : '该日期无涨停股或 enriched 数据未就绪'} />
-      </div>
-    )
-  }
+  const day = new Date(`${dateValue}T12:00:00Z`)
+  const dateLabel = Number.isNaN(day.getTime()) ? dateValue : new Intl.DateTimeFormat('zh-CN', {
+    month: 'long', day: 'numeric', weekday: 'short', timeZone: 'UTC',
+  }).format(day)
+  const title = direction === 'down' ? '连跌梯队' : '连板梯队'
+  const visibleCount = sortedTiers.reduce((total, tier) => total + tier.stocks.length, 0)
+  const summary = market?.as_of === data?.as_of ? market : undefined
 
   return (
-    <div className="flex flex-col h-full">
-      <PageHeader
-        title={direction === 'down' ? '连跌梯队' : '连板梯队'}
-        titleExtra={
-          <div className="flex items-center gap-2">
-            <SealedBadge
-              degraded={sealedDegrade.degraded}
-              hasDepth={sealedDegrade.hasDepth}
-              isHistorical={sealedDegrade.isHistorical}
-              sealedReady={sealedDegrade.sealedReady}
-              sealedCountsUp={data?.sealed_counts_up}
-              sealedCountsDown={data?.sealed_counts_down}
-              rawUp={data?.counts_raw?.up}
-              rawDown={data?.counts_raw?.down}
-            />
-            {/* 涨跌停切换(胶囊式): 点击切换方向, 当前方向有背景 */}
-            <div className="flex items-center rounded-full bg-elevated/60 p-0.5">
-              <button
-                onClick={() => direction !== 'up' && toggleDirection('up')}
-                className={`flex items-center gap-1 px-2.5 h-7 rounded-full text-xs tabular-nums transition-all ${
-                  direction === 'up'
-                    ? 'bg-bull/15 text-bull font-semibold'
-                    : 'text-muted hover:text-bull/70'
-                }`}
-              >
-                <span>涨停</span>
-                <span>{data?.counts?.up ?? 0}</span>
-              </button>
-              <button
-                onClick={() => direction !== 'down' && toggleDirection('down')}
-                className={`flex items-center gap-1 px-2.5 h-7 rounded-full text-xs tabular-nums transition-all ${
-                  direction === 'down'
-                    ? 'bg-bear/15 text-bear font-semibold'
-                    : 'text-muted hover:text-bear/70'
-                }`}
-              >
-                <span>跌停</span>
-                <span>{data?.counts?.down ?? 0}</span>
-              </button>
+    <div className="review-board">
+      <div className="review-sheet">
+        <header className="review-header">
+          <div className="min-w-0">
+            <h1 className="review-title">
+              <time dateTime={dateValue}>{dateLabel}</time>
+              <span>{title}</span>
+            </h1>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <DatePicker value={dateValue} onChange={setAsOf} />
+              <SealedBadge
+                degraded={sealedDegrade.degraded}
+                hasDepth={sealedDegrade.hasDepth}
+                isHistorical={sealedDegrade.isHistorical}
+                sealedReady={sealedDegrade.sealedReady}
+                sealedCountsUp={data?.sealed_counts_up}
+                sealedCountsDown={data?.sealed_counts_down}
+                rawUp={data?.counts_raw?.up}
+                rawDown={data?.counts_raw?.down}
+              />
             </div>
           </div>
-        }
-        right={
-          <div className="flex items-center gap-1">
-            {/* 封单模式: 成交量/金额(仅 sealed 就绪时显示) — 胶囊式 */}
+          <MarketPulse market={summary} counts={data?.counts} />
+        </header>
+
+        <div className="review-controls">
+          <div className="review-controls-main">
+            <div className="review-control-group" role="group" aria-label="梯队方向">
+              {(['up', 'down'] as const).map(side => (
+                <button key={side} type="button" className="review-control" aria-pressed={direction === side}
+                  onClick={() => side !== direction && toggleDirection(side)}>
+                  {side === 'up' ? '涨停梯队' : '跌停梯队'}
+                </button>
+              ))}
+            </div>
+            <div className="review-control-group" role="group" aria-label="状态筛选">
+              {statusTabs(direction).map(tab => (
+                <button key={tab.key} type="button" className="review-control" aria-pressed={filterKeys.has(tab.key)}
+                  onClick={() => toggleFilter(tab.key)}>{tab.label}</button>
+              ))}
+            </div>
+            <div className="review-control-group" role="group" aria-label="市场筛选">
+              {BOARD_TABS.map(tab => (
+                <button key={tab.key} type="button" className="review-control" aria-pressed={filterKeys.has(tab.key)}
+                  onClick={() => toggleFilter(tab.key)}>{tab.label}</button>
+              ))}
+            </div>
+          </div>
+          <div className="review-controls-extra">
             {data?.sealed_ready && (
-              <>
-                <div className="flex items-center rounded-full bg-elevated/60 p-0.5">
-                  {(['vol', 'amount'] as const).map(m => (
-                    <button
-                      key={m}
-                      onClick={() => {
-                        setSealMode(m)
-                        storage.limitLadderSealMode.set(m)
-                      }}
-                      className={`flex items-center px-2 py-1 rounded-full text-xs transition-all ${
-                        sealMode === m
-                          ? 'bg-accent/15 text-accent font-medium'
-                          : 'text-muted hover:text-secondary'
-                      }`}
-                    >
-                      {m === 'vol' ? '封单量' : '封单额'}
-                    </button>
-                  ))}
-                </div>
-                <div className="w-px h-4 bg-border mx-1" />
-              </>
+              <div className="review-control-group" role="group" aria-label="封单口径">
+                {(['vol', 'amount'] as const).map(mode => (
+                  <button key={mode} type="button" className="review-control" aria-pressed={mode === sealMode}
+                    onClick={() => { setSealMode(mode); storage.limitLadderSealMode.set(mode) }}>
+                    {mode === 'vol' ? '封单量' : '封单额'}
+                  </button>
+                ))}
+              </div>
             )}
-
-            {/* 状态组: 涨停/炸板/断板 或 跌停/翘板/止跌 */}
-            {statusTabs(direction).map(tab => (
-              <button
-                key={tab.key}
-                onClick={() => toggleFilter(tab.key)}
-                className={`px-2 py-1 text-xs transition-colors ${
-                  filterKeys.has(tab.key)
-                    ? 'bg-accent/15 text-accent font-medium'
-                    : 'text-secondary hover:text-foreground hover:bg-surface'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-
-            <div className="w-px h-4 bg-border mx-1" />
-
-            {/* 显示组: 概念/行业 */}
-            <button
-              onClick={toggleConcept}
-              className={`px-2 py-1 text-xs transition-colors ${
-                showConcept
-                  ? 'bg-yellow-500/15 text-yellow-400 font-medium'
-                  : 'text-secondary hover:text-foreground hover:bg-surface'
-              }`}
-            >
-              概念
+            <div className="review-control-group" role="group" aria-label="卡片字段">
+              <button type="button" className="review-control" aria-pressed={showConcept} onClick={toggleConcept}>概念</button>
+              <button type="button" className="review-control" aria-pressed={showIndustry} onClick={toggleIndustry}>行业</button>
+            </div>
+            <button type="button" className="review-icon" onClick={() => setShowExtConfig(true)} title="配置" aria-label="梯队配置">
+              <Settings2 className="size-4" />
             </button>
-            <button
-              onClick={toggleIndustry}
-              className={`px-2 py-1 text-xs transition-colors ${
-                showIndustry
-                  ? 'bg-blue-500/15 text-blue-400 font-medium'
-                  : 'text-secondary hover:text-foreground hover:bg-surface'
-              }`}
-            >
-              行业
-            </button>
-
-            <div className="w-px h-4 bg-border mx-1" />
-
-            {/* 板块组 */}
-            {BOARD_TABS.map(tab => (
-              <button
-                key={tab.key}
-                onClick={() => toggleFilter(tab.key)}
-                className={`px-2 py-1 text-xs transition-colors ${
-                  filterKeys.has(tab.key)
-                    ? 'bg-accent/15 text-accent font-medium'
-                    : 'text-secondary hover:text-foreground hover:bg-surface'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-
-            <div className="w-px h-4 bg-border mx-1" />
-            <button
-              onClick={() => setShowExtConfig(true)}
-              className="p-1.5 hover:bg-surface text-muted hover:text-accent"
-              title="配置"
-            >
-              <Settings2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              onClick={() => refetch()}
-              disabled={isFetching}
-              className="p-1.5 hover:bg-surface text-muted disabled:opacity-50"
-            >
-              <RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} />
+            <button type="button" className="review-icon" onClick={() => refetch()} disabled={isFetching} title="刷新" aria-label="刷新梯队">
+              <RefreshCw className={`size-4 ${isFetching ? 'animate-spin' : ''}`} />
             </button>
           </div>
-        }
-      />
+        </div>
 
-      {/* 总览条 + 日期 */}
-      <OverviewBar tiers={tiers} dateValue={dateValue} onDateChange={setAsOf} filterKeys={filterKeys} bf={extFields.bf} direction={direction} />
+        {(extFields.showConceptStats ?? true) && (
+          <TagStats title="概念" tiers={tiers} extFields={resolvedExtFields} fieldKey="concept" selectedTag={selectedTag}
+            onSelect={handleSelectTag} onDimensionClick={handleOpenDimension} direction={direction} />
+        )}
+        {(extFields.showIndustryStats ?? true) && (
+          <TagStats title="行业" tiers={tiers} extFields={resolvedExtFields} fieldKey="industry" selectedTag={selectedTag}
+            onSelect={handleSelectTag} onDimensionClick={handleOpenDimension} direction={direction} />
+        )}
 
-      {/* 概念统计 */}
-      {(extFields.showConceptStats ?? true) && (
-        <TagStats
-          title="概念分布"
-          tiers={tiers}
-          extFields={resolvedExtFields}
-          fieldKey="concept"
-          color={{ text: [250, 204, 21], textLight: [161, 98, 7], bg: [234, 179, 8] }}
-          selectedTag={selectedTag}
-          onSelect={handleSelectTag}
-          onDimensionClick={handleOpenDimension}
-          direction={direction}
-        />
-      )}
-      {/* 行业统计 */}
-      {(extFields.showIndustryStats ?? true) && (
-        <TagStats
-          title="行业分布"
-          tiers={tiers}
-          extFields={resolvedExtFields}
-          fieldKey="industry"
-          color={{ text: [96, 165, 250], textLight: [29, 78, 216], bg: [59, 130, 246] }}
-          selectedTag={selectedTag}
-          onSelect={handleSelectTag}
-          onDimensionClick={handleOpenDimension}
-          direction={direction}
-        />
-      )}
-
-      {/* 梯队列表 */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2">
-        {sortedTiers.map(t => (
-          <TierGroup
-            key={t.boards}
-            tier={t}
-            defaultOpen={t.boards >= 1 || t.count <= 8}
-            extFields={resolvedExtFields}
-            filterKeys={filterKeys}
-            bf={extFields.bf}
-            onStockClick={handleStockClick}
-            selectedTag={selectedTag}
-            onSelectTag={handleSelectTag}
-            onDimensionClick={handleOpenDimension}
-            direction={direction}
-            sealMode={sealMode}
-            monitoredSymbols={monitoredSymbols}
-            ladderRules={ladderRules}
-            onMonitorChange={refetchMonitorRules}
-            hasDepth={sealedDegrade.hasDepth}
-            activeSymbol={previewSymbol}
-          />
-        ))}
+        <section className="review-matrix" aria-label="梯队分布">
+          <div className="review-matrix-head">
+            <div>{direction === 'down' ? '连跌数' : '连板数'}</div>
+            <div><span>{direction === 'down' ? '连跌统计' : '晋级统计'}</span><span className="review-count">{visibleCount} 只</span></div>
+          </div>
+          {isLoading ? (
+            <div className="review-state" role="status"><RefreshCw className="size-4 animate-spin" /> 读取梯队中…</div>
+          ) : isError ? (
+            <ErrorState title={direction === 'down' ? '连跌数据加载失败' : '连板数据加载失败'}
+              hint="行情接口暂时不可用，请重试" retrying={isFetching} onRetry={() => refetch()} />
+          ) : visibleCount === 0 ? (
+            <EmptyState icon={Flame} title={rawTiers.length ? '当前筛选没有匹配股票' : `暂无${title}数据`}
+              hint={rawTiers.length ? '可调整题材、状态或市场筛选' : '可切换交易日查看历史梯队'} />
+          ) : sortedTiers.filter(tier => tier.stocks.length > 0).map(tier => (
+            <TierGroup
+              key={tier.boards}
+              tier={tier}
+              referenceStocks={rawTiers.find(row => row.boards === tier.boards)?.stocks ?? tier.stocks}
+              extFields={resolvedExtFields}
+              bf={extFields.bf}
+              onStockClick={handleStockClick}
+              selectedTag={selectedTag}
+              onSelectTag={handleSelectTag}
+              onDimensionClick={handleOpenDimension}
+              direction={direction}
+              sealMode={sealMode}
+              monitoredSymbols={monitoredSymbols}
+              ladderRules={ladderRules}
+              onMonitorChange={refetchMonitorRules}
+              hasDepth={sealedDegrade.hasDepth}
+              activeSymbol={previewSymbol}
+            />
+          ))}
+        </section>
       </div>
 
       <DimensionMembersDialog
