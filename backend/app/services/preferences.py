@@ -996,7 +996,46 @@ SSE_REFRESH_PAGES_DEFAULT = {
 
 
 # ===== 盘中实时行情范围 (独立于盘后管道范围) =====
-# 指数不在其中: 展示层固定核心四只 (app.services.index_const), 不开放配置。
+# 侧栏自选指数的总数上限。市场总览仍独立使用核心四只。
+SIDEBAR_INDEX_SYMBOLS_MAX = 8
+
+
+def get_sidebar_index_symbols() -> list[str] | None:
+    """侧栏用户自选指数; None 表示未配置, [] 表示用户主动关闭全部指数。"""
+    raw = load().get("sidebar_index_symbols")
+    if not isinstance(raw, list):
+        return None
+    result: list[str] = []
+    for value in raw:
+        if not isinstance(value, str):
+            continue
+        symbol = value.strip().upper()
+        if not re.fullmatch(r"\d{6}\.(SH|SZ|BJ|CSI|TI)", symbol) or symbol in result:
+            continue
+        result.append(symbol)
+        if len(result) >= SIDEBAR_INDEX_SYMBOLS_MAX:
+            break
+    return result
+
+
+def get_sidebar_indexes_when_realtime_off() -> bool:
+    """实时轮询关闭时是否保留侧栏指数区域, 默认保留最近缓存。"""
+    data = load()
+    value = data.get("sidebar_indexes_when_realtime_off", data.get("indices_nav_pinned", True))
+    return value if type(value) is bool else True
+
+
+def set_sidebar_index_preferences(symbols: list[str], always_show: bool) -> dict:
+    """保存侧栏指数订阅清单与实时关闭时的显示偏好。"""
+    cleaned = []
+    for value in symbols:
+        symbol = value.strip().upper()
+        if re.fullmatch(r"\d{6}\.(SH|SZ|BJ|CSI|TI)", symbol) and symbol not in cleaned:
+            cleaned.append(symbol)
+        if len(cleaned) >= SIDEBAR_INDEX_SYMBOLS_MAX:
+            break
+    save({"sidebar_index_symbols": cleaned, "sidebar_indexes_when_realtime_off": bool(always_show)})
+    return {"sidebar_index_symbols": cleaned, "sidebar_indexes_when_realtime_off": get_sidebar_indexes_when_realtime_off()}
 
 
 def get_realtime_pull_stock() -> bool:

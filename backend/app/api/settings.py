@@ -668,8 +668,12 @@ class MiningSchedulePrefs(BaseModel):
 def get_preferences() -> dict:
     """返回用户偏好设置。"""
     from app.services import preferences
+    from app.services.index_const import CORE_INDEX_SYMBOLS
+    sidebar_indices = preferences.get_sidebar_index_symbols()
     return {
         "realtime_quotes_enabled": preferences.get_realtime_quotes_enabled(),
+        "sidebar_index_symbols": list(CORE_INDEX_SYMBOLS) if sidebar_indices is None else sidebar_indices,
+        "sidebar_indexes_when_realtime_off": preferences.get_sidebar_indexes_when_realtime_off(),
         "realtime_allowed": _realtime_allowed(),
         "watchlist_groups_in_nav": preferences.get_watchlist_groups_in_nav(),
         "minute_sync_enabled": preferences.get_minute_sync_enabled(),
@@ -1239,6 +1243,21 @@ class RealtimeQuotesPrefs(BaseModel):
 class RealtimeQuoteScopePrefs(BaseModel):
     realtime_pull_stock: bool | None = None
     realtime_pull_etf: bool | None = None
+
+
+class SidebarIndexPrefs(BaseModel):
+    sidebar_index_symbols: list[str] = Field(default_factory=list, max_length=8)
+    sidebar_indexes_when_realtime_off: bool = True
+
+
+@router.put("/preferences/sidebar-indexes")
+def update_sidebar_index_preferences(req: SidebarIndexPrefs) -> dict:
+    """保存侧栏指数自选; 行情总览依旧固定使用核心四只指数。"""
+    from app.services import preferences
+    return preferences.set_sidebar_index_preferences(
+        req.sidebar_index_symbols,
+        req.sidebar_indexes_when_realtime_off,
+    )
 
 
 @router.put("/preferences/realtime-quotes")

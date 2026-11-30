@@ -9,14 +9,32 @@ get_realtime_indices(symbols) 补拉指数 — A 股快照普遍不含指数
 from __future__ import annotations
 
 import time
+from datetime import date
 from types import SimpleNamespace
 from typing import ClassVar
 
 import polars as pl
 
+from app.api.intraday import index_quotes
 from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
 from app.services import quote_service as qs
 from app.services.index_const import CORE_INDEX_SYMBOLS
+
+
+def test_index_quotes_use_local_close_only_for_missing_selected_symbols():
+    def read_daily(_sql, params):
+        assert params == ["000300.SH"]
+        return [("000300.SH", date(2026, 11, 30), 4400, 4000)]
+
+    state = SimpleNamespace(
+        quote_service=SimpleNamespace(get_index_quotes=lambda _: pl.DataFrame({"symbol": ["000001.SH"], "close": [3500.]})),
+        repo=SimpleNamespace(execute_all=read_daily),
+    )
+    result = index_quotes(SimpleNamespace(app=SimpleNamespace(state=state)), "000001.SH,000300.SH")
+    assert result["rows"][0] == {"symbol": "000001.SH", "close": 3500.}
+    assert result["rows"][1]["symbol"] == "000300.SH"
+    assert result["rows"][1]["source"] == "index_daily"
+    assert result["rows"][1]["change_pct"] == 10
 
 
 class _FakeProvider:
@@ -104,6 +122,52 @@ def test_custom_provider_monitor_indices_join_fetch(monkeypatch):
     service._fetch_full_market_quotes()
 
     assert provider.index_calls == [sorted(set(CORE_INDEX_SYMBOLS) | BENCHMARK_INDEX_SYMBOLS | {"000300.SH"})]
+
+
+def test_custom_provider_sidebar_indices_are_subscribed_only_from_local_catalog(monkeypatch):
+    from types import SimpleNamespace
+    from app.services import preferences
+
+    monkeypatch.setattr(preferences, "get_sidebar_index_symbols", lambda: ["000300.SH", "999999.SH"])
+    provider = _FakeProvider([_stock_rec()], [_index_rec("000300.SH"), _index_rec("999999.SH")])
+    service, captured, _replacements = _service_with_provider(monkeypatch, provider)
+    service._repo = SimpleNamespace(get_index_symbol_set=lambda: set(CORE_INDEX_SYMBOLS) | {"000300.SH"})
+
+    service._fetch_full_market_quotes()
+
+    expected_base = sorted(set(CORE_INDEX_SYMBOLS) | BENCHMARK_INDEX_SYMBOLS)
+    assert provider.index_calls == [expected_base, ["000300.SH"]]
+    assert "000300.SH" in {record["symbol"] for record in captured[0]}
+    assert "999999.SH" not in {record["symbol"] for record in captured[0]}
+
+
+def test_failed_sidebar_batch_does_not_block_core_index_batch(monkeypatch):
+    from app.services import preferences
+
+    class ProviderRejectsUnknown:
+        def __init__(self):
+            self.index_calls: list[list[str]] = []
+
+        def get_realtime(self):
+            return [_stock_rec()]
+
+        def get_realtime_indices(self, symbols):
+            self.index_calls.append(list(symbols))
+            if "000985.SH" in symbols:
+                raise RuntimeError("upstream batch rejects unsupported index")
+            return [_index_rec(symbol) for symbol in symbols]
+
+    monkeypatch.setattr(preferences, "get_sidebar_index_symbols", lambda: ["000985.SH"])
+    provider = ProviderRejectsUnknown()
+    service, captured, replacements = _service_with_provider(monkeypatch, provider)
+    service._repo = SimpleNamespace(get_index_symbol_set=lambda: set(CORE_INDEX_SYMBOLS) | {"000985.SH"})
+
+    service._fetch_full_market_quotes()
+
+    core = sorted(set(CORE_INDEX_SYMBOLS) | BENCHMARK_INDEX_SYMBOLS)
+    assert provider.index_calls == [core, ["000985.SH"]]
+    assert "000001.SH" in {record["symbol"] for record in captured[0]}
+    assert replacements == [False]
 
 
 def test_custom_provider_without_indices_protocol_is_silent(monkeypatch):

@@ -62,6 +62,23 @@ def test_interval_setter_invalidates_cache(_isolated):
     assert preferences.load()["realtime_quote_interval"] == 2.0
 
 
+def test_sidebar_index_preferences_keep_unconfigured_distinct_from_explicit_empty(_isolated):
+    assert preferences.get_sidebar_index_symbols() is None
+    preferences.save({"indices_nav_pinned": False})
+    assert preferences.get_sidebar_indexes_when_realtime_off() is False
+    saved = preferences.set_sidebar_index_preferences([], False)
+    assert saved == {"sidebar_index_symbols": [], "sidebar_indexes_when_realtime_off": False}
+    assert preferences.get_sidebar_index_symbols() == []
+    assert preferences.get_sidebar_indexes_when_realtime_off() is False
+
+
+def test_sidebar_index_preferences_normalize_deduplicate_and_limit(_isolated):
+    symbols = ["000300.sh", "000300.SH", "invalid", *[f"{code:06d}.SH" for code in range(1, 15)]]
+    saved = preferences.set_sidebar_index_preferences(symbols, True)
+    assert saved["sidebar_index_symbols"] == ["000300.SH", *[f"{code:06d}.SH" for code in range(1, 8)]]
+    assert preferences.get_sidebar_indexes_when_realtime_off() is True
+
+
 def test_load_returns_copy_not_cached_object(_isolated):
     _isolated.write_text(json.dumps({"k": [1, 2]}), encoding="utf-8")
     first = preferences.load()

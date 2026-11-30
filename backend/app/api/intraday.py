@@ -60,7 +60,7 @@ def _get_quote_service(request: Request):
 
 
 def _fallback_index_quotes_from_daily(request: Request, symbols: list[str] | None = None) -> list[dict]:
-    """实时指数缓存为空时，从本地指数日 K 取最近收盘价作为兜底。"""
+    """从本地指数日 K 取实时缓存缺失标的的最近收盘价。"""
     repo = getattr(request.app.state, "repo", None)
     if not repo:
         return []
@@ -145,6 +145,11 @@ def index_quotes(
     if not rows:
         rows = _fallback_index_quotes_from_daily(request, symbol_list)
         return {"rows": rows, "count": len(rows), "source": "index_daily"}
+    if symbol_list:
+        present = {row["symbol"] for row in rows}
+        missing = list(dict.fromkeys(symbol for symbol in symbol_list if symbol not in present))
+        if missing:
+            rows.extend(_fallback_index_quotes_from_daily(request, missing))
     return {"rows": rows, "count": len(rows), "source": "realtime"}
 
 

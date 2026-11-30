@@ -2581,6 +2581,8 @@ export interface Preferences {
   stock_preview_daily_bars?: number
   stock_info_bar_layout?: StockInfoBarLayout | null
   realtime_quotes_enabled: boolean
+  sidebar_index_symbols?: string[]
+  sidebar_indexes_when_realtime_off?: boolean
   watchlist_groups_in_nav: boolean
   minute_sync_enabled: boolean
   minute_sync_days: number
@@ -3010,6 +3012,10 @@ export const api = {
     }),
 
   settings: () => request<SettingsState>('/api/settings'),
+  saveSidebarIndexPreferences: (sidebar_index_symbols: string[], sidebar_indexes_when_realtime_off: boolean) =>
+    request<{ sidebar_index_symbols: string[]; sidebar_indexes_when_realtime_off: boolean }>('/api/settings/preferences/sidebar-indexes', {
+      method: 'PUT', body: JSON.stringify({ sidebar_index_symbols, sidebar_indexes_when_realtime_off }),
+    }),
   aiProfiles: () => request<AiProfilesState>('/api/settings/ai/profiles'),
   createAiProfile: (profile: { name: string } & AiSettingsPayload) =>
     request<AiProfilesState>('/api/settings/ai/profiles', { method: 'POST', body: JSON.stringify(profile) }),

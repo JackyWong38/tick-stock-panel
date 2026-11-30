@@ -20,10 +20,12 @@ import { QK } from '@/lib/queryKeys'
 import { useCardFlash, cardFlashCls } from '@/lib/useCardFlash'
 import { toast } from '@/components/Toast'
 import { DepthConfigContent } from '@/components/data/DepthConfigCard'
+import { CORE_INDEXES } from '@/components/Layout'
 
 // 卡片定位锚点: highlight=<anchor> 时该卡片滚动到视口中央并闪烁高亮。
 // 其他页面用 /settings?tab=monitoring&highlight=<anchor> 精确引导用户到某张卡片。
 const HighlightContext = createContext('')
+const DEFAULT_SIDEBAR_INDEX_SYMBOLS = CORE_INDEXES.map(item => item.symbol)
 
 // 页面 → 显示名
 const PAGE_LABELS: Record<string, string> = {
@@ -61,6 +63,41 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   // 盘中分钟增量 (Expert 专有): 间隔 (秒), 与后端 [3,120] clamp 对齐; 默认 6
   const minuteRefreshInterval = prefs?.minute_refresh_interval ?? 6
   const [minuteRefreshIntervalDraft, setMinuteRefreshIntervalDraft] = useState(minuteRefreshInterval)
+  const sidebarIndexCatalog = useQuery({
+    queryKey: QK.marketCatalog('index'),
+    queryFn: () => api.marketCatalog('index'),
+    staleTime: 10 * 60_000,
+  })
+  const [sidebarIndexSearch, setSidebarIndexSearch] = useState('')
+  const [sidebarIndexSymbolsDraft, setSidebarIndexSymbolsDraft] = useState<string[]>(prefs?.sidebar_index_symbols ?? DEFAULT_SIDEBAR_INDEX_SYMBOLS)
+  const [sidebarAlwaysShowDraft, setSidebarAlwaysShowDraft] = useState(prefs?.sidebar_indexes_when_realtime_off ?? true)
+  useEffect(() => {
+    setSidebarIndexSymbolsDraft(prefs?.sidebar_index_symbols ?? DEFAULT_SIDEBAR_INDEX_SYMBOLS)
+    setSidebarAlwaysShowDraft(prefs?.sidebar_indexes_when_realtime_off ?? true)
+  }, [prefs?.sidebar_index_symbols, prefs?.sidebar_indexes_when_realtime_off])
+  const saveSidebarIndexes = useMutation({
+    mutationFn: () => api.saveSidebarIndexPreferences(sidebarIndexSymbolsDraft, sidebarAlwaysShowDraft),
+    onSuccess: result => {
+      setSidebarIndexSymbolsDraft(result.sidebar_index_symbols)
+      setSidebarAlwaysShowDraft(result.sidebar_indexes_when_realtime_off)
+      qc.invalidateQueries({ queryKey: QK.preferences })
+      qc.invalidateQueries({ queryKey: [...QK.indexQuotes, 'sidebar'] })
+      toast('侧栏指数设置已保存', 'success')
+    },
+    onError: (error: Error) => toast(error.message || '保存侧栏指数设置失败', 'error'),
+  })
+  const selectedSidebarSet = new Set(sidebarIndexSymbolsDraft)
+  const sidebarChoices = new Map<string, string>(CORE_INDEXES.map(item => [item.symbol, item.name]))
+  for (const item of sidebarIndexCatalog.data?.rows ?? []) {
+    if (!sidebarChoices.has(item.symbol)) sidebarChoices.set(item.symbol, item.name || item.symbol)
+  }
+  for (const symbol of sidebarIndexSymbolsDraft) {
+    if (!sidebarChoices.has(symbol)) sidebarChoices.set(symbol, symbol)
+  }
+  const sidebarQuery = sidebarIndexSearch.trim().toLowerCase()
+  const filteredSidebarIndexes = Array.from(sidebarChoices, ([symbol, name]) => ({ symbol, name }))
+    .filter(item => item.name.toLowerCase().includes(sidebarQuery) || item.symbol.toLowerCase().includes(sidebarQuery))
+    .slice(0, 80)
   // 盘中增量服务状态 (15s 轮询; 无服务时 available=false)
   const refreshStatus = useQuery({
     queryKey: ['minute-refresh-status'],
@@ -401,6 +438,33 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
                 {intervalDraft !== interval ? '2秒后保存' : `${minInterval}s — ${maxInterval}s`}
               </span>
             </div>
+          </div>
+        </Card>
+
+        <Card icon={Activity} title="侧栏指数">
+          <p className="mb-3 text-xs text-secondary">侧栏默认保留四只核心指数，可再自选最多 8 只。仅按所选代码补拉指数行情，不会订阅全市场指数；看板总览仍固定显示四只核心指数。</p>
+          <label className="flex items-center gap-2 text-sm text-foreground">
+            <input type="checkbox" checked={sidebarAlwaysShowDraft} onChange={event => setSidebarAlwaysShowDraft(event.target.checked)} />
+            实时行情关闭时仍显示侧栏指数
+          </label>
+          <div className="mt-3 flex gap-2">
+            <input value={sidebarIndexSearch} onChange={event => setSidebarIndexSearch(event.target.value)} placeholder="搜索指数名称或代码" className="h-9 min-w-0 flex-1 rounded-lg bg-base px-3 text-xs text-foreground ring-1 ring-border/30 focus:outline-none focus:ring-2 focus:ring-accent/30" />
+            <span className="self-center text-[11px] text-muted">{sidebarIndexSymbolsDraft.length}/8</span>
+          </div>
+          {sidebarIndexCatalog.isError && <p className="mt-3 text-xs text-warning">指数目录暂不可用，仍可调整已选指数。</p>}
+          <div className="mt-2 max-h-56 space-y-1 overflow-auto rounded-lg border border-border/50 p-2">
+              {filteredSidebarIndexes.map(item => {
+                const checked = selectedSidebarSet.has(item.symbol)
+                return <label key={item.symbol} className="flex items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-elevated">
+                  <input type="checkbox" checked={checked} disabled={!checked && sidebarIndexSymbolsDraft.length >= 8} onChange={() => setSidebarIndexSymbolsDraft(current => checked ? current.filter(symbol => symbol !== item.symbol) : [...current, item.symbol])} />
+                  <span className="min-w-0 flex-1 truncate text-foreground">{item.name ?? item.symbol}</span>
+                  <span className="font-mono text-muted">{item.symbol}</span>
+                </label>
+              })}
+              {filteredSidebarIndexes.length === 0 && <p className="px-2 py-5 text-center text-xs text-muted">没有匹配的指数</p>}
+          </div>
+          <div className="mt-3 flex justify-end">
+            <button type="button" disabled={!prefs || saveSidebarIndexes.isPending} onClick={() => saveSidebarIndexes.mutate()} className="h-8 rounded-lg bg-accent px-3 text-xs font-medium text-white disabled:opacity-50">{saveSidebarIndexes.isPending ? '保存中…' : '保存侧栏指数'}</button>
           </div>
         </Card>
 

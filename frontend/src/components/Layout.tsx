@@ -73,7 +73,6 @@ export const CORE_INDEXES = [
   { symbol: '000680.SH', name: '科创综指' },
 ] as const
 
-type CoreIndex = (typeof CORE_INDEXES)[number]
 
 /** 亮/暗主题切换 — 状态存 localStorage, 生效见 lib/theme.ts */
 function ThemeToggle() {
@@ -124,12 +123,13 @@ function MonitorBadge({ active }: { active: boolean }) {
   )
 }
 
-function SidebarIndexQuotes({ rows, items }: { rows: IndexQuote[] | undefined; items: readonly CoreIndex[] }) {
+function SidebarIndexQuotes({ rows, items }: { rows: IndexQuote[] | undefined; items: readonly { symbol: string; name: string }[] }) {
   const { pathname, search } = useLocation()
   const selected = pathname === '/indices' ? new URLSearchParams(search).get('symbol') || items[0]?.symbol : null
   const quoteBySymbol = new Map((rows ?? []).map(q => [q.symbol, q]))
+  const isCoreList = items.length === CORE_INDEXES.length && items.every(item => CORE_INDEXES.some(core => core.symbol === item.symbol))
   return (
-    <div className="tsp-sidebar-indices" aria-label="四大指数" role="group">
+    <div className="tsp-sidebar-indices" aria-label={isCoreList ? '四大指数' : '侧栏指数'} role="group">
       {items.map(item => {
         const q = quoteBySymbol.get(item.symbol)
         const value = q?.last_price ?? q?.close
@@ -140,7 +140,7 @@ function SidebarIndexQuotes({ rows, items }: { rows: IndexQuote[] | undefined; i
             to={`/indices?symbol=${encodeURIComponent(item.symbol)}`}
             aria-current={selected === item.symbol ? 'page' : undefined}
             className="tsp-sidebar-index"
-            title={`${item.name} ${item.symbol}`}
+            title={`${item.name} ${item.symbol}${q?.source === 'index_daily' ? ' · 最近收盘' : ''}`}
           >
             <span className="truncate text-secondary">{item.name}</span>
             <span className="truncate text-right font-mono text-[10px] tabular-nums text-foreground">{fmtIndexValue(value)}</span>
@@ -548,12 +548,26 @@ export function Layout() {
     setNavState(next)
     setUiPref('tf-nav-state', next)
   }
-  // 指数条: 固定核心四只 (产品契约, 不再可配置), 常驻显示
-  const sidebarIndexes = CORE_INDEXES
+  // 总览保留核心四只; 侧栏只额外订阅用户明确自选的指数。
+  const selectedSidebarIndexes = prefs?.sidebar_index_symbols ?? CORE_INDEXES.map(item => item.symbol)
+  const showSidebarIndexes = realtimeEnabled || (prefs?.sidebar_indexes_when_realtime_off ?? true)
+  const coreSymbols = new Set<string>(CORE_INDEXES.map(item => item.symbol))
+  const hasExtraSidebarIndexes = selectedSidebarIndexes.some(symbol => !coreSymbols.has(symbol))
+  const sidebarCatalog = useQuery({
+    queryKey: QK.marketCatalog('index'),
+    queryFn: () => api.marketCatalog('index'),
+    enabled: hasExtraSidebarIndexes,
+    staleTime: 10 * 60_000,
+  })
+  const catalogNames = new Map((sidebarCatalog.data?.rows ?? []).map(item => [item.symbol, item.name ?? item.symbol]))
+  const sidebarIndexes = selectedSidebarIndexes.map(symbol => {
+    const core = CORE_INDEXES.find(item => item.symbol === symbol)
+    return core ?? { symbol, name: catalogNames.get(symbol) ?? symbol }
+  })
   const { data: sidebarIndexQuotes } = useQuery({
-    queryKey: [...QK.indexQuotes, 'sidebar', 'core'] as const,
+    queryKey: [...QK.indexQuotes, 'sidebar', ...sidebarIndexes.map(item => item.symbol)] as const,
     queryFn: () => api.indexQuotes(sidebarIndexes.map(p => p.symbol)),
-    enabled: sidebarIndexes.length > 0,
+    enabled: sidebarIndexes.length > 0 && showSidebarIndexes,
     placeholderData: (prev) => prev,
   })
 
@@ -972,7 +986,7 @@ export function Layout() {
                   </div>
                 )}
               {!isWatchlistMode && (!realtimeUnavailable || !!realtimeProviderName) && (
-                <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
+                  showSidebarIndexes && <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
               )}
             </section>
           )}

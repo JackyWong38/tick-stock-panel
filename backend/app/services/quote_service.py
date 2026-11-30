@@ -899,18 +899,37 @@ class QuoteService:
                         # attach_deviation_columns_today 实时外推; 展示层仍按核心
                         # 四只过滤, 多拉的指数不进侧栏。
                         from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
-                        wanted = sorted(
+                        known_indices = set(self._repo.get_index_symbol_set()) if self._repo else set(CORE_INDEX_SYMBOLS)
+                        saved_sidebar_indexes = preferences.get_sidebar_index_symbols()
+                        selected_sidebar_indexes = set(
+                            saved_sidebar_indexes if saved_sidebar_indexes is not None else CORE_INDEX_SYMBOLS
+                        ) & known_indices
+                        base_wanted = sorted(
                             set(CORE_INDEX_SYMBOLS)
                             | BENCHMARK_INDEX_SYMBOLS
                             | self._collect_monitor_index_symbols()
                             | demand["index"]
                         )
                         try:
-                            fetched_indices = fetch_indices(wanted)
+                            fetched_indices = fetch_indices(base_wanted)
                             if fetched_indices is None:
                                 replace_index_cache = False
                             else:
                                 records = records + fetched_indices
+                            # User-selected indices use an isolated best-effort
+                            # request. Some public providers reject a batch when
+                            # one vendor-specific symbol is unsupported.
+                            extra_sidebar_indexes = sorted(selected_sidebar_indexes - set(base_wanted))
+                            if extra_sidebar_indexes:
+                                try:
+                                    extra_records = fetch_indices(extra_sidebar_indexes)
+                                    if extra_records is None:
+                                        replace_index_cache = False
+                                    else:
+                                        records = records + extra_records
+                                except Exception as sidebar_exc:  # noqa: BLE001 -- isolate optional sidebar symbols
+                                    logger.warning("侧栏自选指数补拉失败，保留原指数快照: %s", sidebar_exc)
+                                    replace_index_cache = False
                         except Exception as e:  # noqa: BLE001
                             logger.warning("自定义源指数行情拉取失败: %s", e)
                             replace_index_cache = False
@@ -945,6 +964,9 @@ class QuoteService:
             from app.services import preferences
             all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
             core_index_symbols = set(CORE_INDEX_SYMBOLS)
+            # Persisted sidebar preferences may reference indices removed from the
+            # local catalogue. Keep those out of request batches until re-added.
+            sidebar_index_symbols = set(preferences.get_sidebar_index_symbols() or ()) & all_index_symbols
             all_index_symbols.update(core_index_symbols)
             # 指数监控规则标的并入显式拉取 (quotes.get 按码覆盖)
             monitor_index_symbols = self._collect_monitor_index_symbols()
@@ -973,7 +995,7 @@ class QuoteService:
             # Demand supplements the existing universes; a watchlist/detail must not
             # require enabling a full-market ETF pull, nor issue duplicate stock pulls.
             from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
-            base_indices = core_index_symbols | BENCHMARK_INDEX_SYMBOLS | monitor_index_symbols
+            base_indices = core_index_symbols | BENCHMARK_INDEX_SYMBOLS | monitor_index_symbols | sidebar_index_symbols
             _core_syms = sorted(base_indices | demand["index"])
             partial_assets = set()
             received = {q.get("symbol") for q in resp}
