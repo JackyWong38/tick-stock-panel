@@ -119,10 +119,9 @@ function tagCls(active: boolean, disabled = false, interactive = true) {
   }`
 }
 
-/** 源名 → 展示名 (特殊值 + 候选/待就绪表查找, 找不到回退原始名) */
+/** 源名 → 展示名 (候选/待就绪表查找, 找不到回退原始名) */
 function displayOfName(matrix: CapabilityMatrix | undefined, name: string): string {
   if (name === 'tickflow') return 'TickFlow'
-  if (name === 'same_as_daily') return '跟随日K'
   for (const cap of matrix?.capabilities ?? []) {
     const hit = cap.candidates.find(c => c.name === name) ?? cap.pending.find(c => c.name === name)
     if (hit) return hit.display
@@ -151,10 +150,11 @@ function patchMatrix(
 /** 单个能力卡: 当前生效提供方 + 候选切换标签。
  *  candidates 只含当前可提供该能力的源; 未就绪源 (pending) 置灰提示;
  *  生效源无法提供该能力 (usable=False, 无论档位不足还是源未就绪) 时显示琥珀警示。 */
-function CapabilityCard({ cap, pendingKey, onSelect }: {
+function CapabilityCard({ cap, pendingKey, onSelect, action }: {
   cap: CapabilityRoute
   pendingKey: string | null
   onSelect: (field: ProviderField, provider: string) => void
+  action?: React.ReactNode
 }) {
   const Icon = CAP_ICON[cap.id] ?? Database
   const busy = (provider: string) => pendingKey === `${cap.field}:${provider}`
@@ -239,12 +239,13 @@ function CapabilityCard({ cap, pendingKey, onSelect }: {
           </span>
         )}
       </div>
+      {action}
     </div>
   )
 }
 
 /** 能力路由区 (页面主视图): 每个能力一张卡, 点候选标签即刻切换 (乐观更新) */
-function CapabilityRoutingSection() {
+export function CapabilityRoutingSection() {
   const qc = useQueryClient()
   const matrix = useQuery({ queryKey: QK.capabilityMatrix, queryFn: api.capabilityMatrix })
   const [pendingKey, setPendingKey] = useState<string | null>(null)
@@ -311,6 +312,12 @@ function CapabilityRoutingSection() {
 
   const list = matrix.data?.capabilities ?? []
   const anyCustom = list.some(c => c.current !== c.default)
+  const dailyRoute = list.find(cap => cap.field === 'daily_data_provider')
+  const adjustment = list.find(cap => cap.field === 'adj_factor_provider')
+  const dailyAdjustmentSource = dailyRoute?.usable
+    ? adjustment?.candidates.find(source => source.name === dailyRoute.effective && source.available)
+    : undefined
+  const adjustmentMatchesDaily = dailyAdjustmentSource?.name === adjustment?.effective
 
   return (
     <section className="rounded-card border border-border bg-surface p-5">
@@ -363,6 +370,25 @@ function CapabilityRoutingSection() {
               cap={cap}
               pendingKey={pendingKey}
               onSelect={(field, provider) => routeMut.mutate({ field, provider })}
+              action={cap.field === 'adj_factor_provider' && (
+                <div className="mt-2 space-y-1">
+                  <button
+                    type="button"
+                    disabled={!dailyAdjustmentSource || adjustmentMatchesDaily || routeMut.isPending || resetMut.isPending}
+                    onClick={() => {
+                      if (dailyAdjustmentSource) routeMut.mutate({ field: 'adj_factor_provider', provider: dailyAdjustmentSource.name })
+                    }}
+                    className="rounded px-2 py-1 text-[11px] font-medium text-accent hover:bg-accent/10 disabled:text-muted"
+                  >
+                    使用日 K 数据源
+                  </button>
+                  <p className="text-[10px] text-muted">
+                    {!dailyAdjustmentSource ? '当前日 K 数据源的除权能力不可用。'
+                      : adjustmentMatchesDaily ? `已使用 ${dailyAdjustmentSource.display}`
+                        : `将除权单独切换为 ${dailyAdjustmentSource.display}`}
+                  </p>
+                </div>
+              )}
             />
           ))}
         </div>
@@ -597,13 +623,12 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
 
   const selectedCustom = customList.find(s => s.name === selected)
 
-  // ===== 各能力当前的有效提供方 (除权 same_as_daily = 跟随日K) =====
+  // ===== 各能力当前的有效提供方 =====
   // 用于能力芯片"服务中"态与详情卡标识: 路由切换在上方能力路由区, 这里只读展示
   const dailyPref = prefs.data?.daily_data_provider || 'tickflow'
-  const adjPref = prefs.data?.adj_factor_provider || 'same_as_daily'
   const effProvider: Record<string, string> = {
     daily: dailyPref,
-    adj_factor: adjPref === 'same_as_daily' ? dailyPref : adjPref,
+    adj_factor: prefs.data?.adj_factor_provider || 'tickflow',
     minute: prefs.data?.minute_data_provider || 'tickflow',
     full_minute: prefs.data?.full_minute_data_provider || 'tickflow',
     realtime: prefs.data?.realtime_data_provider || 'tickflow',

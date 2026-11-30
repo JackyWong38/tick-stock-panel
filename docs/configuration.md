@@ -16,6 +16,8 @@ TICKFLOW_API_KEY=              # 留空 = None 模式(历史日K免费);填 Key 
 
 TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(YAML 声明自有接口见 [custom-data-source.md](./custom-data-source.md),插件开发见 [plugin-development.md](./plugin-development.md)),在面板 **设置 → 数据源** 切换。
 
+当前日 K 数据源也能提供除权因子时，可在「能力路由 → 除权因子」点「使用日 K 数据源」。这会保存本次选中的除权来源，之后仍可独立修改日 K 或除权路由。
+
 - **留空(None 模式)**:通过 free-api 使用历史日 K(当日数据盘后 1-2 小时可用),**无需付费**即可体验核心策略/回测功能
 - **填入 API Key**:按你的订阅档位解锁更多能力
 
