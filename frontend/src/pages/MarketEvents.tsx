@@ -95,6 +95,7 @@ export function MarketEvents() {
     queryKey: ['market-events', kind, direction, source, search, page],
     queryFn: () => api.marketEvents(kind, direction, search, page, source),
     staleTime: 15_000,
+    refetchInterval: 60_000,
     placeholderData: previous => previous,
   })
   const refresh = () => qc.invalidateQueries({ queryKey: ['market-events'] })
@@ -195,7 +196,7 @@ export function MarketEvents() {
                 使用该条消息发布日前已完成的样本，同一股票同一天的同类公告只计一次，少于 {list.data?.min_samples ?? 30} 个样本时留空。
               </p>
             </details>
-            <span>上次同步 {list.data?.last_sync?.slice(0, 19).replace('T', ' ') ?? '尚未同步'}</span>
+            <span>每两小时自动同步 · 上次同步 {list.data?.last_sync?.slice(0, 19).replace('T', ' ') ?? '尚未同步'}</span>
           </div>
           {sync.data && <p role="status" className="mt-2 text-xs text-secondary">
             本轮读取 {sync.data.counts.notice} 条公告关联、{sync.data.counts.news} 条快讯

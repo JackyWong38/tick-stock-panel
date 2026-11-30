@@ -1,9 +1,12 @@
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import polars as pl
+
+from app.jobs import daily_pipeline
 from app.market_time import CN_TZ
+from app.services import market_events
 from app.services.market_events import (
     _collect_outcomes,
     add_manual,
@@ -12,6 +15,39 @@ from app.services.market_events import (
     probabilities,
 )
 from app.services.market_position import position_signal
+from app.tickflow.capabilities import CapabilitySet
+
+
+def test_market_events_register_two_hour_sync_and_resume_saved_schedule(tmp_path, monkeypatch):
+    now = datetime(2026, 11, 30, 12, tzinfo=CN_TZ)
+    monkeypatch.setattr(market_events, "cn_now", lambda: now)
+    assert market_events.next_sync_at(tmp_path) == now
+    with market_events._db(tmp_path) as db:
+        db.execute("INSERT INTO state VALUES (?, ?)", ("last_sync", (now - timedelta(minutes=45)).isoformat()))
+    monkeypatch.setattr(daily_pipeline.AsyncIOScheduler, "start", lambda self: None)
+    scheduler = daily_pipeline.start_scheduler(SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)), CapabilitySet())
+    job = scheduler.get_job("market_events_sync")
+    assert job.func is market_events.scheduled_sync
+    assert job.args == (tmp_path,)
+    assert job.trigger.interval == timedelta(hours=2)
+    assert job.next_run_time == now + timedelta(minutes=75)
+    assert job.coalesce and job.max_instances == 1
+
+
+def test_scheduled_news_sync_uses_recent_feed_and_yields_to_manual_sync(tmp_path, monkeypatch):
+    runs = []
+
+    def fake_sync(data_dir, *, history=False):
+        runs.append((data_dir, history))
+        return {"counts": {"notice": 4, "news": 3}}
+
+    with monkeypatch.context() as mock:
+        mock.setattr(market_events, "sync", fake_sync)
+        market_events.scheduled_sync(tmp_path)
+    assert runs == [(tmp_path, False)]
+
+    with market_events._sync_lock:
+        assert market_events.scheduled_sync(tmp_path) is None
 
 
 def test_event_direction_and_outcome_cutoff():

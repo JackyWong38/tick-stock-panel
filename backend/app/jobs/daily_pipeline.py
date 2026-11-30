@@ -24,7 +24,7 @@ from app.config import settings
 from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import cn_today
 from app.parquet import parquet_glob
-from app.services import index_sync, instrument_sync, kline_sync
+from app.services import index_sync, instrument_sync, kline_sync, market_events
 from app.services import preferences as _prefs
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.pools import get_pool
@@ -1328,12 +1328,26 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
 
     工作日 09:10 — 同步个股维表
     工作日 HH:MM — 盘后管道（时间由用户偏好决定，默认 15:35）
+    每两小时 — 同步公司公告与财经快讯
     """
     from app.services import preferences
     sched = preferences.get_pipeline_schedule()
     inst_sched = preferences.get_instruments_schedule()
 
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
+
+    data_dir = repo.store.data_dir
+    market_events_first_sync = market_events.next_sync_at(data_dir)
+    scheduler.add_job(
+        market_events.scheduled_sync,
+        trigger=IntervalTrigger(seconds=int(market_events.SYNC_INTERVAL.total_seconds())),
+        args=(data_dir,),
+        next_run_time=market_events_first_sync,
+        id="market_events_sync",
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=1800,
+    )
 
     # 盘前: 同步 instruments（时间由偏好决定）
     def _instruments_task(on_progress=None):
@@ -1446,6 +1460,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                     review_sched["hour"], review_sched["minute"])
 
     scheduler.start()
+    logger.info("market events auto-sync every two hours; next at %s", market_events_first_sync.isoformat())
     logger.info("scheduler started; instruments@%02d:%02d, pipeline@%02d:%02d, depth@%02d:%02d mon-fri",
                 inst_sched["hour"], inst_sched["minute"], sched["hour"], sched["minute"],
                 depth_sched["hour"], depth_sched["minute"])

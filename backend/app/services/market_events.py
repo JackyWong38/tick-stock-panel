@@ -32,6 +32,7 @@ SOURCE_NAMES = {"eastmoney": "东方财富公告", "sina": "新浪财经快讯",
                 "ths": "同花顺财经快讯", "manual": "手动记录"}
 MIN_SAMPLES = 30
 LOOKBACK_DAYS = 60
+SYNC_INTERVAL = timedelta(hours=2)
 _sync_lock = threading.Lock()
 _outcome_work = SharedWork("market-event-outcomes", max_entries=2, max_pending=2)
 _RULES = (
@@ -299,6 +300,33 @@ def sync(data_dir: Path, *, history: bool = False) -> dict:
                 "sources": {key: len(ids) for key, ids in source_ids.items()}}
     finally:
         _sync_lock.release()
+
+
+def next_sync_at(data_dir: Path) -> datetime:
+    """Resume the two-hour schedule from the most recent saved sync."""
+    now = cn_now()
+    try:
+        with _db(data_dir) as db:
+            stored = db.execute("SELECT value FROM state WHERE key='last_sync'").fetchone()
+        if stored:
+            latest = datetime.fromisoformat(stored[0])
+            if latest.tzinfo is None:
+                latest = latest.replace(tzinfo=CN_TZ)
+            if latest <= now:
+                return max(now, latest + SYNC_INTERVAL)
+    except (OSError, sqlite3.Error, ValueError):
+        logger.warning("无法读取事件最近同步时间，将在启动后重试", exc_info=True)
+    return now
+
+
+def scheduled_sync(data_dir: Path) -> None:
+    try:
+        result = sync(data_dir)
+    except WorkBusyError:
+        logger.info("已有事件同步正在运行，跳过本轮定时同步")
+        return
+    logger.info("事件与消息定时同步完成，读取 %d 条公告关联和 %d 条快讯",
+                result["counts"]["notice"], result["counts"]["news"])
 
 
 def add_manual(data_dir: Path, row: tuple) -> None:
