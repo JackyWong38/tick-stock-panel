@@ -8,7 +8,9 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -64,6 +66,7 @@ def client(tmp_path: Path, monkeypatch) -> TestClient:
     app = FastAPI()
     app.include_router(strategy_api.router)
     app.include_router(definitions_api.router)
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
     app.state.strategy_engine = StrategyEngine(strategy_dirs=[tmp_path / "strategies" / "custom"])
     yield TestClient(app, base_url="http://localhost", client=("127.0.0.1", 12345))
     for fid in loaded:
@@ -84,6 +87,63 @@ def test_export_bundle(client: TestClient) -> None:
 
 def test_export_unknown_strategy_404(client: TestClient) -> None:
     assert client.get("/api/strategies/custom_nope/bundle").status_code == 404
+
+
+def test_minute_red_streak_template_is_optional_until_explicit_import(
+    client: TestClient, tmp_path: Path
+) -> None:
+    listing = client.get("/api/strategies/templates")
+    assert listing.status_code == 200
+    template = listing.json()["templates"][0]
+    assert template["strategy_id"] == "minute_red_streak"
+    assert template["timeframes"] == ["1m"]
+    assert template["installed"] is False
+    assert not (tmp_path / "strategies" / "custom" / "minute_red_streak.py").exists()
+
+    imported = client.post("/api/strategies/templates/minute-red-streak/import")
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["strategy_id"] == "minute_red_streak"
+    strategy = client.app.state.strategy_engine.get("minute_red_streak")
+    assert strategy.execution_backend == "minute_filter"
+    assert strategy.meta["timeframes"] == ["1m"]
+    assert strategy.file_path == tmp_path / "strategies" / "custom" / "minute_red_streak.py"
+
+    snapshot = strategy_api.strategy_pool.load_snapshot()
+    assert "minute_red_streak" not in snapshot["pool"]
+    assert snapshot["meta"]["minute_red_streak"]["archived"] is False
+    assert client.get("/api/strategies/templates").json()["templates"][0]["installed"] is True
+
+    content = strategy.file_path.read_text(encoding="utf-8")
+    duplicate = client.post("/api/strategies/templates/minute-red-streak/import")
+    assert duplicate.status_code == 409
+    assert strategy.file_path.read_text(encoding="utf-8") == content
+
+
+def test_minute_red_streak_template_preserves_an_existing_historical_id(
+    client: TestClient, tmp_path: Path
+) -> None:
+    target = tmp_path / "strategies" / "custom" / "minute_red_streak.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = "# user-owned historical strategy\n"
+    target.write_text(original, encoding="utf-8")
+
+    response = client.post("/api/strategies/templates/minute-red-streak/import")
+
+    assert response.status_code == 409
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_concurrent_minute_red_streak_template_imports_never_overwrite(
+    client: TestClient,
+) -> None:
+    def install() -> int:
+        return client.post("/api/strategies/templates/minute-red-streak/import").status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = sorted(pool.map(lambda _: install(), range(2)))
+
+    assert statuses == [200, 409]
+    assert client.app.state.strategy_engine.get("minute_red_streak").execution_backend == "minute_filter"
 
 
 def test_inspect_and_apply_roundtrip(

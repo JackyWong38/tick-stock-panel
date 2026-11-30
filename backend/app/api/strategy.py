@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import re
+import threading
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -42,6 +43,7 @@ from app.strategy.scoring import (
 router = APIRouter(prefix="/api/strategies", tags=["strategies"])
 _MANAGE = [Depends(require_management)]
 logger = logging.getLogger(__name__)
+_MINUTE_TEMPLATE_IMPORT_LOCK = threading.Lock()
 
 # ── Helpers ──────────────────────────────────────────────────────────
 
@@ -363,6 +365,79 @@ def list_strategies(
     if migration:
         payload["legacy_migration"] = migration
     return payload
+
+
+@router.get("/templates")
+def list_strategy_templates(request: Request) -> dict:
+    """List importable strategy templates without adding them to a user's library."""
+    engine = _get_engine(request)
+    try:
+        engine.get("minute_red_streak")
+        installed = True
+    except ValueError:
+        installed = False
+    return {
+        "templates": [
+            {
+                "id": "minute-red-streak",
+                "strategy_id": "minute_red_streak",
+                "name": "分钟红7",
+                "description": "开盘前 7 根 1 分钟 K 至少 5 根收红，最高的 2 根均收红，并要求近 20 个交易日盘中触及过涨停。",
+                "asset_types": ["stock"],
+                "timeframes": ["1m"],
+                "installed": installed,
+            }
+        ]
+    }
+
+
+@router.post("/templates/{template_id}/import", dependencies=_MANAGE)
+def import_strategy_template(template_id: str, request: Request) -> dict:
+    """Install one reviewed template through the normal strategy validation path."""
+    if template_id != "minute-red-streak":
+        raise HTTPException(status_code=404, detail="策略模板不存在")
+
+    # Serialize installs so two simultaneous clicks cannot both pass the initial
+    # existence check and race to replace the same user-owned strategy file.
+    with _MINUTE_TEMPLATE_IMPORT_LOCK:
+        return _install_minute_red_streak_template(request)
+
+
+def _install_minute_red_streak_template(request: Request) -> dict:
+    engine = _get_engine(request)
+    try:
+        engine.get("minute_red_streak")
+    except ValueError:
+        pass
+    else:
+        raise HTTPException(status_code=409, detail="分钟红7策略已存在，未覆盖原有策略")
+
+    target_path = _data_dir(request) / "strategies" / "custom" / "minute_red_streak.py"
+    if target_path.exists():
+        raise HTTPException(status_code=409, detail="分钟红7策略文件已存在，未覆盖原文件")
+
+    template_path = Path(__file__).resolve().parents[1] / "strategy" / "templates" / "minute_red_streak.py"
+    if not template_path.is_file():
+        raise HTTPException(status_code=503, detail="分钟红7模板文件不可用")
+
+    try:
+        result = _save_strategy_code(
+            StrategyCodeSaveRequest(
+                code=template_path.read_text(encoding="utf-8"),
+                strategy_id="minute_red_streak",
+                target_source="custom",
+                mode="create",
+            ),
+            request,
+            trusted_minute_template=True,
+        )
+    except (OSError, ValueError) as exc:
+        try:
+            engine.get("minute_red_streak")
+        except ValueError:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=409, detail="分钟红7策略已存在，未覆盖原有策略") from exc
+    return result
 
 
 @router.get("/{strategy_id}")
@@ -831,10 +906,22 @@ def _restore_strategy_file(path: Path, previous_code: str | None) -> None:
         path.write_text(previous_code, encoding="utf-8")
 
 
-def _save_strategy_code(req: StrategyCodeSaveRequest, request: Request, *, legacy_ai_path: bool = False) -> dict:
+def _save_strategy_code(
+    req: StrategyCodeSaveRequest,
+    request: Request,
+    *,
+    legacy_ai_path: bool = False,
+    trusted_minute_template: bool = False,
+) -> dict:
     engine = _get_engine(request)
     data_dir = _data_dir(request)
-    result = save_strategy_code_core(req, engine, data_dir, legacy_ai_path=legacy_ai_path)
+    result = save_strategy_code_core(
+        req,
+        engine,
+        data_dir,
+        legacy_ai_path=legacy_ai_path,
+        trusted_minute_template=trusted_minute_template,
+    )
     _invalidate_strategy_runtime(request)
     return result
 
@@ -845,6 +932,7 @@ def save_strategy_code_core(
     data_dir: Path,
     *,
     legacy_ai_path: bool = False,
+    trusted_minute_template: bool = False,
 ) -> dict:
     """策略落盘 + 校验的**唯一**实现 (API 端点与 AI 助手工具共用)。
 
@@ -853,9 +941,12 @@ def save_strategy_code_core(
     不留下半截状态。调用方负责清缓存 (端点走 _invalidate_strategy_runtime)。
     """
     sid = _validate_strategy_id(req.strategy_id)
-    if legacy_ai_path:
-        if not (sid.startswith("ai_") or sid.startswith("custom_")):
-            raise ValueError("策略 ID 必须以 ai_ 或 custom_ 开头")
+    if trusted_minute_template and (
+        sid != "minute_red_streak" or req.target_source != "custom" or req.mode != "create"
+    ):
+        raise ValueError("分钟红7模板仅允许创建历史 ID 对应的自定义策略")
+    if legacy_ai_path and not (sid.startswith("ai_") or sid.startswith("custom_")):
+        raise ValueError("策略 ID 必须以 ai_ 或 custom_ 开头")
 
     existing: StrategyDef | None = None
     try:
@@ -866,7 +957,11 @@ def save_strategy_code_core(
     if not legacy_ai_path and req.mode == "create":
         if req.target_source == "ai" and not sid.startswith("ai_"):
             raise ValueError("AI 策略 ID 必须以 ai_ 开头")
-        if req.target_source == "custom" and not sid.startswith("custom_"):
+        if (
+            req.target_source == "custom"
+            and not sid.startswith("custom_")
+            and not (trusted_minute_template and sid == "minute_red_streak")
+        ):
             raise ValueError("自定义策略 ID 必须以 custom_ 开头")
 
     if legacy_ai_path:

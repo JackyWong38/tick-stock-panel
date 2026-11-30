@@ -5067,6 +5067,23 @@ export const api = {
     )
   },
 
+  strategyTemplates: () =>
+    request<{ templates: {
+      id: string
+      strategy_id: string
+      name: string
+      description: string
+      asset_types: string[]
+      timeframes: string[]
+      installed: boolean
+    }[] }>('/api/strategies/templates'),
+
+  importStrategyTemplate: (templateId: string) =>
+    request<{ ok: boolean; strategy_id: string; source: string }>('/api/strategies/templates/' + encodeURIComponent(templateId) + '/import', {
+      method: 'POST',
+      body: '{}',
+    }),
+
   strategyGet: (id: string) =>
     request<StrategyDetail>(`/api/strategies/${id}`),
 

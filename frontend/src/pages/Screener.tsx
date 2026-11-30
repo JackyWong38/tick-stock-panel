@@ -46,9 +46,6 @@ import {
   type ColumnConfig,
 } from '@/lib/screener-columns'
 
-// 获取策略为占位功能, 暂时隐藏入口; 恢复时改回 true
-const SHOW_STRATEGY_STORE = false
-
 export function Screener() {
   const [assetType, setAssetType] = useState<'stock' | 'etf'>('stock')
   // 周期显示筛选: 全部 / 日线 / 分钟 — 只过滤卡片显示, 不影响池和执行;
@@ -1079,18 +1076,15 @@ export function Screener() {
               <Sparkles className="h-3.5 w-3.5" />
               创建策略 · AI
             </button>
-            {/* 获取策略（占位，敬请期待）— 暂时隐藏 */}
-            {SHOW_STRATEGY_STORE && (
-              <button
-                onClick={() => setShowStore(true)}
-                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-btn
-                  border border-border bg-surface text-xs font-medium text-secondary
-                  hover:text-accent hover:border-accent/50 transition-colors cursor-pointer"
-              >
-                <Store className="h-3.5 w-3.5" />
-                获取策略
-              </button>
-            )}
+            <button
+              onClick={() => setShowStore(true)}
+              className="inline-flex items-center gap-1.5 h-7 px-3 rounded-btn
+                border border-border bg-surface text-xs font-medium text-secondary
+                hover:text-accent hover:border-accent/50 transition-colors cursor-pointer"
+            >
+              <Store className="h-3.5 w-3.5" />
+              获取策略
+            </button>
             {/* 默认基础参数: 之后新建策略默认使用的基础过滤配置 */}
             <div className="flex shrink-0 items-center gap-1.5">
               <ResourceTransferButton kind="strategy" />
@@ -1501,6 +1495,7 @@ export function Screener() {
       <StrategyStoreDialog
         open={showStore}
         onClose={() => setShowStore(false)}
+        onImported={() => { void qc.invalidateQueries({ queryKey: [...QK.screenerStrategies('all'), 'all'] }) }}
       />
     </>
   )
