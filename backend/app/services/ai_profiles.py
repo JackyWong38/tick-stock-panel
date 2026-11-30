@@ -192,8 +192,10 @@ def reset_active() -> None:
 def patch_active(updates: dict) -> dict:
     def save(book: ProfileBook) -> None:
         config = book.get(book.active)["config"]
-        if ("ai_base_url" in updates and "ai_api_key" not in updates and config["ai_api_key"]
-                and _origin(updates["ai_base_url"]) != _origin(config["ai_base_url"])):
+        address_changed = (
+            "ai_base_url" in updates and _origin(updates["ai_base_url"]) != _origin(config["ai_base_url"])
+        )
+        if address_changed and "ai_api_key" not in updates and config["ai_api_key"]:
             raise ValueError("更换 API 主机时请填写该服务商的 API Key")
         config.update(updates)
 
