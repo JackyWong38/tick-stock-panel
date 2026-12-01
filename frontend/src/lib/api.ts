@@ -438,6 +438,8 @@ export interface MarketCatalogItem extends IndexInstrument {
 export interface IndexQuote {
   symbol: string
   name?: string | null
+  date?: string | null
+  source?: string
   last_price?: number | null
   close?: number | null
   prev_close?: number | null
@@ -3717,6 +3719,8 @@ export const api = {
     ),
   marketCatalog: (assetType: MarketAssetType) =>
     request<{ rows: MarketCatalogItem[]; complete: boolean }>(`/api/index/catalog?asset_type=${assetType}`),
+  indexCatalogQuotes: (symbols: string[]) =>
+    request<{ rows: IndexQuote[] }>(`/api/index/quotes?${new URLSearchParams({ symbols: symbols.join(',') })}`),
   indexDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, assetType: MarketAssetType = 'index') =>
     request<{
       symbol: string

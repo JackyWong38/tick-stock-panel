@@ -163,6 +163,7 @@ export const QK = {
   klineMinuteRange:     (symbol: string, days: number) =>
                              ['kline-minute-range', symbol, days] as const,
   marketCatalog:        (assetType: 'index' | 'etf') => ['market-catalog', assetType] as const,
+  indexCatalogQuotes:   (symbols: string[]) => ['index-catalog-quotes', ...symbols] as const,
   indexDaily:           (symbol: string, start: string, end: string, assetType = 'index') =>
                              ['index-daily', symbol, start, end, assetType] as const,
   indexMinute:          (symbol: string, date: string, assetType = 'index') =>

@@ -13,6 +13,7 @@ type MinuteResponse = {
 }
 const fixtures = vi.hoisted(() => ({
   pending: [] as { symbol: string; day: string; resolve: (value: MinuteResponse) => void }[],
+  quotes: [] as string[][],
   mounts: 0,
 }))
 
@@ -23,9 +24,17 @@ vi.mock('@/lib/api', () => ({
       rows: assetType === 'etf' ? [
         { symbol: '510300.SH', name: '沪深300ETF', exchange: 'SH', categories: [], source: 'fuyao' },
         { symbol: '159915.SZ', name: '创业板ETF', exchange: 'SZ', categories: [], source: 'fuyao' },
-      ] : [],
+      ] : [
+        { symbol: '000004.SH', name: '工业指数', exchange: 'SH', categories: [], source: 'fuyao' },
+        ...Array.from({ length: 31 }, (_, index) => ({
+          symbol: `${880000 + index}.TI`, name: `概念指数 ${index}`, exchange: 'TI', categories: ['cn_concept'], source: 'fuyao',
+        })),
+      ],
     }),
-    indexQuotes: async () => ({ rows: [] }),
+    indexCatalogQuotes: async (symbols: string[]) => {
+      fixtures.quotes.push(symbols)
+      return { rows: symbols.map(symbol => ({ symbol, last_price: 188.12, change_pct: 3.21 })) }
+    },
     indexDaily: async (symbol: string) => ({
       symbol,
       rows: ['2026-09-09', '2026-09-10', '2026-09-11'].map(date => ({
@@ -61,6 +70,7 @@ let client: QueryClient
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   fixtures.pending.length = 0
+  fixtures.quotes.length = 0
   fixtures.mounts = 0
   host = document.createElement('div')
   document.body.append(host)
@@ -152,4 +162,40 @@ it('filters the ETF directory without filtering the current chart', async () => 
   await act(async () => target!.click())
   await settle()
   expect(host.querySelector('section h2')?.textContent).toBe('创业板ETF')
+})
+
+it('requests visible index quotes again when paging and filtering the catalog', async () => {
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={client}><Indices /></QueryClientProvider></MemoryRouter>,
+  ))
+  await settle()
+  const list = host.querySelector('aside')!
+  const indexRow = (symbol: string) => [...list.querySelectorAll('button')].find(button => button.textContent?.includes(symbol))
+  expect(indexRow('000004.SH')?.textContent).toContain('3.21%')
+  expect(fixtures.quotes.at(-1)).toHaveLength(30)
+  await act(async () => list.querySelector<HTMLButtonElement>('[aria-label="下一页"]')!.click())
+  await settle()
+  expect(indexRow('880030.TI')?.textContent).toContain('188.12')
+  expect(fixtures.quotes.at(-1)).toContain('880030.TI')
+
+  const filter = list.querySelector('select')!
+  await act(async () => {
+    filter.value = 'exchange'
+    filter.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await settle()
+  expect(fixtures.quotes.at(-1)).toContain('000004.SH')
+  expect(fixtures.quotes.at(-1)).not.toContain('880030.TI')
+  expect(indexRow('000004.SH')?.textContent).toContain('3.21%')
+
+  await act(async () => {
+    filter.value = 'all'
+    filter.dispatchEvent(new Event('change', { bubbles: true }))
+    const search = list.querySelector('input')!
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, '880030')
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await settle()
+  expect(fixtures.quotes.at(-1)).toEqual(['000001.SH', '880030.TI'])
+  expect(indexRow('880030.TI')?.textContent).toContain('3.21%')
 })

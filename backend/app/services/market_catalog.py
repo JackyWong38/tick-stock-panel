@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+import math
+from datetime import date, time, timedelta
 
 import polars as pl
 
 from app.data_providers import custom
 from app.data_providers.base import ProviderRequestError
 from app.indicators.pipeline import compute_enriched
-from app.market_time import cn_today
+from app.market_time import cn_now, cn_today
 from app.plugins.fuyao.client import FuyaoError
 from app.services.shared_work import SharedWork, WorkBusyError
 
@@ -17,6 +18,8 @@ logger = logging.getLogger(__name__)
 _catalog_work = SharedWork("market-catalog", max_pending=4, max_entries=4)
 _daily_work = SharedWork("market-catalog-daily", max_pending=8, max_entries=64,
                          size_of=lambda frame: frame.estimated_size())
+_index_quote_work = SharedWork("market-catalog-quotes", max_pending=128, max_entries=2048, wait_timeout_s=5)
+_index_close_work = SharedWork("market-catalog-closes", max_pending=32, max_entries=256, wait_timeout_s=5)
 _SOURCE_ERRORS = (FuyaoError, KeyError, ProviderRequestError, ValueError, WorkBusyError)
 
 
@@ -69,3 +72,72 @@ def read_daily(symbol: str, start: date, end: date, asset_type: str) -> pl.DataF
         logger.debug("同花顺 %s 日线不可用: %s", asset_type, symbol)
         return pl.DataFrame()
     return enriched if enriched.is_empty() else enriched.filter(pl.col("date").is_between(start, end))
+
+
+def _catalog_quote_values(provider, symbols: list[str]) -> dict[str, dict | None]:
+    quotes: dict[str, dict | None] = dict.fromkeys(symbols)
+    for record in provider.get_catalog_index_snapshots(symbols):
+        symbol = record["symbol"]
+        last, ratio = record.get("last_price"), record.get("change_pct")
+        if symbol in quotes and last is not None and ratio is not None and last > 0 and math.isfinite(last) and math.isfinite(ratio):
+            quotes[symbol] = {"symbol": symbol, "last_price": last, "change_pct": ratio * 100,
+                              "source": "fuyao_snapshot"}
+
+    return quotes
+
+
+def read_index_quotes(symbols: list[str]) -> dict[str, dict]:
+    now = cn_now()
+    day = now.date()
+    market_time = now.time()
+    trading_window = now.weekday() < 5 and (time(9, 15) <= market_time <= time(11, 35)
+                                             or time(12, 55) <= market_time <= time(15, 35))
+    try:
+        provider = custom.get_provider("fuyao")
+        if not callable(getattr(provider, "get_catalog_index_snapshots", None)):
+            return {}
+
+        def load(keys):
+            rows = _catalog_quote_values(provider, [key[3] for key in keys])
+            return {key: rows[key[3]] for key in keys}
+
+        records = _index_quote_work.run_many(
+            [(provider, day, trading_window, symbol) for symbol in symbols],
+            load,
+            ttl_s=20 if trading_window else 180,
+        )
+    except _SOURCE_ERRORS as exc:
+        logger.debug("同花顺指数列表快照暂不可用: %s", type(exc).__name__)
+        return {}
+    return {key[3]: row for key, row in records.items() if row is not None}
+
+
+def _catalog_daily_close(provider, symbol: str, day: date) -> dict | None:
+    try:
+        daily = provider.get_market_daily(symbol, day - timedelta(days=21), day, "index")
+    except _SOURCE_ERRORS:
+        return None
+    if daily.height < 2:
+        return None
+    pairs = daily.select("date", "close").tail(2)
+    (previous_day, previous), (latest_day, last) = pairs.rows()
+    if (previous_day < latest_day <= day and previous is not None and last is not None
+            and previous > 0 and last > 0 and math.isfinite(previous) and math.isfinite(last)):
+        return {"symbol": symbol, "date": latest_day.isoformat(), "last_price": last,
+                "change_pct": (last / previous - 1) * 100, "source": "fuyao_daily"}
+    return None
+
+
+def read_index_closes(symbols: list[str]) -> dict[str, dict]:
+    """Fill remaining gaps with a bounded number of recent daily-bar requests."""
+    day = cn_today()
+    try:
+        provider = custom.get_provider("fuyao")
+        records = _index_close_work.run_many(
+            [(provider, day, symbol) for symbol in symbols[:12]],
+            lambda keys: {key: _catalog_daily_close(provider, key[2], day) for key in keys},
+            ttl_s=900,
+        )
+    except _SOURCE_ERRORS:
+        return {}
+    return {key[2]: row for key, row in records.items() if row is not None}

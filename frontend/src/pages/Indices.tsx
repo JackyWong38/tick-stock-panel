@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, ChevronLeft, ChevronRight, Loader2, Lock, RefreshCw, Search } from 'lucide-react'
-import { api, type KlineRow, type MarketAssetType, type MarketCatalogItem, type MinuteKlineRow } from '@/lib/api'
+import { api, type IndexQuote, type KlineRow, type MarketAssetType, type MarketCatalogItem, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { useCapabilities } from '@/lib/useSharedQueries'
 import type { OHLC } from '@/lib/chart-types'
@@ -127,16 +127,22 @@ function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
   const pageCount = Math.max(1, Math.ceil(filtered.length / CATALOG_PAGE_SIZE))
   const visiblePage = Math.min(page, pageCount - 1)
   const pageStart = visiblePage * CATALOG_PAGE_SIZE
+  const visibleInstruments = filtered.slice(pageStart, pageStart + CATALOG_PAGE_SIZE)
+  const quoteSymbols = [...new Set([
+    ...visibleInstruments.map(item => item.symbol),
+    ...(instruments.some(item => item.symbol === selectedSymbol) ? [selectedSymbol] : []),
+  ])].sort()
 
   const selectIndex = (symbol: string) => {
     setSearchParams({ symbol })
   }
 
   const quotes = useQuery({
-    queryKey: QK.indexQuotes,
-    queryFn: () => api.indexQuotes(),
-    enabled: isIndex,
-    placeholderData: (prev) => prev,
+    queryKey: QK.indexCatalogQuotes(quoteSymbols),
+    queryFn: () => api.indexCatalogQuotes(quoteSymbols),
+    enabled: isIndex && quoteSymbols.length > 0,
+    staleTime: 20_000,
+    refetchInterval: 30_000,
   })
 
   const daily = useQuery({
@@ -155,13 +161,14 @@ function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
     mutationFn: () => api.syncIndexDaily(365),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.indexQuotes })
+      qc.invalidateQueries({ queryKey: QK.indexCatalogQuotes([]) })
       qc.invalidateQueries({ queryKey: ['index-daily'] })
       qc.invalidateQueries({ queryKey: QK.marketCatalog('index') })
     },
   })
 
   const quoteBySymbol = useMemo(() => {
-    const m = new Map<string, any>()
+    const m = new Map<string, IndexQuote>()
     for (const q of quotes.data?.rows ?? []) m.set(q.symbol, q)
     return m
   }, [quotes.data?.rows])
@@ -198,6 +205,7 @@ function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
     const pct = q?.change_pct ?? q?.pct
     const current = q?.last_price ?? q?.price ?? q?.close
     const active = item.symbol === selectedSymbol
+    const quoteHint = q?.date ? `${q.date} 收盘` : q?.source === 'fuyao_snapshot' ? '扶摇最新行情' : undefined
     return (
       <button
         key={item.symbol}
@@ -208,7 +216,8 @@ function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
       >
         <div className="flex items-center justify-between gap-2">
           <span className="truncate text-xs font-medium">{item.name || item.symbol}</span>
-          {pct != null && <span className={`text-[10px] font-mono ${pct >= 0 ? 'text-bull' : 'text-bear'}`}>{fmtPct(pct)}</span>}
+          {pct != null ? <span title={quoteHint} className={`text-[10px] font-mono ${pct >= 0 ? 'text-bull' : 'text-bear'}`}>{fmtPct(pct)}</span>
+            : isIndex && quotes.isSuccess && <span className="shrink-0 text-[10px] text-muted">暂无行情</span>}
         </div>
         <div className="mt-0.5 flex items-center justify-between text-[10px] font-mono text-muted">
           <span>{item.symbol}</span>
@@ -271,7 +280,7 @@ function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
             </button>
           )}
           <div className="mt-2 grid max-h-64 grid-cols-2 content-start gap-1 overflow-auto lg:max-h-[33rem] lg:grid-cols-1">
-            {filtered.slice(pageStart, pageStart + CATALOG_PAGE_SIZE).map(renderIndexItem)}
+            {visibleInstruments.map(renderIndexItem)}
             {!catalog.isLoading && !catalog.isError && filtered.length === 0 && (
               <p className="p-2 text-xs text-muted">没有匹配的标的</p>
             )}

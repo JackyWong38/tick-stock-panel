@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -10,6 +11,7 @@ from typing import Annotated, Literal
 import polars as pl
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from app.api.intraday import index_quotes as cached_index_quotes
 from app.indicators.pipeline import compute_enriched
 from app.market_time import cn_today
 from app.services import (
@@ -43,6 +45,23 @@ def _index_info(repo, symbol: str, asset_type: str = "index") -> dict:
 @router.get("/catalog")
 def get_market_catalog(request: Request, asset_type: Literal["index", "etf"] = "index"):
     return market_catalog.read_catalog(request.app.state.repo, asset_type)
+
+
+@router.get("/quotes")
+def get_catalog_quotes(request: Request, symbols: str = Query(..., max_length=440)) -> dict:
+    """Get quotes for one visible page without subscribing to the entire catalog."""
+    page = list(dict.fromkeys(code.strip().upper() for code in symbols.split(",") if code.strip()))
+    if not 1 <= len(page) <= 32 or any(not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ|TI|CSI)", code) for code in page):
+        raise HTTPException(422, detail="请提供最多 32 个有效的指数代码")
+    quotes = market_catalog.read_index_quotes(page)
+    missing = [symbol for symbol in page if symbol not in quotes]
+    if missing:
+        for row in cached_index_quotes(request, ",".join(missing))["rows"]:
+            quotes.setdefault(row["symbol"], row)
+        pending = [symbol for symbol in missing if quotes.get(symbol, {}).get("change_pct") is None]
+        if pending:
+            quotes.update(market_catalog.read_index_closes(pending))
+    return {"rows": [quotes[symbol] for symbol in page if symbol in quotes]}
 
 
 @router.get("/daily")

@@ -518,6 +518,33 @@ class FuyaoProvider:
         logger.info("扶摇指数行情拉取完成: %d 条(请求 %d 只)", len(records), len(wanted))
         return records
 
+    def get_catalog_index_snapshots(self, symbols: list[str]) -> list[dict]:
+        """Get a page of index quotes without updating the global quote cache."""
+        client = self._get_client()
+        budget = 7
+
+        def fetch(batch: list[str]) -> list[dict]:
+            nonlocal budget
+            if not batch or budget <= 0:
+                return []
+            budget -= 1
+            try:
+                rows, _ = client.index_snapshot(batch)
+            except FuyaoError as exc:
+                if str(exc.code) != "1002":
+                    raise
+                if len(batch) == 1:
+                    return []
+                middle = len(batch) // 2
+                return fetch(batch[:middle]) + fetch(batch[middle:])
+            # The API envelope timestamp is the fetch time, not the trading date.
+            wanted = set(batch)
+            return [record for row in rows if row.get("thscode") in wanted
+                    and (record := _map_snapshot_row(row, 0, volume_to_hand=False)) is not None]
+
+        # CSI indices are accepted by the historical endpoint but not snapshots.
+        return fetch([symbol for symbol in symbols if not symbol.endswith(".CSI")])
+
     # ---- daily ----
     def get_daily(
         self,
