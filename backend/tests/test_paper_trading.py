@@ -21,6 +21,23 @@ def _cap_account(tmp_path, cash: float = 1_000_000.0) -> dict:
     return paper.create_account(tmp_path, cash)
 
 
+def test_strategy_market_order_waits_for_fresh_quote(tmp_path):
+    _cap_account(tmp_path)
+    strategy_order, error = paper.create_order(
+        tmp_path, SYM, "buy", qty=100, ref_price=10,
+        source=f"{paper.STRATEGY_EXECUTION_SOURCE_PREFIX}test:signal",
+    )
+    assert error is None
+    manual_order, error = paper.create_order(tmp_path, SYM, "buy", qty=100, ref_price=10)
+    assert error is None
+
+    assert len(paper.evaluate_intraday(tmp_path, {SYM: 10}, fresh_strategy_snapshot={})) == 1
+    assert paper.get_order(tmp_path, manual_order["id"])["status"] == "filled"
+    assert paper.get_order(tmp_path, strategy_order["id"])["status"] == "pending"
+    assert len(paper.evaluate_intraday(tmp_path, {SYM: 10}, fresh_strategy_snapshot={SYM: 10.2})) == 1
+    assert paper.get_order(tmp_path, strategy_order["id"])["fill_price"] == pytest.approx(10.2051)
+
+
 def _write_daily(tmp_path, rows: list[tuple[date, float, float]]) -> None:
     """写 kline_daily 分区: [(day, open, close)] (不复权 raw 价)。"""
     repo = KlineRepository(DataStore(tmp_path))

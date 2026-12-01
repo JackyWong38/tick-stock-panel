@@ -1642,10 +1642,18 @@ class QuoteService:
                         enriched_today["raw_close"].to_list(),
                         strict=False,
                     ))
+                    fresh_prices = {}
+                    if "quote_ts" in enriched_today.columns:
+                        now_ms = cn_now().timestamp() * 1000
+                        fresh_prices = {
+                            symbol: price for symbol, price, stamp in enriched_today.select("symbol", "raw_close", "quote_ts").iter_rows()
+                            if isinstance(stamp, (int, float)) and 0 <= now_ms - stamp <= 90_000
+                        }
                     paper_events: list[dict] = []
                     for acc_id in paper_trading.list_account_ids(data_dir):
                         paper_events.extend(
-                            paper_trading.evaluate_intraday(data_dir, snapshot, account_id=acc_id))
+                            paper_trading.evaluate_intraday(data_dir, snapshot, account_id=acc_id,
+                                                            fresh_strategy_snapshot=fresh_prices))
                         feed = rule_events + paper_watch_events
                         if feed:
                             created = paper_auto.on_rule_events(data_dir, feed, account_id=acc_id)

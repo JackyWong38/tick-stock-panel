@@ -62,6 +62,7 @@ _SESSION_CLOSE = _time(15, 0)
 LOT_SIZE = 100                     # 一手 100 股 (股票/ETF 同)
 MAX_POSITION_SYMBOLS = 50          # 持仓标的数上限 (防误操作)
 DEFAULT_ACCOUNT_ID = "default"
+STRATEGY_EXECUTION_SOURCE_PREFIX = "strategy-exec:"
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 _MIGRATION_DONE = False
@@ -812,7 +813,13 @@ def _fill_event(fill: dict, account_id: str) -> dict:
     }
 
 
-def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
+def evaluate_intraday(
+    data_dir: Path,
+    snapshot: dict[str, float],
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    fresh_strategy_snapshot: dict[str, float] | None = None,
+) -> list[dict]:
     """盘中钩子: 用最新快照价撮合 pending 即时单。返回本次成交事件列表。
 
     snapshot: {symbol: raw 最新价} (来自 enriched raw_close)。仅处理 market 单;
@@ -827,7 +834,10 @@ def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: st
             key=_order_sort_key,
         )
         for order in pending_orders:
-            price = snapshot.get(order["symbol"])
+            prices = snapshot
+            if fresh_strategy_snapshot is not None and str(order.get("source", "")).startswith(STRATEGY_EXECUTION_SOURCE_PREFIX):
+                prices = fresh_strategy_snapshot
+            price = prices.get(order["symbol"])
             if price is None or price <= 0:
                 continue  # 无快照顺延
             fill = _fill_order(data_dir, order, float(price), today, account_id)

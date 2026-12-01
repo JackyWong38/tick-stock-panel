@@ -6,6 +6,10 @@ export interface ExecutionSource {
   config?: Record<string, unknown>
   strategy_info?: Record<string, unknown>
   label?: string
+  execution_mode?: 'close' | 'intraday'
+  max_positions?: number
+  entry_pct_equity?: number
+  cooldown_days?: number
 }
 
 export interface ExecutionSnapshot {
@@ -20,6 +24,11 @@ export interface ExecutionSnapshot {
   position_sizing: string
   initial_capital: number
   fees: { commission_pct: number; stamp_tax_pct: number; slippage_bps: number }
+  execution_mode?: 'close' | 'intraday'
+  entry_fill?: string
+  exit_fill?: string
+  entry_pct_equity?: number | null
+  cooldown_days?: number | null
 }
 
 export interface ExecutionPreview {

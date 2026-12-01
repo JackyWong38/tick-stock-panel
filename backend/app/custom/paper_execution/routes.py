@@ -8,6 +8,7 @@ import sqlite3
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -27,6 +28,10 @@ class Source(BaseModel):
     config: dict | None = None
     strategy_info: dict | None = None
     label: str | None = Field(default=None, max_length=120)
+    execution_mode: Literal["close", "intraday"] | None = None
+    max_positions: int | None = None
+    entry_pct_equity: float | None = None
+    cooldown_days: int | None = None
 
     @model_validator(mode="after")
     def validate_source(self):

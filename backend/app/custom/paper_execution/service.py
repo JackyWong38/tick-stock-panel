@@ -7,17 +7,20 @@ import json
 import logging
 import math
 import threading
-from datetime import datetime, time
+from datetime import date, datetime, time
 from pathlib import Path
+
+import polars as pl
 
 from app.market_time import CN_TZ, cn_now, in_continuous_session
 from app.services.fs_utils import atomic_write_text
 from app.strategy import paper, paper_auto
+from app.strategy.paper import STRATEGY_EXECUTION_SOURCE_PREFIX
 
-from .snapshot import DIFFERENCES, check_revision, digest, make_snapshot
+from .snapshot import check_revision, digest, execution_differences, make_snapshot
 
 logger = logging.getLogger(__name__)
-PREFIX = "strategy-exec:"
+PREFIX = STRATEGY_EXECUTION_SOURCE_PREFIX
 
 
 class ExecutionService:
@@ -68,7 +71,7 @@ class ExecutionService:
     def get(self, account: str) -> dict | None:
         with self.lock:
             state = self._load(account)
-            return {**state, "differences": DIFFERENCES} if state else None
+            return {**state, "differences": execution_differences(state["snapshot"])} if state else None
 
     def list_bindings(self) -> list[dict]:
         with self.lock:
@@ -229,11 +232,18 @@ class ExecutionService:
                     logger.exception("paper execution failed for account %s", path.stem)
 
     def _tick_account(self, state: dict, now: datetime, results: dict) -> None:
+        intraday = state["snapshot"].get("execution_mode") == "intraday"
+        if intraday and not in_continuous_session(now):
+            waiting = "等待下一个连续竞价时段"
+            if state.get("status") != "waiting" or state.get("message") != waiting:
+                state.update(status="waiting", message=waiting, checked_at=now.isoformat())
+                self._save(state)
+            return
         try:
             check_revision(self.data_dir, self.engine, state["snapshot"])
             with paper.PAPER_LOCK:
                 self._check_account(state)
-            if now.weekday() < 5 and now.time() < time(9, 25) and state["exits"]:
+            if not intraday and now.weekday() < 5 and now.time() < time(9, 25) and state["exits"]:
                 with paper.PAPER_LOCK:
                     _, positions, orders = self._check_account(state)
                     self._sell_intents(
@@ -244,6 +254,11 @@ class ExecutionService:
                         attempt_day=now.date().isoformat(),
                     )
             self._risk_tick(state, now)
+            if intraday:
+                self._intraday_orders(state, now, results)
+                state["checked_at"] = now.isoformat()
+                self._save(state)
+                return
             day = now.date()
             if now.time() < time(15, 5) or now.weekday() >= 5:
                 state.update(status="waiting", message="等待交易日收盘确认；盘中仅检查保护性风控")
@@ -307,7 +322,7 @@ class ExecutionService:
                 )
         except Exception as exc:  # noqa: BLE001 — 金融计算无法确定时停用该绑定
             logger.warning(
-                "paper execution paused for %s: %s", state["account"], type(exc).__name__
+                "paper execution paused for %s: %s", state["account"], type(exc).__name__, exc_info=True
             )
             state.update(
                 enabled=False,
@@ -495,6 +510,202 @@ class ExecutionService:
                     available -= cost
                     capacity -= cost
 
+    def _intraday_orders(self, state: dict, now: datetime, results: dict) -> None:
+        """Evaluate the frozen daily strategy on fresh intraday raw-price rows."""
+        if not in_continuous_session(now) or not self.quotes:
+            state.update(status="waiting", message="盘中模式仅在连续竞价时段评估")
+            return
+        status = self.quotes.status()
+        age = status.get("quote_age_ms")
+        if age is None or not 0 <= age <= 90_000:
+            state.update(status="waiting", message="实时快照过期，等待新鲜行情")
+            return
+        frame, frame_date = self.quotes.get_enriched_today()
+        if frame_date != now.date() or frame.is_empty():
+            state.update(status="waiting", message="当日实时行情尚未就绪")
+            return
+        if not {"symbol", "raw_close", "quote_ts"}.issubset(frame.columns):
+            state.update(status="waiting", message="实时行情缺少原始价格或报价时间戳")
+            return
+        now_ms = now.timestamp() * 1000
+        today_text = now.date().isoformat()
+        fresh = frame.filter(
+            pl.col("raw_close").is_not_null()
+            & pl.col("quote_ts").is_not_null()
+            & (pl.col("quote_ts") <= now_ms + 5_000)
+            & (pl.col("quote_ts") >= now_ms - 90_000)
+            & (pl.col("quote_ts") >= datetime.combine(now.date(), time.min, tzinfo=CN_TZ).timestamp() * 1000)
+        )
+        if fresh.is_empty():
+            state.update(status="waiting", message="没有满足新鲜度要求的当日行情")
+            return
+        snapshot = state["snapshot"]
+        quote_stamp = int(fresh["quote_ts"].max())
+        quote_revision = digest(
+            fresh.select("symbol", "raw_close", "quote_ts").sort("symbol").to_dicts()
+        )
+        key = (state["revision"], now.date(), "intraday", quote_revision)
+        if key not in results:
+            context = self.screener.build_strategy_context(
+                self.engine,
+                now.date(),
+                [snapshot["strategy_id"]],
+                timeframe="1d",
+                params_map={snapshot["strategy_id"]: snapshot["params"]},
+                overrides_map={snapshot["strategy_id"]: snapshot["overrides"]},
+                current=fresh,
+                cache_key=f"paper-execution-intraday:{snapshot['strategy_id']}:{quote_stamp}",
+            )
+            history = context.history
+            if history is not None and not history.is_empty():
+                if "date" not in history.columns:
+                    raise ValueError("策略历史缺少交易日期")
+                history = pl.concat(
+                    [history.filter(pl.col("date") < now.date()), fresh],
+                    how="diagonal_relaxed",
+                )
+            else:
+                history = fresh
+            context = type(context)(
+                asset_type=context.asset_type,
+                timeframe=context.timeframe,
+                as_of=now.date(),
+                current=fresh,
+                history=history,
+                daily_history=context.daily_history,
+                market=context.market,
+                cache_key=context.cache_key,
+                data_generation=context.data_generation,
+            )
+            result = self.engine.run(
+                snapshot["strategy_id"], context, pool=snapshot["symbols"],
+                params=snapshot["params"], overrides=snapshot["overrides"],
+            )
+            results[key] = (result, context.current)
+        result, current = results[key]
+        if not result or current is None or current.is_empty():
+            state.update(status="waiting", message="当前快照未产生可评估结果")
+            return
+        if "quote_ts" not in current.columns or "raw_close" not in current.columns:
+            raise ValueError("策略结果缺少新鲜报价时间或不复权价格")
+        prices = {
+            row["symbol"]: float(row["raw_close"])
+            for row in current.select("symbol", "raw_close", "quote_ts").to_dicts()
+            if _price(row["raw_close"]) is not None
+            and isinstance(row["quote_ts"], (int, float))
+            and 0 <= now_ms - row["quote_ts"] <= 90_000
+        }
+        if not prices:
+            state.update(status="waiting", message="策略结果没有新鲜有效行情")
+            return
+        max_hold_days = snapshot["overrides"].get("max_hold_days")
+        with paper.PAPER_LOCK:
+            _, initial_positions, _ = self._check_account(state)
+        hold_days = self._holding_days(initial_positions, today_text, observed_today=True) if max_hold_days else {}
+        with paper.PAPER_LOCK:
+            acc, positions, orders = self._check_account(state)
+            held = {symbol for symbol, pos in positions.items() if pos["qty"] > 0}
+            pending_buys = {
+                order["symbol"] for order in orders
+                if order["status"] == "pending" and order["side"] == "buy"
+            }
+            pending_sells = {
+                order["symbol"] for order in orders
+                if order["status"] == "pending" and order["side"] == "sell"
+            }
+            exit_hits = {row["symbol"] for row in result.exit_signal_hits}
+            for symbol in held & prices.keys():
+                reason = "signal" if symbol in exit_hits else None
+                if reason is None and max_hold_days and hold_days.get(symbol, 0) >= max_hold_days:
+                    reason = "max_hold"
+                if reason is not None:
+                    state["exits"].setdefault(
+                        symbol, {"reason": reason, "bar": str(quote_stamp), "price": prices[symbol]}
+                    )
+            exits = exit_hits | set(state["exits"])
+            if state["exits"]:
+                self._save(state)
+            self._sell_intents(
+                state, positions, orders, prices,
+                attempt_day=now.date().isoformat(), market=True,
+            )
+            if held - prices.keys():
+                paper.evaluate_intraday(self.data_dir, prices, account_id=state["account"], fresh_strategy_snapshot=prices)
+                state.update(status="waiting", message="部分持仓行情过期，暂缓开新仓")
+                return
+            blocked = held | pending_buys | pending_sells | exits | {
+                order["symbol"] for order in orders
+                if order["side"] == "sell" and str(order.get("created_at", "")).startswith(today_text)
+            }
+            candidates = []
+            row_symbols = {row["symbol"] for row in result.rows}
+            for row in result.entry_signal_hits:
+                symbol = row["symbol"]
+                if symbol not in row_symbols or symbol in blocked or symbol not in prices:
+                    continue
+                score = result.scores.get(symbol)
+                if snapshot["overrides"].get("score_min") is not None or snapshot["overrides"].get("score_max") is not None:
+                    if score is None or not math.isfinite(score):
+                        raise ValueError("盘中入场评分无法计算")
+                    if snapshot["overrides"].get("score_min") is not None and score < snapshot["overrides"]["score_min"]:
+                        continue
+                    if snapshot["overrides"].get("score_max") is not None and score > snapshot["overrides"]["score_max"]:
+                        continue
+                candidates.append(symbol)
+            scores = result.scores
+            candidates.sort(key=lambda symbol: scores.get(symbol, 0.0), reverse=True)
+            if snapshot["cooldown_days"] > 0:
+                cooldown_orders = [
+                    order for order in orders
+                    if order["side"] == "buy" and str(order.get("source", "")).startswith(PREFIX)
+                ]
+                candidates = [symbol for symbol in candidates if not any(
+                    order["symbol"] == symbol
+                    and self._cooldown_active(order.get("created_at"), now.date(), snapshot["cooldown_days"])
+                    for order in cooldown_orders
+                )]
+            candidate_count = len(candidates)
+            slots = max(0, int(snapshot["max_positions"]) - len(held | pending_buys))
+            candidates = candidates[:slots]
+            market_value = sum(positions[s]["qty"] * prices[s] for s in held if s in prices)
+            equity = float(acc["cash"]) + market_value
+            reserved = sum(self._reserved(order, acc) for order in orders if order["status"] == "pending" and order["side"] == "buy")
+            available = max(0.0, float(acc["cash"]) - reserved)
+            capacity = max(0.0, equity * snapshot["max_exposure_pct"] - market_value - reserved)
+            target = equity * snapshot["entry_pct_equity"] / 100.0
+            for symbol in candidates:
+                budget = min(target, available, capacity)
+                price = prices[symbol]
+                qty = paper.qty_from_amount(
+                    max(0.0, budget - paper.MIN_COMMISSION)
+                    / (1 + acc["commission_pct"] + acc["slippage_bps"] / 10000), price,
+                )
+                if qty <= 0:
+                    continue
+                order = self._submit(state, orders, symbol, "buy", "signal", quote_stamp, price, qty=qty, order_type="market")
+                if order:
+                    cost = self._reserved(order, acc)
+                    available -= cost
+                    capacity -= cost
+            paper.evaluate_intraday(
+                self.data_dir,
+                prices,
+                account_id=state["account"],
+                fresh_strategy_snapshot=prices,
+            )
+            state.update(status="running", message=f"已按新鲜行情评估，{candidate_count} 只候选符合入场条件")
+
+    @staticmethod
+    def _cooldown_active(created_at: str | None, today: date, cooldown_days: int) -> bool:
+        if not created_at:
+            return False
+        try:
+            created = date.fromisoformat(str(created_at)[:10])
+        except ValueError:
+            return False
+        age_days = (today - created).days
+        return 0 <= age_days < cooldown_days
+
     @staticmethod
     def _reserved(order: dict, acc: dict) -> float:
         price = _price(order.get("ref_price"))
@@ -504,13 +715,14 @@ class ExecutionService:
             order["qty"], price, acc["commission_pct"]
         )
 
-    def _holding_days(self, positions: dict, day: str) -> dict[str, int]:
+    def _holding_days(self, positions: dict, day: str, *, observed_today: bool = False) -> dict[str, int]:
         # 批量读取，不持账务锁；按每只股票实际交易日计数，周末不以自然日代替。
         starts = {
             s: min(lot["date"] for lot in p["lots"] if lot["qty"] > 0)
             for s, p in positions.items()
             if p["qty"] > 0
         }
+        starts = {symbol: start for symbol, start in starts.items() if start < day}
         if not starts:
             return {}
         frame = self.screener.repo.get_daily_batch(
@@ -526,7 +738,10 @@ class ExecutionService:
             days = frame.filter(frame["symbol"] == symbol)["date"].unique().to_list()
             if not days:
                 raise ValueError("缺少持仓交易日数据，无法检查最大持有天数")
-            result[symbol] = sum(start < d.isoformat() <= day for d in days)
+            dates = {d.isoformat() for d in days}
+            if observed_today:
+                dates.add(day)
+            result[symbol] = sum(start < d <= day for d in dates)
         return result
 
     def _sell_intents(
@@ -562,9 +777,7 @@ class ExecutionService:
                     attempt_day,
                     price,
                     qty=qty,
-                    order_type="market"
-                    if market and intent["reason"] not in {"signal", "max_hold"}
-                    else "next_open",
+                    order_type="market" if market else "next_open",
                 )
 
     def _risk_tick(self, state: dict, now: datetime) -> None:

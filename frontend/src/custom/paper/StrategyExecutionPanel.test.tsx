@@ -86,6 +86,40 @@ it('does not offer archived strategies when creating an execution binding', asyn
   expect(choice.querySelector('optgroup')?.label).toBe('观察组')
 })
 
+it('previews and binds explicit intraday settings with market-order timing', async () => {
+  vi.mocked(api.screenerStrategies).mockResolvedValueOnce({ presets: [{
+    id: 'demo', name: '示例策略', asset_types: ['stock'], timeframes: ['1d'],
+    research_only: false, execution_backend: 'polars_expr',
+  } as StrategyDetail], load_errors: [], legacy_migration: undefined })
+  vi.mocked(executionApi.preview).mockResolvedValueOnce({
+    ...preview,
+    snapshot: {
+      ...preview.snapshot,
+      execution_mode: 'intraday',
+      entry_fill: 'market',
+      exit_fill: 'market',
+      entry_pct_equity: 50,
+      max_positions: 5,
+      cooldown_days: 5,
+    },
+  })
+  await render()
+  await click('绑定参数快照')
+  await select('执行模式', 'intraday')
+  await select('策略', 'demo')
+  await click('预览并核对参数')
+
+  const source = {
+    strategy_id: 'demo', execution_mode: 'intraday' as const,
+    entry_pct_equity: 50, max_positions: 5, cooldown_days: 5,
+  }
+  expect(executionApi.preview).toHaveBeenCalledWith('account-a', source)
+  expect(document.body.textContent).toContain('盘中信号确认 → 新鲜快照市价委托')
+  expect(document.body.textContent).toContain('5 个自然日')
+  await click('确认参数并启用跟单')
+  expect(executionApi.bind).toHaveBeenCalledWith('account-a', source, preview.revision, false)
+})
+
 it('isolates accounts and reports loading failures without showing another account binding', async () => {
   await render('account-a')
   vi.mocked(executionApi.state).mockRejectedValueOnce(new Error('扩展未就绪'))

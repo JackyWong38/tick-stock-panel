@@ -27,7 +27,7 @@ ENTRY_SIGNALS = ["entry"]
 EXIT_SIGNALS = ["exit"]
 def filter(df, params):
     return pl.col("close") > params["threshold"]
-""")
+""", encoding="utf-8")
     engine = StrategyEngine([directory])
     frame = pl.DataFrame(
         {
@@ -44,8 +44,8 @@ def filter(df, params):
         def latest_date(self):
             return DAY
 
-        def build_strategy_context(self, *_args, **_kwargs):
-            return StrategyDataContext("stock", "1d", DAY, current=self.frame)
+        def build_strategy_context(self, _engine, as_of, *_args, **kwargs):
+            return StrategyDataContext("stock", "1d", as_of, current=kwargs.get("current", self.frame))
 
     screener = Screener()
     screener.frame = frame
@@ -72,6 +72,34 @@ def bind(env, **config_values):
     return env.service.bind("default", source, preview["revision"], now=NOW)
 
 
+def bind_intraday(env, *, max_positions=2, entry_pct_equity=10, cooldown_days=0):
+    source = {
+        "strategy_id": "demo",
+        "execution_mode": "intraday",
+        "max_positions": max_positions,
+        "entry_pct_equity": entry_pct_equity,
+        "cooldown_days": cooldown_days,
+    }
+    preview = env.service.preview(source)
+    return env.service.bind("default", source, preview["revision"], now=NOW)
+
+
+def set_intraday_quotes(env, now, *, entry=True, exit=False, timestamps=None):
+    rows = env.screener.frame.with_columns(
+        pl.lit(now.date()).alias("date"),
+        pl.lit(10.0).alias("raw_close"),
+        pl.lit(entry).alias("signal_entry"),
+        pl.lit(exit).alias("signal_exit"),
+    )
+    if timestamps is None:
+        timestamps = [int(now.timestamp() * 1000)] * rows.height
+    rows = rows.with_columns(pl.Series("quote_ts", timestamps))
+    env.screener.frame = rows
+    env.service.quotes.status = lambda: {"quote_age_ms": 0}
+    env.service.quotes.get_enriched_today = lambda: (rows, now.date())
+    env.service.screener = env.screener
+
+
 def test_six_signals_are_not_truncated_or_merged_and_restart_does_not_duplicate(env):
     bind(env)
     env.service.tick(NOW)
@@ -81,6 +109,61 @@ def test_six_signals_are_not_truncated_or_merged_and_restart_does_not_duplicate(
     restarted = ExecutionService(env.root, env.engine, env.screener, env.service.quotes)
     restarted.tick(NOW)
     assert len(paper.load_orders(env.root)) == 6
+
+
+def test_intraday_uses_fresh_quotes_caps_positions_and_fills_market_orders(env):
+    now = NOW.replace(hour=10, minute=15)
+    set_intraday_quotes(env, now)
+    bind_intraday(env, max_positions=2, entry_pct_equity=10)
+
+    env.service.tick(now)
+    orders = paper.load_orders(env.root)
+    assert len(orders) == 2
+    assert all(order["side"] == "buy" and order["order_type"] == "market" for order in orders)
+    assert all(order["status"] == "filled" for order in orders)
+    assert all(order["qty"] == 900 for order in orders)
+
+    env.service.tick(now.replace(second=15))
+    assert len(paper.load_orders(env.root)) == 2
+
+
+def test_intraday_waits_for_stale_or_missing_symbol_quotes(env):
+    now = NOW.replace(hour=10, minute=15)
+    old = int((now.timestamp() - 120) * 1000)
+    set_intraday_quotes(env, now, timestamps=[old] * env.screener.frame.height)
+    bind_intraday(env)
+
+    env.service.tick(now)
+
+    assert paper.load_orders(env.root) == []
+    assert env.service.get("default")["status"] == "waiting"
+
+
+def test_intraday_signal_exit_queues_market_order_without_bypassing_t_plus_one(env, monkeypatch):
+    now = NOW.replace(hour=10, minute=15)
+    set_intraday_quotes(env, now)
+    bind_intraday(env, max_positions=1, entry_pct_equity=20)
+    env.service.tick(now)
+    first = paper.load_orders(env.root)
+    assert len(first) == 1 and first[0]["status"] == "filled"
+
+    same_day = now.replace(minute=16)
+    set_intraday_quotes(env, same_day, entry=False, exit=True)
+    env.service.tick(same_day)
+    assert len(paper.load_orders(env.root)) == 1
+    assert env.service.get("default")["exits"]
+
+    next_day = now.replace(day=27, second=15)
+    set_intraday_quotes(env, next_day, entry=False, exit=False)
+    monkeypatch.setattr(paper, "cn_now", lambda: next_day)
+    monkeypatch.setattr(paper, "cn_today", lambda: next_day.date())
+    env.service.tick(next_day)
+    assert env.service.get("default")["enabled"] is True, env.service.get("default")
+    orders = paper.load_orders(env.root)
+    sell = next(order for order in orders if order["side"] == "sell")
+    assert sell["order_type"] == "market"
+    assert sell["status"] == "filled"
+    assert all(position["qty"] == 0 for position in paper.load_positions(env.root).values())
 
 
 def test_candidate_without_entry_signal_does_not_buy(env):

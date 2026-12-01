@@ -25,6 +25,13 @@ DIFFERENCES = [
     "保护性风控按新鲜实时快照检查，无法重放两次快照之间的价格路径；次日开盘单沿用原模拟仓盘后记账。",
     "回测期末强制平仓不用于持续运行的模拟仓。历史报告未保存代码版本时，只能核对当前策略定义。",
 ]
+INTRADAY_DIFFERENCES = [
+    "盘中使用新鲜行情形成的当日日线评估候选与买卖点，模拟成交以可用快照为准。",
+    "每笔按委托时权益比例估算买入金额，费用、可用资金和涨跌停会改变实际数量与成交。",
+    "冷却按自然日计算，最大持有期限按标的实际交易日计算。",
+    "保护性风控仅使用新鲜行情，盘中两次报价之间的走势无法回放。卖出遵守 T+1。",
+    "冻结策略、依赖、仓位比例、冷却及风控。持续模拟仓无回测期末强平。",
+]
 RISK_FIELDS = (
     "stop_loss",
     "take_profit",
@@ -117,6 +124,13 @@ def definition_revision(strategy) -> str:
 
 
 def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = None) -> dict:
+    execution_mode = source.get("execution_mode") or "close"
+    if execution_mode not in {"close", "intraday"}:
+        raise ValueError("执行模式必须是 close 或 intraday")
+    if execution_mode == "intraday" and (
+        not source.get("strategy_id") or source.get("candidate_id") or source.get("config")
+    ):
+        raise ValueError("盘中模式仅支持直接选择当前策略")
     raw = source.get("config")
     current = raw is None
     if raw is not None and not isinstance(raw, dict):
@@ -215,10 +229,23 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         and overrides["score_min"] > overrides["score_max"]
     ):
         raise ValueError("评分下限不能大于上限")
-    max_positions = raw.get("max_positions", 10)
+    max_positions = (
+        source.get("max_positions")
+        if execution_mode == "intraday"
+        else raw.get("max_positions", 10)
+    )
+    if execution_mode == "intraday" and max_positions is None:
+        raise ValueError("盘中模式必须指定最大持仓数")
     number(max_positions, "最大持仓数", 1, MAX_POSITION_SYMBOLS)
     if int(max_positions) != max_positions:
         raise ValueError("最大持仓数必须是整数")
+    entry_pct_equity = None
+    cooldown_days = None
+    if execution_mode == "intraday":
+        entry_pct_equity = number(source.get("entry_pct_equity"), "每笔权益比例", 0.000001, 100)
+        cooldown_days = source.get("cooldown_days")
+        if isinstance(cooldown_days, bool) or not isinstance(cooldown_days, int) or cooldown_days < 0:
+            raise ValueError("冷却天数必须是非负自然日整数")
     symbols = raw.get("symbols")
     if symbols is not None and (
         not isinstance(symbols, list)
@@ -273,8 +300,8 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         "symbols": symbols,
         "asset_type": "stock",
         "timeframe": "1d",
-        "entry_fill": "open_t+1",
-        "exit_fill": "open_t+1",
+        "entry_fill": "market" if execution_mode == "intraday" else "open_t+1",
+        "exit_fill": "market" if execution_mode == "intraday" else "open_t+1",
         "fees": fees,
         "initial_capital": number(raw.get("initial_capital", 1_000_000), "初始资金", 1, 1e12),
         "max_positions": int(max_positions),
@@ -284,7 +311,13 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         "definition_revision": definition_revision(s),
         "source": source.get("label") or ("当前策略配置" if current else "回测配置"),
     }
-    return {"snapshot": snapshot, "revision": digest(snapshot), "differences": DIFFERENCES}
+    if execution_mode == "intraday":
+        snapshot.update(execution_mode=execution_mode, entry_pct_equity=entry_pct_equity, cooldown_days=cooldown_days)
+    return {"snapshot": snapshot, "revision": digest(snapshot), "differences": execution_differences(snapshot)}
+
+
+def execution_differences(snapshot: dict) -> list[str]:
+    return INTRADAY_DIFFERENCES if snapshot.get("execution_mode") == "intraday" else DIFFERENCES
 
 
 def check_revision(data_dir: Path, engine, snapshot: dict) -> None:
