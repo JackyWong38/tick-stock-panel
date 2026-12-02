@@ -521,6 +521,76 @@ export interface ScreenerCachedResult {
   updated_at: number | null
 }
 
+// ===== 策略复盘 =====
+export type StrategyReviewPickStatus = 'pending' | 'observing' | 'closed' | 'unfilled'
+
+export interface StrategyReviewStrategy {
+  strategy_id: string
+  name: string
+  availability: 'ready' | 'unsupported' | 'archived'
+  timeframe?: '1d' | '1m' | null
+  message: string | null
+  last_run_date: string | null
+  last_run_status: 'ok' | 'error' | null
+  total: number
+  pending: number
+  observing: number
+  closed: number
+  incomplete: number
+  unfilled: number
+  wins: number
+  losses: number
+  flat: number
+  win_rate: number | null
+  avg_return: number | null
+}
+
+export interface StrategyReviewRules {
+  max_hold_days: number | null
+  stop_loss: number | null
+  take_profit: number | null
+  trailing_stop: number | null
+  trailing_take_profit_activate: number | null
+  trailing_take_profit_drawdown: number | null
+  exit_signals: string[]
+  native_exit?: boolean
+}
+
+export interface StrategyReviewPick {
+  id: number
+  strategy_id: string
+  strategy_name: string
+  symbol: string
+  name: string
+  signal_date: string
+  status: StrategyReviewPickStatus
+  entry_date: string | null
+  entry_price: number | null
+  last_date: string | null
+  last_price: number | null
+  hold_days: number
+  exit_date: string | null
+  exit_price: number | null
+  exit_reason: string | null
+  return_pct: number | null
+  issue: string | null
+  rules: StrategyReviewRules
+  stop_price: number | null
+  target_price: number | null
+}
+
+export interface StrategyReviewObservation {
+  date: string
+  open: number | null
+  high: number | null
+  low: number | null
+  close: number | null
+  return_pct: number | null
+  stop_price: number | null
+  target_price: number | null
+  event: string | null
+}
+
 export interface MarketSnapshotRow {
   symbol: string
   name?: string | null
@@ -4969,6 +5039,35 @@ export const api = {
 
   reviewReportDelete: (reportId: string) =>
     request<{ ok: boolean }>(`/api/market-recap/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' }),
+
+  // ===== 策略复盘 =====
+  strategyReviewStrategies: () =>
+    request<{ as_of: string | null; message?: string | null; strategies: StrategyReviewStrategy[] }>(
+      '/api/custom/strategy-review/strategies', { quiet: true },
+    ),
+
+  strategyReviewPicks: (filters: {
+    strategy_id?: string
+    signal_date?: string
+    status?: StrategyReviewPickStatus
+    limit?: number
+    offset?: number
+  } = {}) => {
+    const params = new URLSearchParams()
+    if (filters.strategy_id) params.set('strategy_id', filters.strategy_id)
+    if (filters.signal_date) params.set('signal_date', filters.signal_date)
+    if (filters.status) params.set('status', filters.status)
+    params.set('limit', String(filters.limit ?? 50))
+    params.set('offset', String(filters.offset ?? 0))
+    return request<{ items: StrategyReviewPick[]; total: number }>(
+      `/api/custom/strategy-review/picks?${params.toString()}`, { quiet: true },
+    )
+  },
+
+  strategyReviewObservations: (pickId: number) =>
+    request<{ items: StrategyReviewObservation[] }>(
+      `/api/custom/strategy-review/picks/${encodeURIComponent(pickId)}/observations`, { quiet: true },
+    ),
 
   /**
    * AI 大盘复盘 — 流式调用(NDJSON,与个股/财务分析同协议)。

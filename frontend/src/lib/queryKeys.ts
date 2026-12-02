@@ -200,6 +200,18 @@ export const QK = {
   // AI 大盘复盘
   reviewReports:        ['review-reports'] as const,
 
+  // 策略复盘 (查询参数进入 key, 避免跨策略/日期/状态显示旧结果)
+  strategyReviewStrategies: ['strategy-review', 'strategies'] as const,
+  strategyReviewPicks: (filters: {
+    strategy_id?: string
+    signal_date?: string
+    status?: string
+    limit?: number
+    offset?: number
+  } = {}) => ['strategy-review', 'picks', filters.strategy_id ?? '', filters.signal_date ?? '',
+    filters.status ?? '', filters.limit ?? 50, filters.offset ?? 0] as const,
+  strategyReviewObservations: (pickId: number) => ['strategy-review', 'observations', pickId] as const,
+
   // 概念涨幅轮动矩阵
   rpsRotation:          (days: number) => ['rps-rotation', days] as const,
 
