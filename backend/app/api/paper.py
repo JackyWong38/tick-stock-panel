@@ -192,24 +192,41 @@ def create_order(request: Request, body: OrderModel, account: str = Query(paper.
 
 @router.get("/orders")
 def list_orders(request: Request, status: str | None = None, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    orders = paper.load_orders(_data_dir(request), _acc(request, account))
+    data_dir = _data_dir(request)
+    account_id = _acc(request, account)
+    orders = paper.load_orders(data_dir, account_id)
     if status:
         orders = [o for o in orders if o["status"] == status]
     orders.sort(key=lambda o: o["created_at"], reverse=True)
-    return {"orders": orders}
+    fills_by_order = {
+        str(fill["order_id"]): fill
+        for fill in paper.load_fills(data_dir, account_id)
+        if fill.get("kind", "fill") == "fill" and fill.get("order_id")
+    }
+    return {
+        "orders": [paper.enrich_order(data_dir, order, fills_by_order, account_id) for order in orders]
+    }
 
 
 @router.delete("/orders/{order_id}")
 def cancel_order(request: Request, order_id: str, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    order, err = paper.cancel_order(_data_dir(request), order_id, _acc(request, account))
+    data_dir = _data_dir(request)
+    account_id = _acc(request, account)
+    order, err = paper.cancel_order(data_dir, order_id, account_id)
     if err:
         raise HTTPException(status_code=400, detail=err)
-    return {"order": order}
+    return {"order": paper.enrich_order(data_dir, order, {}, account_id)}
 
 
 @router.get("/trades")
 def list_trades(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    fills = paper.load_fills(_data_dir(request), _acc(request, account))
+    data_dir = _data_dir(request)
+    account_id = _acc(request, account)
+    orders_by_id = {o["id"]: o for o in paper.load_orders(data_dir, account_id)}
+    fills = [
+        paper.enrich_fill(data_dir, fill, orders_by_id, account_id)
+        for fill in paper.load_fills(data_dir, account_id)
+    ]
     fills.sort(key=lambda f: f.get("seq", 0), reverse=True)
     return {"fills": fills}
 
@@ -241,8 +258,12 @@ def get_stats(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
 
 @router.get("/rounds")
 def list_rounds(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    """FIFO 配对回合明细 (开平日期/数量/盈亏/持有天数), 供账户面板流水展示。"""
-    return {"rounds": paper.round_trips(_data_dir(request), _acc(request, account))}
+    """FIFO 配对回合明细, 含两端委托理由、价格与撮合时间。"""
+    return {
+        "rounds": paper.round_trips(
+            _data_dir(request), _acc(request, account), include_details=True
+        )
+    }
 
 
 @router.get("/compare")

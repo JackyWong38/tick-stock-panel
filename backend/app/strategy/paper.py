@@ -32,6 +32,7 @@ import re
 import shutil
 import threading
 import uuid
+from copy import deepcopy
 from datetime import date as _date
 from datetime import datetime
 from datetime import time as _time
@@ -138,6 +139,126 @@ def _now_iso() -> str:
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+
+_STRATEGY_REASON_LABELS = {
+    "signal": "策略信号",
+    "max_hold": "达到最大持有天数",
+    "stop_loss": "触发止损",
+    "take_profit": "触发止盈",
+    "trailing_stop": "触发移动止损",
+    "trailing_take_profit": "触发移动止盈",
+}
+
+
+def _legacy_trade_reason(order: dict) -> dict | None:
+    """只从订单自身稳定的 source 回填可证明的旧单理由, 不读当前策略配置。"""
+    source = str(order.get("source") or "")
+    if source == "manual":
+        return {"code": "manual_order", "label": "手动下单"}
+    if source.startswith("auto:"):
+        return {
+            "code": "auto_trigger_unknown",
+            "label": "自动跟单",
+            "detail": "触发条件未记录",
+            "auto_rule_id": source.removeprefix("auto:") or None,
+        }
+    if source.startswith(STRATEGY_EXECUTION_SOURCE_PREFIX):
+        code = source.rsplit(":", 1)[-1]
+        return {
+            "code": f"strategy_{code}" if code == "signal" else code,
+            "label": (
+                f"策略{'买入' if order.get('side') == 'buy' else '卖出'}信号"
+                if code == "signal"
+                else _STRATEGY_REASON_LABELS.get(code, "策略执行")
+            ),
+        }
+    return None
+
+
+def trade_reason_for_order(order: dict | None) -> dict | None:
+    """返回订单买卖理由; reason 字段仍只表示撤单、拒单或排队状态原因。"""
+    if not order:
+        return None
+    reason = order.get("trade_reason")
+    if isinstance(reason, dict) and isinstance(reason.get("code"), str) and isinstance(reason.get("label"), str):
+        return deepcopy(reason)
+    return _legacy_trade_reason(order)
+
+
+def _iso_beijing(value: datetime | str | int | float | None) -> str | None:
+    """将报价毫秒戳/日期时间转为带北京时区的 ISO 时间。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            stamp = float(value)
+            if abs(stamp) > 100_000_000_000:
+                stamp /= 1000
+            return datetime.fromtimestamp(stamp, tz=CN_TZ).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+        parsed = parsed.replace(tzinfo=CN_TZ) if parsed.tzinfo is None else parsed.astimezone(CN_TZ)
+        return parsed.isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def _representative_execution(order: dict | None, fill: dict) -> tuple[str | None, str, bool]:
+    """回填可由原撮合规则证明的历史开/收盘代表时刻; 即时单不猜时间。"""
+    if not order:
+        return None, "unknown", False
+    kind = {"next_open": "open", "close": "close"}.get(order.get("order_type"))
+    if kind is None:
+        return None, "unknown", False
+    day = str(fill.get("date") or "")
+    try:
+        trade_day = _date.fromisoformat(day)
+    except ValueError:
+        return None, "unknown", False
+    clock = _time(9, 30) if kind == "open" else _time(15, 0)
+    return datetime.combine(trade_day, clock, tzinfo=CN_TZ).isoformat(), kind, True
+
+
+def enrich_fill(data_dir: Path, fill: dict, orders_by_id: dict[str, dict] | None = None, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
+    """API/回合展示用视图, 不改 append-only 历史台账。"""
+    if orders_by_id is None:
+        orders_by_id = {o["id"]: o for o in load_orders(data_dir, account_id)}
+    order = orders_by_id.get(str(fill.get("order_id") or ""))
+    result = dict(fill)
+    result.setdefault("booked_at", fill.get("ts"))
+    result.setdefault("execution_date", fill.get("date"))
+    execution_at = _iso_beijing(fill.get("execution_at"))
+    execution_kind = fill.get("execution_time_kind")
+    representative = bool(fill.get("execution_time_is_representative", False))
+    if not execution_at or execution_kind not in {"intraday", "open", "close"}:
+        execution_at, inferred_kind, inferred_representative = _representative_execution(order, fill)
+        execution_kind = inferred_kind
+        representative = inferred_representative
+    result["execution_at"] = execution_at
+    result["execution_time_kind"] = execution_kind or "unknown"
+    result["execution_time_is_representative"] = representative
+    result["trade_reason"] = deepcopy(fill.get("trade_reason")) or trade_reason_for_order(order)
+    return result
+
+
+def enrich_order(data_dir: Path, order: dict, fills_by_order: dict[str, dict] | None = None, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
+    """订单列表视图: 用已成交台账补齐新字段, 保持历史文件原样。"""
+    result = dict(order)
+    result["trade_reason"] = trade_reason_for_order(order)
+    fill = (fills_by_order or {}).get(str(order.get("id") or ""))
+    if fill:
+        detail = enrich_fill(data_dir, fill, {order["id"]: order}, account_id)
+        for key in ("execution_date", "execution_at", "execution_time_kind", "execution_time_is_representative"):
+            result[key] = detail[key]
+    else:
+        result.setdefault("execution_date", None)
+        result.setdefault("execution_at", None)
+        result.setdefault("execution_time_kind", "unknown")
+        result.setdefault("execution_time_is_representative", False)
+    return result
 
 
 def _order_sort_key(order: dict) -> tuple:
@@ -378,6 +499,7 @@ def create_order(
     asset_type: str | None = None,
     ref_price: float | None = None,
     source: str = "manual",
+    trade_reason: dict | None = None,
 ) -> tuple[dict | None, str | None]:
     """创建订单并校验。qty 与 amount 二选一 (amount 按参考价折算百股)。
 
@@ -461,6 +583,13 @@ def create_order(
             "fill_price": None,
             "fees": None,
             "reason": None,
+            "trade_reason": deepcopy(trade_reason) if trade_reason is not None else {
+                "code": "manual_order", "label": "手动下单",
+            } if source == "manual" else None,
+            "execution_date": None,
+            "execution_at": None,
+            "execution_time_kind": "unknown",
+            "execution_time_is_representative": False,
         }
         save_order(data_dir, order, account_id)
         return order, None
@@ -643,7 +772,17 @@ def rebuild_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> d
 
 
 # ── 撮合 ────────────────────────────────────────────────
-def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
+def _fill_order(
+    data_dir: Path,
+    order: dict,
+    raw_price: float,
+    day: str,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    execution_at: str | None = None,
+    execution_time_kind: str = "unknown",
+    execution_time_is_representative: bool = False,
+) -> dict | None:
     """按指定 raw 价成交一笔订单 (费用/滑点/资金与持仓校验), 返回 fill 或 None。
 
     调用方持锁。涨跌停按账户 queue_limit_orders 开关: 关 → expired 留痕;
@@ -702,9 +841,10 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
             _expire(data_dir, order, f"可卖数量被更早的待成交卖出单占用: 可卖 {avail}, 先到 {pending_sell}", account_id)
             return None
 
+    booked_at = _now_iso()
     fill = {
         "seq": int(datetime.now().timestamp() * 1000),
-        "ts": _now_iso(),
+        "ts": booked_at,
         "date": day,
         "order_id": order["id"],
         "symbol": symbol,
@@ -714,6 +854,11 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
         "price": price,
         "fee": fee,
         "kind": "fill",
+        "execution_date": day,
+        "execution_at": booked_at if execution_time_kind == "intraday" else _iso_beijing(execution_at),
+        "execution_time_kind": execution_time_kind,
+        "execution_time_is_representative": bool(execution_time_is_representative),
+        "trade_reason": trade_reason_for_order(order),
     }
     _append_fill(data_dir, fill, account_id)
 
@@ -721,6 +866,10 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
     order["filled_at"] = fill["ts"]
     order["fill_price"] = price
     order["fees"] = fee
+    order["execution_date"] = day
+    order["execution_at"] = fill["execution_at"]
+    order["execution_time_kind"] = execution_time_kind
+    order["execution_time_is_representative"] = bool(execution_time_is_representative)
     save_order(data_dir, order, account_id)
 
     # 现金按台账重放结果定版 (重放是权威, 避免双写不一致)
@@ -824,6 +973,7 @@ def evaluate_intraday(
 
     snapshot: {symbol: raw 最新价} (来自 enriched raw_close)。仅处理 market 单;
     调用方 (quote_service) 已保证交易时段。ETF 不在快照内自然顺延。
+    盘中执行时间记录实际撮合墙钟, 不用可能早于委托创建时刻的行情快照时间代替。
     事件由调用方广播 (SSE/语音/系统通知/留痕/Webhook), 域模块只产出不投递。
     """
     events: list[dict] = []
@@ -840,7 +990,14 @@ def evaluate_intraday(
             price = prices.get(order["symbol"])
             if price is None or price <= 0:
                 continue  # 无快照顺延
-            fill = _fill_order(data_dir, order, float(price), today, account_id)
+            fill = _fill_order(
+                data_dir,
+                order,
+                float(price),
+                today,
+                account_id,
+                execution_time_kind="intraday",
+            )
             if fill is not None:
                 events.append(_fill_event(fill, account_id))
     return events
@@ -989,9 +1146,23 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
             if _placed_after_price_time(order, day):
                 continue  # 下单/排队时该价已打印, 留到下一交易日 (不计顺延)
             # next_open 用开盘价; close 与 market 兜底用收盘价
-            raw = bar["open"] if order["order_type"] == "next_open" else bar["close"]
+            is_open = order["order_type"] == "next_open"
+            raw = bar["open"] if is_open else bar["close"]
+            representative_time = _time(9, 30) if is_open else _time(15, 0)
+            execution_at = datetime.combine(
+                _date.fromisoformat(day), representative_time, tzinfo=CN_TZ
+            ).isoformat()
             before = order["status"]
-            if _fill_order(data_dir, order, raw, day, account_id) is not None:
+            if _fill_order(
+                data_dir,
+                order,
+                raw,
+                day,
+                account_id,
+                execution_at=execution_at,
+                execution_time_kind="open" if is_open else "close",
+                execution_time_is_representative=True,
+            ) is not None:
                 summary["filled"] += 1
             elif before == "pending" and order["status"] == "expired":
                 summary["expired"] += 1
@@ -1192,18 +1363,41 @@ def overview(
 
 
 # ── 回合统计 (FIFO) ─────────────────────────────────────
-def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
-    """FIFO 配对的开→平回合: 入场价含买入费, 出场净额扣卖出费。"""
-    fills = [f for f in load_fills(data_dir, account_id) if f.get("kind", "fill") == "fill"]
+def round_trips(
+    data_dir: Path,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    include_details: bool = False,
+) -> list[dict]:
+    """FIFO 配对的开→平回合: 入场价含买入费, 出场净额扣卖出费。
+
+    统计路径缺省只读成交台账; 只有请求流水详情时才读取订单补理由和撮合时间。
+    """
+    raw_fills = [f for f in load_fills(data_dir, account_id) if f.get("kind", "fill") == "fill"]
+    if include_details:
+        orders = {o["id"]: o for o in load_orders(data_dir, account_id)}
+        fills = [enrich_fill(data_dir, f, orders, account_id) for f in raw_fills]
+    else:
+        fills = raw_fills
     lots: dict[str, list[dict]] = {}
     rounds: list[dict] = []
     for f in fills:
         symbol = f["symbol"]
         if f["side"] == "buy":
-            lots.setdefault(symbol, []).append({
+            lot = {
                 "date": f["date"], "qty": int(f["qty"]),
                 "cost": float(f["price"]) * int(f["qty"]) + float(f.get("fee", 0)),
-            })
+            }
+            if include_details:
+                lot.update({
+                    "order_id": f.get("order_id"),
+                    "price": float(f["price"]),
+                    "execution_at": f.get("execution_at"),
+                    "execution_time_kind": f.get("execution_time_kind", "unknown"),
+                    "execution_time_is_representative": bool(f.get("execution_time_is_representative")),
+                    "trade_reason": deepcopy(f.get("trade_reason")),
+                })
+            lots.setdefault(symbol, []).append(lot)
             continue
         remain = int(f["qty"])
         proceeds_unit = float(f["price"]) - float(f.get("fee", 0)) / max(int(f["qty"]), 1)
@@ -1213,7 +1407,7 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
             take = min(lot["qty"], remain)
             cost_part = lot["cost"] * take / lot["qty"]
             pnl = proceeds_unit * take - cost_part
-            rounds.append({
+            round_trip = {
                 "symbol": symbol,
                 "open_date": lot["date"],
                 "close_date": f["date"],
@@ -1221,7 +1415,23 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
                 "pnl": round(pnl, 2),
                 "pnl_pct": round(pnl / cost_part * 100, 2) if cost_part else 0.0,
                 "holding_days": _days_between(lot["date"], f["date"]),
-            })
+            }
+            if include_details:
+                round_trip.update({
+                    "entry_order_id": lot.get("order_id"),
+                    "exit_order_id": f.get("order_id"),
+                    "entry_price": lot.get("price"),
+                    "exit_price": float(f["price"]),
+                    "entry_execution_at": lot.get("execution_at"),
+                    "exit_execution_at": f.get("execution_at"),
+                    "entry_execution_time_kind": lot.get("execution_time_kind", "unknown"),
+                    "exit_execution_time_kind": f.get("execution_time_kind", "unknown"),
+                    "entry_execution_time_is_representative": bool(lot.get("execution_time_is_representative")),
+                    "exit_execution_time_is_representative": bool(f.get("execution_time_is_representative")),
+                    "entry_trade_reason": deepcopy(lot.get("trade_reason")),
+                    "exit_trade_reason": deepcopy(f.get("trade_reason")),
+                })
+            rounds.append(round_trip)
             lot["qty"] -= take
             lot["cost"] -= cost_part
             if lot["qty"] <= 0:

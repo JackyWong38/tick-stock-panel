@@ -186,6 +186,48 @@ def _position_slots_used(data_dir: Path, account_id: str) -> set[str]:
 
 _AUTO_BUY_TYPES = {"buy_signal", "pool_entry"}
 
+_EVENT_REASON_LABELS = {
+    "buy_signal": "策略买入信号",
+    "sell_signal": "策略卖出信号",
+    "pool_entry": "进入策略结果",
+    "pool_exit": "移出策略结果",
+}
+
+
+def _trade_reason(rule: dict, event: dict) -> dict:
+    """冻结触发时实际事件的机器码与摘要; 不把订单状态 reason 混作交易理由。"""
+    source = str(event.get("source") or "")
+    event_type = str(event.get("type") or "")
+    if source == "strategy":
+        code = f"strategy_{event_type}" if event_type else "strategy_event"
+        label = _EVENT_REASON_LABELS.get(event_type, "策略触发")
+    else:
+        safe_type = "".join(ch for ch in event_type.lower() if ch.isalnum() or ch == "_")
+        code = f"monitor_{safe_type}" if safe_type else "monitor_event"
+        label = "自动跟单触发"
+
+    reason = {
+        "code": code,
+        "label": label,
+        "detail": event.get("message") or None,
+        "event_type": event_type or None,
+        "rule_id": event.get("rule_id"),
+        "rule_name": event.get("rule_name") or None,
+        "auto_rule_id": rule.get("id"),
+        "auto_rule_name": rule.get("name") or None,
+    }
+    if event.get("strategy_id"):
+        reason["strategy_id"] = event["strategy_id"]
+    if event.get("strategy_name"):
+        reason["strategy_name"] = event["strategy_name"]
+    if event.get("signals"):
+        reason["signals"] = list(event["signals"])
+    if event.get("signal_labels"):
+        reason["signal_labels"] = list(event["signal_labels"])
+    if event.get("conditions"):
+        reason["conditions"] = [dict(condition) for condition in event["conditions"]]
+    return reason
+
 
 def _resolve_side(rule: dict, ev: dict) -> str | None:
     """规则方向 → 本次事件实际方向。side=auto (跟策略信号): 入场/进池买,
@@ -271,6 +313,7 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                     order_type=rule["order_type"],
                     ref_price=float(price),
                     source=f"auto:{rule['id']}",
+                    trade_reason=_trade_reason(rule, ev),
                 )
                 if err:
                     logger.info("paper auto %s: %s 下单被拒: %s", rule["name"], symbol, err)

@@ -23,7 +23,7 @@ export interface AnnotationData {
   gridColor?: string
   precision?: number
   verticals?: { time: Time; label?: string; color?: string }[]
-  labels?: { time: Time; value: number; text: string; color?: string }[]
+  labels?: { time: Time; value: number; text: string; color?: string; marker?: boolean }[]
   textColor?: string
   title?: string
   readouts?: { text: string; color?: string }[]
@@ -185,9 +185,15 @@ export class ChartAnnotations implements ISeriesPrimitive<Time> {
         }
       }
       let labelRight = -Infinity
-      if (!this.compact) for (const label of this.data.labels ?? []) {
+      for (const label of this.data.labels ?? []) {
         const x = ts.timeToCoordinate(label.time), y = series.priceToCoordinate(label.value)
         if (x == null || y == null || x < 0 || x > width) continue
+        if (label.marker) {
+          ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2)
+          ctx.fillStyle = label.color ?? this.data.textColor ?? '#A1A1AA'; ctx.fill()
+          ctx.lineWidth = 1; ctx.strokeStyle = '#FFFFFF'; ctx.stroke()
+        }
+        if (this.compact) continue
         const textWidth = ctx.measureText(label.text).width
         if (x - textWidth / 2 < labelRight + 4) continue
         if (this.data.readouts?.length && y - 4 < headerBottom + 12) continue

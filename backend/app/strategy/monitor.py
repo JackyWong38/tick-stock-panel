@@ -1163,12 +1163,21 @@ class MonitorRuleEngine:
                 "price": price,
                 "change_pct": pct,
                 "signals": hit_sigs,
+                "signal_labels": [self._signal_label(signal) for signal in hit_sigs],
                 "severity": severity,
                 # 触发条件快照 (signal/price/market 类型): 用于触发记录展示
                 # 「命中了什么条件」。strategy 类型靠策略池 diff, 不写条件。
                 "conditions": list(rule.get("conditions", [])) if rtype != "strategy" else [],
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
             }
+            if rtype == "strategy" and ev.get("strategy_id") and self._strategy_engine is not None:
+                try:
+                    strategy = self._strategy_engine.get(ev["strategy_id"])
+                    ev["strategy_name"] = str(
+                        strategy.meta.get("name") or strategy.meta.get("id") or ev["strategy_id"]
+                    )
+                except Exception:  # noqa: BLE001 — event remains usable if a definition was removed
+                    pass
             events.append(ev)
             if self._alert_handler:
                 try:

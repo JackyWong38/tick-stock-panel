@@ -28,6 +28,7 @@ import { useQuoteClock } from '@/lib/useQuoteClock'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 import { ExtensionBoundary } from '@/extensions/ExtensionBoundary'
 import { getFrontendSlotRegistrations } from '@/extensions/registry'
+import type { StockPreviewTradePoint } from '@/extensions/stockPreview'
 
 export interface Props {
   symbol: string | null
@@ -43,6 +44,8 @@ export interface Props {
   } | null
   /** 有序候选列表: 提供后支持左右键/顶栏按钮切股, 标题栏显示 n/N */
   navList?: NavItem[]
+  /** Confirmed paper-trade executions for the dedicated trade intraday view. */
+  tradePoints?: readonly StockPreviewTradePoint[]
   /** 切股回调: 收到目标 symbol/name, 由调用方更新预览状态 */
   onNavigate?: (symbol: string, name?: string) => void
 }
@@ -61,7 +64,7 @@ const CHART_TABS = [
   { key: 'daily', label: '日 K', icon: LineChart },
   { key: 'intraday', label: '分时', icon: Clock },
 ] as const
-type PreviewView = typeof CHART_TABS[number]['key'] | `extension:${string}`
+type PreviewView = typeof CHART_TABS[number]['key'] | 'trades' | `extension:${string}`
 interface PriceAlertDraft {
   id: number
   targetPrice: number
@@ -99,15 +102,27 @@ function fmtAbnormalCalcTime(asofSec: number): string {
 }
 
 
-export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, navList: navListSource, onNavigate }: Props) {
-  const [view, setView] = useState<PreviewView>('daily')
+export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, navList: navListSource, tradePoints, onNavigate }: Props) {
+  const [view, setView] = useState<PreviewView>(() => tradePoints?.length ? 'trades' : 'daily')
   const panelId = useId()
   const extensionTabs = getFrontendSlotRegistrations('stock-preview.tabs')
+  const tradeDates = useMemo(
+    () => [...new Set((tradePoints ?? []).map(point => point.date))].sort((left, right) => right.localeCompare(left)),
+    [tradePoints],
+  )
+  const [tradeDate, setTradeDate] = useState<string | null>(null)
+  const selectedTradeDate = tradeDate && tradeDates.includes(tradeDate) ? tradeDate : tradeDates[0]
+  const selectedTradePoints = useMemo(
+    () => (tradePoints ?? []).filter(point => point.date === selectedTradeDate)
+      .slice().sort((left, right) => (left.time ?? left.timeLabel ?? left.id).localeCompare(right.time ?? right.timeLabel ?? right.id)),
+    [tradePoints, selectedTradeDate],
+  )
   const tabs = [
     ...CHART_TABS,
+    ...(tradeDates.length ? [{ key: 'trades' as const, label: '成交分时', icon: Activity }] : []),
     ...extensionTabs.map(tab => ({ key: `extension:${tab.id}` as const, label: tab.label, icon: null })),
   ]
-  const isChartView = view === 'daily' || view === 'intraday'
+  const isChartView = view === 'daily' || view === 'intraday' || view === 'trades'
   const selectedTab = isChartView ? undefined : extensionTabs.find(tab => view === `extension:${tab.id}`)
   const TabContent = selectedTab?.component
   const [intradayDays, setIntradayDays] = useState<number | null>(loadIntradayDays)
@@ -229,6 +244,12 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
     setPriceAlertDraft(null)
   }, [symbol])
 
+  useEffect(() => {
+    setTradeDate(null)
+    if (tradePoints?.length) setView('trades')
+    else setView(current => current === 'trades' ? 'daily' : current)
+  }, [tradePoints])
+
   // StockPanel owns the quote lease and focused SSE updates, including cleanup.
 
   // 分时图实时轮询: 详情打开即独立轮询, 不再依赖自选列表的「分时刷新」开关
@@ -260,6 +281,9 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
     } else if (view === 'intraday') {
       qc.invalidateQueries({ queryKey: ['kline-minute-range', symbol] })
       qc.invalidateQueries({ queryKey: ['kline-minute', symbol] })
+    } else if (view === 'trades' && selectedTradeDate) {
+      qc.invalidateQueries({ queryKey: QK.klineMinute(symbol, selectedTradeDate) })
+      qc.invalidateQueries({ queryKey: QK.kline(symbol, selectedTradeDate, selectedTradeDate) })
     }
   }
 
@@ -610,6 +634,49 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   onPriceDoubleClick={openPriceAlert}
                 />
                 </div>
+              ) : view === 'trades' && selectedTradeDate ? (
+                <div className="flex min-w-0 flex-col gap-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/60 bg-base/30 p-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-foreground">成交分时</div>
+                      <div className="mt-1 text-[11px] text-muted">成交明细保留原始成交价；标记按当日复权比例映射到分钟图坐标，秒级时间仍显示在明细中。</div>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label="成交日期">
+                      {tradeDates.map(date => {
+                        const count = tradePoints?.filter(point => point.date === date).length ?? 0
+                        return <button key={date} type="button" aria-pressed={selectedTradeDate === date}
+                          onClick={() => setTradeDate(date)}
+                          className={`rounded px-2 py-1 text-[11px] ${selectedTradeDate === date ? 'bg-accent/20 text-accent font-medium' : 'text-muted hover:bg-elevated hover:text-foreground'}`}>
+                          {date} <span className="opacity-70">{count}</span>
+                        </button>
+                      })}
+                    </div>
+                    <div className="max-h-36 w-full overflow-auto rounded border border-border/50 bg-surface/50" aria-label={`${selectedTradeDate} 成交明细`}>
+                      {selectedTradePoints.map(point => (
+                        <div key={point.id} className="grid grid-cols-[80px_44px_90px_minmax(100px,1fr)] items-center gap-2 border-b border-border/40 px-2.5 py-1.5 text-[11px] last:border-b-0">
+                          <span className="font-mono text-secondary" title={point.timeLabel ?? undefined}>
+                            {point.time ?? '时分秒不可核验'}
+                            {point.recordedTime && <span className="block font-sans text-[9px] text-muted">记账 {point.recordedTime}</span>}
+                            {point.timeLabel && <span className="block font-sans text-[9px] text-muted">{point.timeLabel}</span>}
+                          </span>
+                          <span className={point.side === 'buy' ? 'font-medium text-bull' : 'font-medium text-bear'}>{point.side === 'buy' ? '买入' : '卖出'}</span>
+                          <span className="font-mono tabular-nums text-foreground" title="成交记录原价">{Number(point.price.toFixed(4)).toString()}</span>
+                          <span className="break-words text-muted" title={point.reason ?? '原因未记录'}>{point.reason ?? '原因未记录'}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <StockMultiDayIntradayChart
+                    customIndicators
+                    symbol={symbol}
+                    renderer="lightweight"
+                    days={1}
+                    selectedDate={selectedTradeDate}
+                    tradePoints={selectedTradePoints}
+                    height={440}
+                    onPriceDoubleClick={openPriceAlert}
+                  />
+                </div>
               ) : selectedTab && TabContent && (
                 <ExtensionBoundary key={`${selectedTab.id}:${symbol}`} extensionId={selectedTab.extensionId}>
                   <Suspense fallback={<div role="status" className="text-xs text-muted">加载中…</div>}>
@@ -620,7 +687,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
             </div>
 
             {/* 扩展插槽: 对话框底部二开区 (无注册时不渲染) */}
-            {isChartView && (
+            {(view === 'daily' || view === 'intraday') && (
               <div className="shrink-0">
                 <ExtensionSlot
                   name="stock-preview.footer"

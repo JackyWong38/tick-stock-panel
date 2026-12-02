@@ -4,12 +4,15 @@ import { Download, Loader2, RefreshCw } from 'lucide-react'
 import { api, type MinuteKlineSession } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { mergeMinuteRows } from '@/lib/minuteBatchIncremental'
-import { klineMinuteQueryOptions, klineMinuteRangeQueryOptions, minuteRefetchInterval } from '@/lib/kline'
+import { klineDailyQueryOptions, klineMinuteQueryOptions, klineMinuteRangeQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import { toast } from '@/components/Toast'
 import type { ChartRenderer } from '@/lib/chart-types'
+import type { StockPreviewTradePoint } from '@/extensions/stockPreview'
+import { matchStockPreviewTrades } from '@/lib/stock-preview-trades'
 
 const EChartsMultiDayIntraday = lazy(() => import('./EChartsMultiDayIntraday').then(m => ({ default: m.EChartsMultiDayIntraday })))
 const LightweightIntraday = lazy(() => import('./charts/LightweightIntraday').then(m => ({ default: m.LightweightIntraday })))
+const NO_TRADE_POINTS: readonly StockPreviewTradePoint[] = []
 const CustomIntraday = lazy(() => import('./charts/CustomChart').then(m => ({ default: m.CustomIntraday })))
 
 interface Props {
@@ -21,6 +24,9 @@ interface Props {
   refetchIntervalMs?: number
   onPriceDoubleClick?: (price: number, currentPrice: number) => void
   priceLines?: { value: number; label?: string; color?: string }[]
+  /** Loads an exact historical day for a transaction-focused stock preview. */
+  selectedDate?: string
+  tradePoints?: readonly StockPreviewTradePoint[]
 }
 
 function errorMessage(error: unknown): string {
@@ -36,20 +42,36 @@ export function StockMultiDayIntradayChart({
   refetchIntervalMs,
   onPriceDoubleClick,
   priceLines,
+  selectedDate,
+  tradePoints = NO_TRADE_POINTS,
 }: Props) {
   const queryClient = useQueryClient()
   const history = useQuery({
     ...klineMinuteRangeQueryOptions(symbol, days),
-    enabled: !!symbol,
+    enabled: !!symbol && !selectedDate,
   })
   const latest = useQuery({
     // live: 当日盘中直接实时拉取, 不被分钟增量落盘的本地分区(≥60s一轮)拖慢
     ...klineMinuteQueryOptions(symbol, undefined, true),
-    enabled: !!symbol,
-    refetchInterval: minuteRefetchInterval(refetchIntervalMs),
+    enabled: !!symbol && !selectedDate,
+    refetchInterval: selectedDate ? false : minuteRefetchInterval(refetchIntervalMs),
+  })
+  const selected = useQuery({
+    ...klineMinuteQueryOptions(symbol, selectedDate, false),
+    enabled: !!symbol && !!selectedDate,
+  })
+  const adjustmentDate = selectedDate ?? '1970-01-01'
+  const dailyBasis = useQuery({
+    ...klineDailyQueryOptions(symbol, { start: adjustmentDate, end: adjustmentDate }),
+    enabled: !!symbol && !!selectedDate && !!selected.data && selected.data.asset_type !== 'index',
   })
 
   const sessions = useMemo(() => {
+    if (selectedDate) {
+      return selected.data?.date === selectedDate && selected.data.rows.length > 0
+        ? [{ date: selectedDate, prev_close: selected.data.prev_close ?? null, rows: selected.data.rows }]
+        : []
+    }
     const byDate = new Map<string, MinuteKlineSession>()
     for (const session of history.data?.sessions ?? []) byDate.set(session.date, session)
 
@@ -71,7 +93,20 @@ export function StockMultiDayIntradayChart({
     return Array.from(byDate.values())
       .sort((left, right) => left.date.localeCompare(right.date))
       .slice(-days)
-  }, [days, history.data?.sessions, latest.data])
+  }, [days, history.data?.sessions, latest.data, selectedDate, selected.data])
+
+  const dailyRow = dailyBasis.data?.rows.find(row => row.date.slice(0, 10) === selectedDate)
+  const adjustmentRatio = selected.data?.asset_type === 'index'
+    ? 1
+    : dailyRow && typeof dailyRow.close === 'number' && Number.isFinite(dailyRow.close) && dailyRow.close > 0
+      && typeof dailyRow.raw_close === 'number' && Number.isFinite(dailyRow.raw_close) && dailyRow.raw_close > 0
+      ? dailyRow.close / dailyRow.raw_close
+      : null
+  const selectedSession = selectedDate ? sessions[0] : undefined
+  const chartTradeMapping = useMemo(
+    () => matchStockPreviewTrades(tradePoints, selectedSession, adjustmentRatio),
+    [tradePoints, selectedSession, adjustmentRatio],
+  )
 
   const syncMinute = useMutation({
     mutationFn: () => api.syncMinuteSingle(symbol, days),
@@ -95,16 +130,20 @@ export function StockMultiDayIntradayChart({
     },
   })
 
-  const loading = sessions.length === 0 && (history.isLoading || latest.isLoading)
-  const queryError = sessions.length === 0 ? history.error ?? latest.error : null
-  const isIndex = history.data?.asset_type === 'index' || latest.data?.asset_type === 'index'
+  const loading = sessions.length === 0 && (selectedDate ? selected.isLoading : history.isLoading || latest.isLoading)
+  const queryError = sessions.length === 0
+    ? (selectedDate ? selected.error : history.error ?? latest.error)
+    : null
+  const isIndex = selectedDate
+    ? selected.data?.asset_type === 'index'
+    : history.data?.asset_type === 'index' || latest.data?.asset_type === 'index'
   // 缺口只按本地落库的历史 session 数计算: 当日实时 (latest, 盘中不落盘) 只合并进
   // sessions 供绘图, 若参与计数会把缺口撑成 0, 提示条与自动补齐将永不触发 (issue #305)
   const localSessionCount = history.data?.sessions?.length ?? 0
   const missingDays = Math.max(0, days - localSessionCount)
-  const showCoverage = !history.isPlaceholderData && sessions.length > 0 && missingDays > 0 && !isIndex
+  const showCoverage = !selectedDate && !history.isPlaceholderData && sessions.length > 0 && missingDays > 0 && !isIndex
 
-  const partialDates = history.isPlaceholderData ? [] : (history.data?.sessions ?? [])
+  const partialDates = selectedDate || history.isPlaceholderData ? [] : (history.data?.sessions ?? [])
     .filter(session => session.partial && sessions.some(s => s.date === session.date))
     .map(session => session.date)
 
@@ -113,7 +152,7 @@ export function StockMultiDayIntradayChart({
   const autoSyncRef = useRef<string | null>(null)
   const autoSyncFailsRef = useRef<Map<string, number>>(new Map())
   useEffect(() => {
-    if (!symbol) return
+    if (!symbol || selectedDate) return
     // 后端没运行时 history 会 error, 此时 missingDays 计算无意义, 跳过
     if (history.error || history.isPlaceholderData || loading || isIndex || localSessionCount >= days) return
     if (syncMinute.isPending) return
@@ -123,7 +162,7 @@ export function StockMultiDayIntradayChart({
     if ((autoSyncFailsRef.current.get(key) ?? 0) >= 2) return  // 连续失败达上限, 停止自动重试(提示条保留手动重试)
     autoSyncRef.current = key
     syncMinute.mutate()
-  }, [symbol, days, localSessionCount, loading, isIndex, history.error, history.isPlaceholderData, syncMinute.isPending])
+  }, [symbol, days, selectedDate, localSessionCount, loading, isIndex, history.error, history.isPlaceholderData, syncMinute.isPending])
 
   const chartHeight = Math.max(260, height - (showCoverage || syncMinute.isPending ? 32 : 0) - (partialDates.length ? 32 : 0))
   const customChart = renderer === 'lightweight' && customIndicators
@@ -133,7 +172,7 @@ export function StockMultiDayIntradayChart({
     return (
       <div className="flex items-center justify-center gap-2 text-xs text-muted" style={{ height }}>
         <Loader2 className="h-4 w-4 animate-spin text-accent" />
-        正在加载近 {days} 日分时…
+        {selectedDate ? `正在加载 ${selectedDate} 分时…` : `正在加载近 ${days} 日分时…`}
       </div>
     )
   }
@@ -144,7 +183,10 @@ export function StockMultiDayIntradayChart({
         <span className="text-danger">{errorMessage(queryError)}</span>
         <button
           type="button"
-          onClick={() => { void history.refetch(); void latest.refetch() }}
+          onClick={() => {
+            if (selectedDate) void selected.refetch()
+            else { void history.refetch(); void latest.refetch() }
+          }}
           className="inline-flex items-center gap-1.5 rounded-btn border border-border bg-elevated px-3 py-1.5 text-secondary hover:text-foreground"
         >
           <RefreshCw className="h-3.5 w-3.5" />
@@ -157,7 +199,9 @@ export function StockMultiDayIntradayChart({
   if (sessions.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center gap-3 text-xs" style={{ height }}>
-        {syncMinute.isPending ? (
+        {selectedDate ? (
+          <span className="max-w-lg text-center text-muted">{selectedDate} 暂无分钟行情；成交明细保留显示，未绘制成交点。</span>
+        ) : syncMinute.isPending ? (
           <>
             <Loader2 className="h-5 w-5 animate-spin text-accent" />
             <span className="text-secondary">正在获取近 {days} 日分钟 K…</span>
@@ -177,7 +221,7 @@ export function StockMultiDayIntradayChart({
             )}
           </>
         )}
-        {syncMinute.isError && <span className="max-w-md text-center text-danger">{errorMessage(syncMinute.error)}</span>}
+        {!selectedDate && syncMinute.isError && <span className="max-w-md text-center text-danger">{errorMessage(syncMinute.error)}</span>}
       </div>
     )
   }
@@ -219,19 +263,36 @@ export function StockMultiDayIntradayChart({
       <Suspense fallback={<div className="text-xs text-muted py-4">正在加载图表…</div>}>
       <Chart
         {...(customChart ? { indicatorRevision: `${history.dataUpdatedAt}:${latest.dataUpdatedAt}` } : {})}
-        assetType={history.data?.asset_type ?? latest.data?.asset_type}
+        assetType={selectedDate ? selected.data?.asset_type : history.data?.asset_type ?? latest.data?.asset_type}
         {...(renderer === 'lightweight' ? {
           priceLimit: sessions.length === 1 && sessions[0].date === latest.data?.date ? latest.data?.price_limit ?? undefined : undefined,
         } : {})}
         symbol={symbol}
         showLimitLines={false}
         sessions={sessions}
+        tradeMarkers={chartTradeMapping.markers}
         height={chartHeight}
         onPriceDoubleClick={onPriceDoubleClick}
         priceLines={priceLines}
       />
       </Suspense>
-      {syncMinute.isError && (
+      {selectedDate && chartTradeMapping.unplotted.length > 0 && (
+        <div className="px-3 pt-1 text-center text-[11px] text-muted">
+          {chartTradeMapping.unplotted.length} 笔成交没有可核验的分钟数据或价格口径，未绘制点位。
+        </div>
+      )}
+      {selectedDate && chartTradeMapping.markers.some(marker => marker.bucketFallback === 'opening-minute') && (
+        <div className="px-3 pt-1 text-center text-[11px] text-muted">
+          精确 09:30:00 开盘成交按该日首根 09:31 分钟K显示；成交明细仍保留原始成交时刻。
+        </div>
+      )}
+      {selectedDate && selected.data?.asset_type !== 'index' && adjustmentRatio == null && (
+        <div className="px-3 pt-1 text-center text-[11px] text-muted">
+          {dailyBasis.isPending ? '正在核验当日复权比例；核验完成前成交点只保留在明细中。'
+            : '无法从同日原始收盘价确认复权比例；成交点只保留在明细中。'}
+        </div>
+      )}
+      {!selectedDate && syncMinute.isError && (
         <div className="px-3 pt-1 text-center text-[11px] text-danger">{errorMessage(syncMinute.error)}</div>
       )}
     </div>

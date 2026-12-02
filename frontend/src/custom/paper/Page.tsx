@@ -23,12 +23,13 @@ import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { useQuoteStatus } from '@/lib/useSharedQueries'
 import { cn } from '@/lib/cn'
-import { fmtPct, priceColorClass } from '@/lib/format'
+import { cnDateTimeFromUtc, fmtPct, priceColorClass } from '@/lib/format'
 import { boardTag } from '@/components/stock-table/primitives'
 import { PageHeader } from '@/components/PageHeader'
 import { Modal } from '@/components/Modal'
 import { StrategyExecutionPanel } from './StrategyExecutionPanel'
 import { executionApi, executionListKey } from './executionClient'
+import { fillPoint, orderPoint, PaperExecutionLine, PaperStockButton, roundPoints, tradeReasonText } from './tradeDetails'
 
 const ORDER_TYPE_LABEL: Record<string, string> = {
   market: '即时',
@@ -2191,6 +2192,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
   const allOrders: PaperOrder[] = ordersQ.data?.orders ?? []
   const orders = showAllOrders ? allOrders : allOrders.slice(0, 20)
   const allFills: PaperFill[] = tradesQ.data?.fills ?? []
+  const fillsByOrder = new Map(allFills.flatMap(fill => fill.order_id ? [[fill.order_id, fill] as const] : []))
   const trades = showAllTrades ? allFills : allFills.slice(0, 30)
   const nav = navQ.data?.nav ?? []
   const stats = statsQ.data
@@ -2203,13 +2205,16 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
       const s = v == null ? '' : String(v)
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
     }
-    const lines = ['日期,代码,方向,数量,成交价,费用,类型,订单号']
+    const lines = ['日期,代码,方向,数量,成交价,费用,类型,订单号,成交时间（北京时间）,时间口径,买卖原因,记账时间（北京时间）']
     for (const f of allFills) {
+      const point = fillPoint(f)
       lines.push([
         f.date, f.symbol,
         f.kind === 'corp_action' ? '除权' : f.side === 'buy' ? '买入' : '卖出',
         f.qty ?? '', f.price ?? '', f.fee ?? '',
         f.kind ?? 'fill', f.order_id ?? '',
+        point?.time ? `${point.date} ${point.time}` : '', point?.timeLabel ?? '',
+        point?.reason ?? '', cnDateTimeFromUtc(f.booked_at ?? f.ts),
       ].map(esc).join(','))
     }
     const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' })
@@ -2372,103 +2377,116 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
               {tab === 'orders' ? (
                 <div className="mt-2 space-y-1">
                   {orders.length === 0 && <div className="py-6 text-center text-xs text-muted">暂无订单</div>}
-                  {orders.map((o: PaperOrder) => (
-                    <div key={o.id} className="flex items-center gap-2 rounded-btn px-2 py-1.5 text-xs hover:bg-elevated/50">
-                      <span className={cn('w-8 shrink-0 font-medium', o.side === 'buy' ? 'text-bull' : 'text-bear')}>
-                        {o.side === 'buy' ? '买入' : '卖出'}
-                      </span>
-                      <span className="w-24 shrink-0 font-mono">{o.symbol}</span>
-                      {symbolNames[o.symbol] && (
-                        <span className="w-24 shrink-0 truncate text-[11px] text-muted" title={symbolNames[o.symbol]}>{symbolNames[o.symbol]}</span>
-                      )}
-                      <span className="w-16 shrink-0 font-mono text-right">{o.qty}</span>
-                      <span className="w-16 shrink-0 text-muted">{ORDER_TYPE_LABEL[o.order_type]}</span>
-                      <span className={cn(
-                        'w-16 shrink-0 rounded-full px-1.5 py-px text-center text-[10px] leading-4',
-                        o.status === 'filled' ? 'bg-bear/10 text-bear'
-                          : o.status === 'expired' ? 'bg-warning/10 text-warning'
-                          : o.status === 'cancelled' ? 'bg-elevated text-muted'
-                          : 'bg-accent/10 text-accent',
-                      )}>
-                        {STATUS_LABEL[o.status]}
-                      </span>
-                      {o.status === 'pending' && o.postponed > 0 && (
-                        <span className="shrink-0 rounded-full bg-accent/10 px-1.5 py-px text-[10px] leading-4 text-accent" title={`涨跌停排队重试中, 已顺延 ${o.postponed}/${3} 日`}>
-                          排队 {o.postponed}/3
-                        </span>
-                      )}
-                      <span className="min-w-0 flex-1 truncate text-[11px] text-muted" title={o.reason ?? undefined}>
-                        {o.status === 'filled' && o.fill_price != null ? `@ ${fmtMoney(o.fill_price, 3)}` : o.reason ?? ''}
-                      </span>
-                      {o.status === 'pending' && (
-                        <button onClick={() => cancelM.mutate(o.id)} className="shrink-0 rounded p-0.5 text-muted hover:text-foreground" title="撤单">
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                  {orders.map((o: PaperOrder) => {
+                    const fill = fillsByOrder.get(o.id)
+                    const point = orderPoint(o, fill)
+                    const placedAt = cnDateTimeFromUtc(o.created_at)
+                    return (
+                      <div key={o.id} className="rounded-btn border-b border-border/50 px-2 py-2 text-xs hover:bg-elevated/50">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span className={cn('shrink-0 font-medium', o.side === 'buy' ? 'text-bull' : 'text-bear')}>
+                            {o.side === 'buy' ? '买入' : '卖出'}</span>
+                          <PaperStockButton symbol={o.symbol} name={symbolNames[o.symbol]} points={[point]} />
+                          <span className="shrink-0 font-mono">{o.qty} 股</span>
+                          <span className="text-muted">{ORDER_TYPE_LABEL[o.order_type]}</span>
+                          <span className={cn(
+                            'shrink-0 rounded-full px-1.5 py-px text-center text-[10px] leading-4',
+                            o.status === 'filled' ? 'bg-bear/10 text-bear'
+                              : o.status === 'expired' ? 'bg-warning/10 text-warning'
+                              : o.status === 'cancelled' ? 'bg-elevated text-muted'
+                              : 'bg-accent/10 text-accent',
+                          )}>
+                            {STATUS_LABEL[o.status]}
+                          </span>
+                          {o.status === 'pending' && o.postponed > 0 && (
+                            <span className="shrink-0 rounded-full bg-accent/10 px-1.5 py-px text-[10px] leading-4 text-accent" title={`涨跌停排队重试中, 已顺延 ${o.postponed}/${3} 日`}>
+                              排队 {o.postponed}/3
+                            </span>
+                          )}
+                          {placedAt && <span className="font-mono text-[10px] text-muted">委托 {placedAt}</span>}
+                          {o.status === 'pending' && (
+                            <button type="button" onClick={() => cancelM.mutate(o.id)} className="ml-auto shrink-0 rounded p-0.5 text-muted hover:text-foreground" title="撤单">
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="mt-1">
+                          {o.status === 'filled'
+                            ? <PaperExecutionLine point={point} fallbackDate={o.execution_date ?? fill?.date ?? undefined} fallbackReason={o.trade_reason ?? fill?.trade_reason} />
+                            : <p className="break-words text-[11px] text-secondary">{tradeReasonText(o.trade_reason)}</p>}
+                          {o.reason && o.status !== 'filled' && (
+                            <p className="mt-0.5 break-words text-[10px] text-muted">订单状态 · {o.reason === 'manual cancel' ? '手动撤单' : o.reason}</p>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
                 </div>
               ) : tab === 'trades' ? (
                 <div className="mt-2 space-y-1">
                   {trades.length === 0 && <div className="py-6 text-center text-xs text-muted">暂无成交</div>}
-                  {trades.map((f: PaperFill) => (
-                    <div key={`${f.seq}-${f.order_id ?? 'corp'}`} className="flex items-center gap-2 rounded-btn px-2 py-1.5 font-mono text-xs hover:bg-elevated/50">
-                      <span className="w-14 shrink-0 text-muted">{f.date}</span>
-                      {f.kind === 'corp_action' ? (
-                        <span className="text-accent">除权 ×{f.factor} ({f.symbol}: {f.qty_before} → )</span>
-                      ) : (
-                        <>
-                          <span className={cn('w-8 shrink-0 font-sans font-medium', f.side === 'buy' ? 'text-bull' : 'text-bear')}>
-                            {f.side === 'buy' ? '买入' : '卖出'}
-                          </span>
-                          <span className="w-24 shrink-0">{f.symbol}</span>
-                          {symbolNames[f.symbol] && (
-                            <span className="w-24 shrink-0 truncate font-sans text-[11px] text-muted" title={symbolNames[f.symbol]}>{symbolNames[f.symbol]}</span>
+                  {trades.map((f: PaperFill) => {
+                    const point = fillPoint(f)
+                    return (
+                      <div key={`${f.seq}-${f.order_id ?? 'corp'}`} className="rounded-btn border-b border-border/50 px-2 py-2 text-xs hover:bg-elevated/50">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          {f.kind !== 'corp_action' && (
+                            <span className={cn('shrink-0 font-medium', f.side === 'buy' ? 'text-bull' : 'text-bear')}>
+                              {f.side === 'buy' ? '买入' : '卖出'}
+                            </span>
                           )}
-                          <span className="w-16 shrink-0 text-right">{f.qty}</span>
-                          <span className="w-20 shrink-0 text-right">@ {fmtMoney(f.price, 3)}</span>
-                          <span className="w-16 shrink-0 text-right text-muted">费 {fmtMoney(f.fee)}</span>
-                        </>
-                      )}
-                    </div>
-                  ))}
+                          <PaperStockButton symbol={f.symbol} name={symbolNames[f.symbol]} points={[point]} />
+                          {f.kind === 'corp_action' ? (
+                            <span className="text-muted">{f.date} · 除权 ×{f.factor}</span>
+                          ) : (
+                            <span className="font-mono text-muted">{f.qty} 股 · 费 {fmtMoney(f.fee)}</span>
+                          )}
+                        </div>
+                        {f.kind !== 'corp_action' && (
+                          <div className="mt-1"><PaperExecutionLine point={point} fallbackDate={f.date} fallbackReason={f.trade_reason} /></div>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
               ) : (
-                <div className="mt-2">
+                <div className="mt-2 overflow-x-auto">
                   {rounds.length === 0 ? (
                     <div className="py-6 text-center text-xs text-muted">暂无完整回合 — FIFO 配对买卖后在此展示每笔回合的盈亏明细</div>
                   ) : (
-                    <table className="w-full text-xs">
+                    <table className="w-full min-w-[630px] text-xs">
                       <thead>
                         <tr className="text-left text-[10px] text-muted">
                           <th className="py-1.5 font-normal">标的</th>
                           <th className="py-1.5 text-right font-normal">数量</th>
-                          <th className="py-1.5 text-right font-normal">开仓日</th>
-                          <th className="py-1.5 text-right font-normal">平仓日</th>
+                          <th className="px-2 py-1.5 font-normal">买入成交</th>
+                          <th className="px-2 py-1.5 font-normal">卖出成交</th>
                           <th className="py-1.5 text-right font-normal">持有天数</th>
                           <th className="py-1.5 text-right font-normal">回合盈亏</th>
                           <th className="py-1.5 text-right font-normal">收益率</th>
                         </tr>
                       </thead>
                       <tbody className="font-mono">
-                        {rounds.map((rt, i) => (
-                          <tr key={`${rt.symbol}-${rt.open_date}-${rt.close_date}-${i}`} className="border-t border-border/50 transition-colors hover:bg-elevated/40">
-                            <td className="py-1.5 font-sans">
-                              {rt.symbol}
-                              {symbolNames[rt.symbol] && <span className="ml-1.5 text-[10px] text-muted">{symbolNames[rt.symbol]}</span>}
-                            </td>
-                            <td className="py-1.5 text-right">{rt.qty}</td>
-                            <td className="py-1.5 text-right text-muted">{rt.open_date}</td>
-                            <td className="py-1.5 text-right text-muted">{rt.close_date}</td>
-                            <td className="py-1.5 text-right text-secondary">{rt.holding_days}天</td>
-                            <td className={cn('py-1.5 text-right', priceColorClass(rt.pnl))}>
-                              {(rt.pnl >= 0 ? '+' : '') + fmtMoney(rt.pnl, 0)}
-                            </td>
-                            <td className={cn('py-1.5 text-right', priceColorClass(rt.pnl_pct))}>
-                              {fmtPct(rt.pnl_pct / 100)}
-                            </td>
-                          </tr>
-                        ))}
+                        {rounds.map((rt, i) => {
+                          const { buy, sell } = roundPoints(rt, fillsByOrder)
+                          return (
+                            <tr key={`${rt.symbol}-${rt.open_date}-${rt.close_date}-${i}`} className="border-t border-border/50 align-top transition-colors hover:bg-elevated/40">
+                              <td className="py-2 font-sans">
+                                <PaperStockButton symbol={rt.symbol} name={symbolNames[rt.symbol]} points={[buy, sell]} />
+                              </td>
+                              <td className="py-2 text-right">{rt.qty}</td>
+                              <td className="px-2 py-2"><PaperExecutionLine point={buy} fallbackDate={rt.open_date} fallbackReason={rt.entry_trade_reason} /></td>
+                              <td className="px-2 py-2"><PaperExecutionLine point={sell} fallbackDate={rt.close_date} fallbackReason={rt.exit_trade_reason} /></td>
+                              <td className="whitespace-nowrap py-2 text-right text-secondary">{rt.holding_days}天</td>
+                              <td className={cn('whitespace-nowrap py-2 text-right', priceColorClass(rt.pnl))}>
+                                {(rt.pnl >= 0 ? '+' : '') + fmtMoney(rt.pnl, 0)}
+                              </td>
+                              <td className={cn('whitespace-nowrap py-2 text-right', priceColorClass(rt.pnl_pct))}>
+                                {fmtPct(rt.pnl_pct / 100)}
+                              </td>
+                            </tr>
+                          )
+                        })}
                       </tbody>
                     </table>
                   )}

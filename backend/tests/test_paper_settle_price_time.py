@@ -75,6 +75,12 @@ def test_next_open_placed_after_open_waits_for_next_trading_day(data_dir, monkey
     got = paper.get_order(data_dir, order["id"])
     assert got["status"] == "filled"
     assert got["fill_price"] == pytest.approx(paper.apply_slippage(10.5, "buy", 5.0))
+    assert got["execution_at"] == f"{NEXT.isoformat()}T09:30:00+08:00"
+    assert got["execution_time_kind"] == "open"
+    assert got["execution_time_is_representative"] is True
+    fill = next(f for f in paper.load_fills(data_dir) if f.get("order_id") == order["id"])
+    assert fill["execution_at"] == got["execution_at"]
+    assert fill["price"] == got["fill_price"]
 
 
 def test_next_open_placed_before_open_fills_same_day_open(data_dir, monkeypatch):
@@ -155,7 +161,11 @@ def test_close_order_placed_in_session_fills_same_day_close(data_dir, monkeypatc
     order, err = paper.create_order(data_dir, SYM, "buy", qty=100, order_type="close", ref_price=10.8)
     assert err is None
     assert paper.settle_day(data_dir, DAY.isoformat())["filled"] == 1
-    assert paper.get_order(data_dir, order["id"])["fill_price"] == pytest.approx(paper.apply_slippage(10.8, "buy", 5.0))
+    got = paper.get_order(data_dir, order["id"])
+    assert got["fill_price"] == pytest.approx(paper.apply_slippage(10.8, "buy", 5.0))
+    assert got["execution_at"] == f"{DAY.isoformat()}T15:00:00+08:00"
+    assert got["execution_time_kind"] == "close"
+    assert got["execution_time_is_representative"] is True
 
 
 def test_market_order_placed_after_close_not_filled_by_close_fallback(data_dir, monkeypatch):

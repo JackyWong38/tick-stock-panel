@@ -6,6 +6,7 @@ import { computeIntradayAverage, formatMinuteTime, FULL_DAY_TIMES } from '@/lib/
 import { useChartTheme } from '@/lib/theme'
 import { fmtBigNum, pricePrecision } from '@/lib/format'
 import { intradayScale } from '@/lib/intraday-scale'
+import type { StockPreviewTradeMarker } from '@/lib/stock-preview-trades'
 
 const COLORS = {
   up: '#C74040',
@@ -23,6 +24,7 @@ interface Props {
   height?: number
   onPriceDoubleClick?: (price: number, currentPrice: number) => void
   priceLines?: { value: number; label?: string; color?: string }[]
+  tradeMarkers?: readonly StockPreviewTradeMarker[]
 }
 
 interface InfoPoint {
@@ -145,6 +147,7 @@ export function EChartsMultiDayIntraday({
   height = 420,
   onPriceDoubleClick,
   priceLines = [],
+  tradeMarkers = [],
 }: Props) {
   const digits = pricePrecision(assetType)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -207,7 +210,7 @@ export function EChartsMultiDayIntraday({
       chart.getZr().on('dblclick', handlePriceDoubleClick)
     }
 
-    const scale = intradayScale(model.priceValues, undefined, digits)
+    const scale = intradayScale([...model.priceValues, ...tradeMarkers.map(marker => marker.price)], undefined, digits)
     const totalLength = model.categories.length
     const priceSeries: any[] = model.dayRanges.map(({ start, session, values }) => {
       const data = new Array(totalLength).fill(null) as (number | null)[]
@@ -257,6 +260,33 @@ export function EChartsMultiDayIntraday({
         silent: true,
         animation: false,
         data: markLineData,
+      }
+    }
+    if (priceSeries.length > 0 && tradeMarkers.length > 0) {
+      const categories = new Set(model.categories)
+      const data = tradeMarkers.flatMap(marker => {
+        const category = `${marker.date} ${marker.bucket}`
+        if (!categories.has(category)) return []
+        const color = marker.side === 'buy' ? COLORS.up : COLORS.down
+        return [{
+          name: marker.id,
+          coord: [category, marker.price],
+          side: marker.side,
+          itemStyle: { color, borderColor: '#FFFFFF', borderWidth: 1 },
+          label: {
+            show: true,
+            formatter: marker.side === 'buy' ? '买' : '卖',
+            position: 'top',
+            color: '#FFFFFF',
+            fontSize: 9,
+            backgroundColor: color,
+            borderRadius: 3,
+            padding: [1, 3],
+          },
+        }]
+      })
+      if (data.length) priceSeries[0].markPoint = {
+        symbol: 'circle', symbolSize: 10, silent: true, animation: false, data,
       }
     }
     const averageSeries: any[] = assetType === 'index' ? [] : model.dayRanges.map(({ start, session, averages }) => {
@@ -385,7 +415,7 @@ export function EChartsMultiDayIntraday({
       ],
     }
     chart.setOption(option, true)
-  }, [height, model, priceLines, theme, digits, assetType])
+  }, [height, model, priceLines, tradeMarkers, theme, digits, assetType])
 
   useEffect(() => () => {
     chartRef.current?.off('updateAxisPointer')

@@ -21,5 +21,6 @@ export function StockPreviewHost() {
   }, [location.key, request])
   useEffect(() => () => closeStockPreview(), [])
   return <StockPreviewDialog symbol={request?.symbol ?? null} name={request?.name} navList={request?.navList}
+    tradePoints={request?.tradePoints}
     onClose={closeStockPreview} onNavigate={navigateStockPreview} />
 }

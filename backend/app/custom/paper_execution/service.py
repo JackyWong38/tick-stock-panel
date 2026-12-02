@@ -361,6 +361,7 @@ class ExecutionService:
         *,
         qty: int,
         order_type="next_open",
+        signals: list[str] | None = None,
     ) -> dict | None:
         token = hashlib.sha256(
             f"{state['revision']}|{bar}|{symbol}|{side}|{reason}".encode()
@@ -374,6 +375,48 @@ class ExecutionService:
             return None
         if self.stopping.is_set():
             return None
+        strategy_name = str(state["snapshot"].get("name") or state["snapshot"]["strategy_id"])
+        reason_code = "strategy_signal" if reason == "signal" else reason
+        reason_label = (
+            ("策略买入信号" if side == "buy" else "策略卖出信号")
+            if reason == "signal"
+            else paper._STRATEGY_REASON_LABELS.get(reason, "策略执行")
+        )
+        overrides = state["snapshot"]["overrides"]
+        detail = None
+        if reason == "stop_loss" and overrides.get("stop_loss") is not None:
+            detail = f"固定止损阈值 {abs(float(overrides['stop_loss'])) * 100:g}%"
+        elif reason == "take_profit" and overrides.get("take_profit") is not None:
+            detail = f"固定止盈阈值 {abs(float(overrides['take_profit'])) * 100:g}%"
+        elif reason == "trailing_stop" and overrides.get("trailing_stop") is not None:
+            detail = f"移动止损回撤阈值 {abs(float(overrides['trailing_stop'])) * 100:g}%"
+        elif reason == "trailing_take_profit":
+            activate = overrides.get("trailing_take_profit_activate")
+            drawdown = overrides.get("trailing_take_profit_drawdown")
+            if activate is not None and drawdown is not None:
+                detail = (
+                    f"启动涨幅 {float(activate) * 100:g}%，"
+                    f"从峰值回撤 {float(drawdown) * 100:g}%"
+                )
+        elif reason == "max_hold" and overrides.get("max_hold_days") is not None:
+            detail = f"最长持有 {int(overrides['max_hold_days'])} 个交易日"
+        trade_reason = {
+            "code": reason_code,
+            "label": reason_label,
+            "detail": detail,
+            "strategy_id": state["snapshot"]["strategy_id"],
+            "strategy_name": strategy_name,
+        }
+        if signals:
+            trade_reason["signals"] = list(signals)
+            from app.strategy.custom_signals import signal_names
+            from app.strategy.monitor import _signal_cn_name
+
+            custom_names = signal_names(self.data_dir)
+            trade_reason["signal_labels"] = [
+                custom_names.get(signal) or _signal_cn_name(signal)
+                for signal in signals
+            ]
         order, error = paper.create_order(
             self.data_dir,
             symbol,
@@ -384,6 +427,7 @@ class ExecutionService:
             asset_type="stock",
             order_type=order_type,
             source=source,
+            trade_reason=trade_reason,
         )
         self._event(state, symbol, side, reason, error or "已提交委托", order)
         if order:
@@ -399,6 +443,14 @@ class ExecutionService:
             raise ValueError("策略结果日期不一致")
         entries = {r["symbol"] for r in result.entry_signal_hits}
         exits = {r["symbol"] for r in result.exit_signal_hits}
+        entry_signals = {
+            str(row["symbol"]): list(row.get("signals") or [])
+            for row in result.entry_signal_hits
+        }
+        exit_signals = {
+            str(row["symbol"]): list(row.get("signals") or [])
+            for row in result.exit_signal_hits
+        }
         # 不使用池进出事件；无显式买点的策略由引擎给出候选入场命中。
         with paper.PAPER_LOCK:
             positions_before = paper.load_positions(self.data_dir, state["account"])
@@ -414,7 +466,10 @@ class ExecutionService:
                     continue
                 if symbol in exits:
                     state["exits"].setdefault(
-                        symbol, {"reason": "signal", "bar": day, "price": prices.get(symbol)}
+                        symbol, {
+                            "reason": "signal", "bar": day, "price": prices.get(symbol),
+                            "signals": exit_signals.get(symbol, []),
+                        }
                     )
                 elif (
                     snapshot["overrides"]["max_hold_days"]
@@ -504,7 +559,10 @@ class ExecutionService:
                 if qty <= 0:
                     self._event(state, symbol, "buy", "signal", "预算不足一手，未下单")
                     continue
-                order = self._submit(state, orders, symbol, "buy", "signal", day, price, qty=qty)
+                order = self._submit(
+                    state, orders, symbol, "buy", "signal", day, price, qty=qty,
+                    signals=entry_signals.get(symbol),
+                )
                 if order:
                     cost = self._reserved(order, acc)
                     available -= cost
@@ -588,13 +646,14 @@ class ExecutionService:
             return
         if "quote_ts" not in current.columns or "raw_close" not in current.columns:
             raise ValueError("策略结果缺少新鲜报价时间或不复权价格")
-        prices = {
-            row["symbol"]: float(row["raw_close"])
+        fresh_rows = [
+            row
             for row in current.select("symbol", "raw_close", "quote_ts").to_dicts()
             if _price(row["raw_close"]) is not None
             and isinstance(row["quote_ts"], (int, float))
             and 0 <= now_ms - row["quote_ts"] <= 90_000
-        }
+        ]
+        prices = {row["symbol"]: float(row["raw_close"]) for row in fresh_rows}
         if not prices:
             state.update(status="waiting", message="策略结果没有新鲜有效行情")
             return
@@ -614,13 +673,20 @@ class ExecutionService:
                 if order["status"] == "pending" and order["side"] == "sell"
             }
             exit_hits = {row["symbol"] for row in result.exit_signal_hits}
+            exit_signals = {
+                str(row["symbol"]): list(row.get("signals") or [])
+                for row in result.exit_signal_hits
+            }
             for symbol in held & prices.keys():
                 reason = "signal" if symbol in exit_hits else None
                 if reason is None and max_hold_days and hold_days.get(symbol, 0) >= max_hold_days:
                     reason = "max_hold"
                 if reason is not None:
                     state["exits"].setdefault(
-                        symbol, {"reason": reason, "bar": str(quote_stamp), "price": prices[symbol]}
+                        symbol, {
+                            "reason": reason, "bar": str(quote_stamp), "price": prices[symbol],
+                            "signals": exit_signals.get(symbol, []),
+                        }
                     )
             exits = exit_hits | set(state["exits"])
             if state["exits"]:
@@ -630,7 +696,10 @@ class ExecutionService:
                 attempt_day=now.date().isoformat(), market=True,
             )
             if held - prices.keys():
-                paper.evaluate_intraday(self.data_dir, prices, account_id=state["account"], fresh_strategy_snapshot=prices)
+                paper.evaluate_intraday(
+                    self.data_dir, prices, account_id=state["account"],
+                    fresh_strategy_snapshot=prices,
+                )
                 state.update(status="waiting", message="部分持仓行情过期，暂缓开新仓")
                 return
             blocked = held | pending_buys | pending_sells | exits | {
@@ -673,6 +742,10 @@ class ExecutionService:
             available = max(0.0, float(acc["cash"]) - reserved)
             capacity = max(0.0, equity * snapshot["max_exposure_pct"] - market_value - reserved)
             target = equity * snapshot["entry_pct_equity"] / 100.0
+            entry_signals = {
+                str(row["symbol"]): list(row.get("signals") or [])
+                for row in result.entry_signal_hits
+            }
             for symbol in candidates:
                 budget = min(target, available, capacity)
                 price = prices[symbol]
@@ -682,7 +755,10 @@ class ExecutionService:
                 )
                 if qty <= 0:
                     continue
-                order = self._submit(state, orders, symbol, "buy", "signal", quote_stamp, price, qty=qty, order_type="market")
+                order = self._submit(
+                    state, orders, symbol, "buy", "signal", quote_stamp, price,
+                    qty=qty, order_type="market", signals=entry_signals.get(symbol),
+                )
                 if order:
                     cost = self._reserved(order, acc)
                     available -= cost
@@ -778,6 +854,7 @@ class ExecutionService:
                     price,
                     qty=qty,
                     order_type="market" if market else "next_open",
+                    signals=intent.get("signals"),
                 )
 
     def _risk_tick(self, state: dict, now: datetime) -> None:

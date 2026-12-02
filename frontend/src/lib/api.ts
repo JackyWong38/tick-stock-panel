@@ -1395,6 +1395,26 @@ export interface PaperCompareRow {
   estimating?: boolean
 }
 
+export type PaperExecutionTimeKind = 'intraday' | 'open' | 'close' | 'unknown'
+
+export interface PaperTradeReason {
+  code: string
+  label: string
+  detail?: string | null
+  strategy_id?: string | null
+  strategy_name?: string | null
+  signals?: string[]
+  signal_labels?: string[]
+  rule_id?: string | null
+  rule_name?: string | null
+}
+
+interface PaperExecutionInfo {
+  execution_at?: string | null
+  execution_time_kind?: PaperExecutionTimeKind
+  trade_reason?: PaperTradeReason | null
+}
+
 /** FIFO 配对回合 (GET /api/paper/rounds): 开仓成本含买入费, 平仓净额扣卖出费 */
 export interface PaperRound {
   symbol: string
@@ -1404,6 +1424,16 @@ export interface PaperRound {
   pnl: number
   pnl_pct: number
   holding_days: number
+  entry_order_id?: string | null
+  exit_order_id?: string | null
+  entry_price?: number | null
+  exit_price?: number | null
+  entry_execution_at?: string | null
+  exit_execution_at?: string | null
+  entry_execution_time_kind?: PaperExecutionTimeKind
+  exit_execution_time_kind?: PaperExecutionTimeKind
+  entry_trade_reason?: PaperTradeReason | null
+  exit_trade_reason?: PaperTradeReason | null
 }
 
 /** 对比批量创建的单个来源 (POST /api/paper/arena/batch_create) */
@@ -1456,7 +1486,7 @@ export interface PaperOverview {
   fees?: { commission_pct: number; stamp_tax_pct: number; slippage_bps: number }
 }
 
-export interface PaperOrder {
+export interface PaperOrder extends PaperExecutionInfo {
   id: string
   symbol: string
   asset_type: string
@@ -1469,6 +1499,7 @@ export interface PaperOrder {
   source: string
   created_at: string
   filled_at?: string | null
+  execution_date?: string | null
   fill_price?: number | null
   fees?: number | null
   reason?: string | null
@@ -1491,9 +1522,10 @@ export interface PaperAutoRule {
   created_at: string
 }
 
-export interface PaperFill {
+export interface PaperFill extends PaperExecutionInfo {
   seq: number
   ts: string
+  booked_at?: string
   date: string
   order_id: string | null
   symbol: string

@@ -4,9 +4,26 @@ export interface StockPreviewItem {
   name?: string | null
 }
 
+/** A confirmed paper-trade execution used by the host's stock detail chart. */
+export interface StockPreviewTradePoint {
+  id: string
+  side: 'buy' | 'sell'
+  date: string
+  /** Beijing wall-clock time (HH:mm:ss). Null means the minute cannot be verified. */
+  time?: string | null
+  /** Legacy booking timestamp; display only and never used for chart placement. */
+  recordedTime?: string | null
+  price: number
+  reason?: string | null
+  /** Optional display label; it never supplies a chart coordinate. */
+  timeLabel?: string | null
+}
+
 export interface OpenStockPreviewOptions extends StockPreviewItem {
   /** 当前标的在此列表中且至少有两项时，启用前后切股。 */
   navList?: readonly StockPreviewItem[]
+  /** Confirmed execution facts to show in a dedicated intraday view. */
+  tradePoints?: readonly StockPreviewTradePoint[]
 }
 
 export interface StockPreviewUi {

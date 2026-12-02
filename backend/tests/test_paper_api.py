@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.paper import router
+from app.strategy import paper
 
 
 @pytest.fixture
@@ -80,6 +81,9 @@ def test_order_create_list_cancel_flow(client: TestClient):
     assert r.status_code == 200
     order = r.json()["order"]
     assert order["status"] == "pending"
+    assert order["trade_reason"] == {"code": "manual_order", "label": "手动下单"}
+    assert order["execution_at"] is None
+    assert order["execution_time_kind"] == "unknown"
 
     # 非百股整数倍 → 400
     assert client.post("/api/paper/orders", json={"symbol": "600519.SH", "side": "buy", "qty": 150}).status_code == 400
@@ -92,6 +96,8 @@ def test_order_create_list_cancel_flow(client: TestClient):
     assert len(client.get("/api/paper/orders?status=pending").json()["orders"]) == 1
     r = client.delete(f"/api/paper/orders/{order['id']}")
     assert r.status_code == 200 and r.json()["order"]["status"] == "cancelled"
+    assert r.json()["order"]["reason"] == "manual cancel"
+    assert r.json()["order"]["trade_reason"]["code"] == "manual_order"
     # 已撤不可再撤
     assert client.delete(f"/api/paper/orders/{order['id']}").status_code == 400
 
@@ -125,6 +131,31 @@ def test_trades_nav_stats_empty(client: TestClient):
     assert client.get("/api/paper/nav").json() == {"nav": []}
     stats = client.get("/api/paper/stats").json()
     assert stats["rounds"] == 0 and stats["win_rate"] == 0.0
+
+
+def test_legacy_market_trade_exposes_recorded_time_without_guessing_market_time(client: TestClient, tmp_path: Path):
+    client.post("/api/paper/account", json={"initial_cash": 100000})
+    stamp = "2026-09-24T09:31:33+08:00"
+    order = {
+        "id": "order_legacy", "source": f"{paper.STRATEGY_EXECUTION_SOURCE_PREFIX}token:signal",
+        "side": "buy", "order_type": "market", "status": "filled",
+        "created_at": stamp, "filled_at": stamp,
+    }
+    paper.save_order(tmp_path, order)
+    paper._append_fill(tmp_path, {
+        "seq": 1, "ts": stamp, "date": "2026-09-24", "order_id": order["id"],
+        "symbol": "600519.SH", "asset_type": "stock", "side": "buy", "qty": 100,
+        "price": 10.005, "fee": 5.0, "kind": "fill",
+    })
+
+    fill = client.get("/api/paper/trades").json()["fills"][0]
+    assert fill["booked_at"] == stamp
+    assert fill["execution_at"] is None
+    assert fill["execution_time_kind"] == "unknown"
+    assert fill["trade_reason"]["code"] == "strategy_signal"
+    order_view = client.get("/api/paper/orders").json()["orders"][0]
+    assert order_view["execution_at"] is None
+    assert order_view["trade_reason"]["label"] == "策略买入信号"
 
 
 def test_settings_updates_fees(client: TestClient):

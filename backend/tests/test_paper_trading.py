@@ -166,6 +166,8 @@ def test_immediate_fill_cash_and_positions_consistent(tmp_path, monkeypatch):
     _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0)])
     _cap_account(tmp_path)
 
+    quote_at = datetime.combine(day, time(10, 15, 30), tzinfo=CN_TZ)
+    monkeypatch.setattr(paper, "cn_now", lambda: quote_at)
     order, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
     assert err is None
     events = paper.evaluate_intraday(tmp_path, {SYM: 10.0, "000002.SZ": 5.0})
@@ -180,6 +182,13 @@ def test_immediate_fill_cash_and_positions_consistent(tmp_path, monkeypatch):
     filled = paper.get_order(tmp_path, order["id"])
     # 滑点向上: 10 * 1.0005
     assert filled["fill_price"] == pytest.approx(10.005)
+    assert filled["execution_at"] == quote_at.isoformat()
+    assert filled["execution_time_kind"] == "intraday"
+    assert filled["execution_at"] >= filled["created_at"]
+    assert filled["trade_reason"] == {"code": "manual_order", "label": "手动下单"}
+    fill = next(f for f in paper.load_fills(tmp_path) if f.get("kind", "fill") == "fill")
+    assert fill["execution_at"] == quote_at.isoformat()
+    assert fill["execution_time_kind"] == "intraday"
     fee = paper.buy_fee(1000, 10.005, paper.DEFAULT_COMMISSION_PCT)
     assert filled["fees"] == pytest.approx(fee)
 
@@ -384,28 +393,77 @@ def test_nav_and_overview_math(tmp_path, monkeypatch):
     assert len(lines) == 1 and lines[0]["nav"] == pytest.approx(nav["nav"])
 
 
-def test_round_trips_fifo_stats(tmp_path):
+def test_round_trips_fifo_stats(tmp_path, monkeypatch):
     day = date(2026, 9, 1)
     _cap_account(tmp_path)
     _write_daily(tmp_path, [(day, 10.0, 10.0), (day + timedelta(days=1), 12.0, 12.0)])
     # 手工构造台账 (纯统计口径测试, 绕过撮合): 两次买入一次卖出
     for f in (
-        {"seq": 1, "ts": "", "date": day.isoformat(), "order_id": "o1", "symbol": SYM,
+        {"seq": 1, "ts": "", "date": day.isoformat(), "order_id": "order_o1", "symbol": SYM,
          "asset_type": "stock", "side": "buy", "qty": 100, "price": 10.0, "fee": 5.0, "kind": "fill"},
-        {"seq": 2, "ts": "", "date": day.isoformat(), "order_id": "o2", "symbol": SYM,
+        {"seq": 2, "ts": "", "date": day.isoformat(), "order_id": "order_o2", "symbol": SYM,
          "asset_type": "stock", "side": "buy", "qty": 100, "price": 11.0, "fee": 5.0, "kind": "fill"},
-        {"seq": 3, "ts": "", "date": (day + timedelta(days=1)).isoformat(), "order_id": "o3", "symbol": SYM,
+        {"seq": 3, "ts": "", "date": (day + timedelta(days=1)).isoformat(), "order_id": "order_o3", "symbol": SYM,
          "asset_type": "stock", "side": "sell", "qty": 150, "price": 12.0, "fee": 5.0 + 18.0, "kind": "fill"},
     ):
         paper._append_fill(tmp_path, f)
-    rounds = paper.round_trips(tmp_path)
+    for order_id, side, order_type in (
+        ("order_o1", "buy", "next_open"),
+        ("order_o2", "buy", "next_open"),
+        ("order_o3", "sell", "close"),
+    ):
+        paper.save_order(tmp_path, {
+            "id": order_id, "source": "manual", "side": side,
+            "order_type": order_type, "status": "filled",
+        })
+    rounds = paper.round_trips(tmp_path, include_details=True)
     assert len(rounds) == 2
     # FIFO: 先平 10 元批次 100 股, 再平 11 元批次 50 股
     assert rounds[0]["qty"] == 100 and rounds[0]["open_date"] == day.isoformat()
+    assert rounds[0]["entry_order_id"] == "order_o1"
+    assert rounds[0]["exit_order_id"] == "order_o3"
+    assert rounds[0]["entry_price"] == 10.0 and rounds[0]["exit_price"] == 12.0
+    assert rounds[0]["entry_execution_at"] == f"{day.isoformat()}T09:30:00+08:00"
+    assert rounds[0]["exit_execution_at"] == f"{(day + timedelta(days=1)).isoformat()}T15:00:00+08:00"
+    assert rounds[0]["entry_execution_time_is_representative"] is True
+    assert rounds[0]["entry_trade_reason"]["code"] == "manual_order"
     assert rounds[0]["pnl"] == pytest.approx(12.0 * 100 - (10.0 * 100 + 5.0) - (5.0 + 18.0) * 100 / 150, rel=1e-3)
     assert rounds[1]["qty"] == 50
+    monkeypatch.setattr(
+        paper, "load_orders",
+        lambda *_args, **_kwargs: pytest.fail("aggregate stats must not read order files"),
+    )
     st = paper.stats(tmp_path)
     assert st["rounds"] == 2 and st["win_rate"] == 100.0
+
+
+def test_legacy_market_fill_keeps_booked_time_separate_from_unknown_market_time(tmp_path):
+    day = date(2026, 9, 24)
+    order = {
+        "id": "order_old_market", "source": f"{paper.STRATEGY_EXECUTION_SOURCE_PREFIX}token:signal",
+        "side": "buy", "order_type": "market", "status": "filled",
+        "filled_at": f"{day.isoformat()}T09:31:33+08:00",
+    }
+    paper.save_order(tmp_path, order)
+    fill = {
+        "seq": 1, "ts": order["filled_at"], "date": day.isoformat(),
+        "order_id": order["id"], "symbol": SYM, "asset_type": "stock",
+        "side": "buy", "qty": 100, "price": 10.005, "fee": 5.0, "kind": "fill",
+    }
+    paper._append_fill(tmp_path, fill)
+
+    details = paper.enrich_fill(tmp_path, fill)
+    assert details["booked_at"] == order["filled_at"]
+    assert details["execution_at"] is None
+    assert details["execution_time_kind"] == "unknown"
+    assert details["trade_reason"]["code"] == "strategy_signal"
+    assert details["trade_reason"]["label"] == "策略买入信号"
+    assert paper.trade_reason_for_order({"source": "auto:deleted_rule"}) == {
+        "code": "auto_trigger_unknown",
+        "label": "自动跟单",
+        "detail": "触发条件未记录",
+        "auto_rule_id": "deleted_rule",
+    }
 
 
 # ── 自动跟单 (V2) ───────────────────────────────────────
@@ -450,13 +508,24 @@ def test_auto_trigger_matches_strategy_event(tmp_path, monkeypatch):
     _cap_account(tmp_path)
     paper_auto.create_auto_rule(tmp_path, _auto_rule())
 
-    ev = {"source": "strategy", "strategy_id": "strat_1", "rule_id": "r1",
-          "symbol": SYM, "price": 10.0}
+    ev = {
+        "source": "strategy", "strategy_id": "strat_1", "strategy_name": "趋势策略",
+        "rule_id": "r1", "rule_name": "策略监控",
+        "type": "buy_signal", "message": "趋势策略命中 MA20 金叉",
+        "signals": ["signal_ma20_cross"], "signal_labels": ["MA20金叉"],
+        "conditions": [], "symbol": SYM, "price": 10.0,
+    }
     orders = paper_auto.on_rule_events(tmp_path, [ev])
     assert len(orders) == 1
     assert orders[0]["qty"] == 500        # 5000 元 / 10 元 → 500 股
     assert orders[0]["source"].startswith("auto:")
     assert orders[0]["order_type"] == "next_open"
+    assert orders[0]["trade_reason"]["code"] == "strategy_buy_signal"
+    assert orders[0]["trade_reason"]["strategy_name"] == "趋势策略"
+    assert orders[0]["trade_reason"]["signals"] == ["signal_ma20_cross"]
+    assert orders[0]["trade_reason"]["signal_labels"] == ["MA20金叉"]
+    assert orders[0]["trade_reason"]["auto_rule_name"] == "跟单测试"
+    assert orders[0]["reason"] is None  # 状态原因与下单理由分开
 
     # 冷却期内同 symbol 不再触发
     assert paper_auto.on_rule_events(tmp_path, [ev]) == []

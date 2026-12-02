@@ -10,6 +10,7 @@ import { formatAxisPercent, intradayScale } from '@/lib/intraday-scale'
 import { FinancialPlot } from './FinancialPlot'
 import type { AnnotationData } from './ChartAnnotations'
 import { indicatorPaneDrawings, indicatorPlotSeries, indicatorReadouts, type IndicatorEvaluation } from '@/lib/custom-chart-indicators'
+import type { StockPreviewTradeMarker } from '@/lib/stock-preview-trades'
 
 export interface LightweightIntradayProps {
   alignedLayout?: boolean
@@ -33,11 +34,12 @@ export interface LightweightIntradayProps {
   showVolume?: boolean
   currentPrice?: number
   priceLines?: ChartPriceLine[]
+  tradeMarkers?: readonly StockPreviewTradeMarker[]
   onPriceHover?: (price: number | null) => void
   onPriceDoubleClick?: (price: number, currentPrice: number) => void
 }
 export function LightweightIntraday({ symbol, assetType, data, sessions: supplied, date, prevClose, dailySummary, height = 420,
-  showLimitLines = true, showAvgLine = true, showVolume = true, priceLimit, currentPrice, priceLines, onPriceHover, onPriceDoubleClick, customIndicatorValues,
+  showLimitLines = true, showAvgLine = true, showVolume = true, priceLimit, currentPrice, priceLines, tradeMarkers = [], onPriceHover, onPriceDoubleClick, customIndicatorValues,
   alignedLayout = false, mainTimeAxis = false, indicatorControls, reservedBottomSpace }: LightweightIntradayProps) {
   const [yMode, setYMode] = useState<'adaptive' | 'limit'>('adaptive')
   const precision = pricePrecision(assetType)
@@ -84,6 +86,7 @@ export function LightweightIntraday({ symbol, assetType, data, sessions: supplie
     const values = [
       ...model.series.filter(s => s.type === 'Area').flatMap(s => s.data.flatMap(p => 'value' in p ? [p.value] : [])),
       ...[...model.points.values()].flatMap(p => [p.row.low, p.row.high]),
+      ...tradeMarkers.map(marker => marker.price),
       ...(mode === 'adaptive' ? customSeries.filter(s => s.pane === 0).flatMap(s => s.data.flatMap(p => 'value' in p ? [p.value] : [])) : []),
       ...(mode === 'limit' && limits ? [limits.limitDown, limits.limitUp] : []),
     ]
@@ -124,7 +127,11 @@ export function LightweightIntraday({ symbol, assetType, data, sessions: supplie
       lines.push({ value: limits.limitUp, color: C.up, opacity: 0.35 },
         { value: limits.limitDown, color: C.down, opacity: 0.35 })
     }
-    return { dates: sessions.map(s => s.date), priceLines: lines, precision, drawings: paneDrawings[0],
+    const tradeLabels = tradeMarkers.flatMap(marker => sessions.some(session => session.date === marker.date)
+      ? [{ time: minuteTime(`${marker.date} ${marker.bucket}`), value: marker.price,
+        text: marker.side === 'buy' ? '买' : '卖', color: marker.side === 'buy' ? C.up : C.down, marker: true }]
+      : [])
+    return { dates: sessions.map(s => s.date), priceLines: lines, labels: tradeLabels, precision, drawings: paneDrawings[0],
       axisTicks: scale ? [
         ...scale.ticks.map(t => ({ value: t.price, text: t.price.toFixed(precision), color: tickColor(t.percent), priority: t.percent === 0 ? 3 : 0 })),
         ...(limits ? [{ value: limits.limitUp, text: limits.limitUp.toFixed(precision), color: C.up, priority: 2 },
@@ -132,7 +139,7 @@ export function LightweightIntraday({ symbol, assetType, data, sessions: supplie
       ] : undefined,
       gridTicks: scale?.ticks.filter(t => t.percent !== 0).map(t => t.price),
       verticals: sessions.length > 1 ? sessions.slice(1).map(s => ({ time: minuteTime(`${s.date} 09:30`), label: s.date.slice(5), color: '#71717A' })) : [] }
-  }, [priceLines, reference, limits, sessions, precision, scale, showLimitLines, paneDrawings])
+  }, [priceLines, reference, limits, sessions, precision, scale, showLimitLines, paneDrawings, tradeMarkers])
   const paneTitles = useMemo(() => ['', ...(showVolume ? [`成交量  ${fmtBigNum(shown?.volume)}`] : []), ...customSubs.map(d => d.name)], [shown?.volume, customIndicatorValues, showVolume])
   const minuteVolume = point?.row.volume
   const paneReadouts = useMemo(() => [[], ...(showVolume ? [[]] : []),

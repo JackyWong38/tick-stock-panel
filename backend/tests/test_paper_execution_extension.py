@@ -106,6 +106,11 @@ def test_six_signals_are_not_truncated_or_merged_and_restart_does_not_duplicate(
     orders = paper.load_orders(env.root)
     assert len(orders) == 6
     assert all(o["side"] == "buy" and o["order_type"] == "next_open" for o in orders)
+    assert all(o["trade_reason"]["code"] == "strategy_signal" for o in orders)
+    assert all(o["trade_reason"]["strategy_id"] == "demo" for o in orders)
+    assert all(o["trade_reason"]["strategy_name"] == "示例" for o in orders)
+    assert all(o["trade_reason"]["signals"] == ["entry"] for o in orders)
+    assert all(o["trade_reason"]["signal_labels"] == ["entry"] for o in orders)
     restarted = ExecutionService(env.root, env.engine, env.screener, env.service.quotes)
     restarted.tick(NOW)
     assert len(paper.load_orders(env.root)) == 6
@@ -122,6 +127,9 @@ def test_intraday_uses_fresh_quotes_caps_positions_and_fills_market_orders(env):
     assert all(order["side"] == "buy" and order["order_type"] == "market" for order in orders)
     assert all(order["status"] == "filled" for order in orders)
     assert all(order["qty"] == 900 for order in orders)
+    assert all(order["execution_at"] == order["filled_at"] for order in orders)
+    assert all(order["execution_at"] >= order["created_at"] for order in orders)
+    assert all(order["execution_time_kind"] == "intraday" for order in orders)
 
     env.service.tick(now.replace(second=15))
     assert len(paper.load_orders(env.root)) == 2
@@ -360,6 +368,8 @@ def test_risk_uses_raw_prices_and_fresh_per_symbol_timestamp(env, monkeypatch):
         o["order_type"] == "market" and o["ref_price"] == 9.4 and o["source"].endswith(":stop_loss")
         for o in sells
     )
+    assert all(o["trade_reason"]["code"] == "stop_loss" for o in sells)
+    assert all(o["trade_reason"]["detail"] == "固定止损阈值 5%" for o in sells)
     # 原账务照常撮合、记录真实费用；扩展没有创建第二份成交。
     assert len(paper.evaluate_intraday(env.root, {o["symbol"]: 9.4 for o in sells})) == 6
     assert all(p["qty"] == 0 for p in paper.load_positions(env.root).values())
