@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 
+import polars as pl
 import pytest
 from fastapi import HTTPException
 
@@ -230,6 +231,72 @@ def test_run_all_minute_timeframe_now_progressive(monkeypatch, tmp_path, fast_fi
     assert resp["pending"] == []
     # 分钟结果不落 strategy_cache (日线语义) — 只能经 handle 快照合入 summary
     assert not ((strategy_cache.read_cache(tmp_path) or {}).get("results") or {})
+
+
+def test_exact_date_minute_batch_rejects_latest_partition_fallback(monkeypatch, tmp_path, fast_first_return):
+    class _FallbackService(_FakeService):
+        def build_strategy_context(self, *args, **kwargs):
+            return SimpleNamespace(history=pl.DataFrame({
+                "datetime": [datetime(2026, 9, 3, 9, 31)],
+            }))
+
+    engine = _FakeEngine({"m1": 0.01})
+    monkeypatch.setattr(screener_api, "ScreenerService", _FallbackService)
+    response = screener_api.run_all(
+        _request(tmp_path, engine),
+        {
+            "as_of": AS_OF,
+            "strategy_ids": ["m1"],
+            "asset_type": "stock",
+            "timeframe": "1m",
+            "summary_only": True,
+            "exact_date": True,
+        },
+    )
+
+    assert response["results"] == {}
+    assert response["errors"] == {"m1": "目标日期无分钟K数据"}
+    assert engine.executed == []
+
+
+def test_exact_date_minute_batch_retains_rows_with_zero_first_return(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "strategy_run_all_first_return_s", 0)
+
+    class _ExactService(_FakeService):
+        def build_strategy_context(self, *args, **kwargs):
+            return SimpleNamespace(history=pl.DataFrame({
+                "datetime": [datetime(2026, 9, 4, 9, 31)],
+            }))
+
+    manager = strategy_run_queue.StrategyRunManager()
+    monkeypatch.setattr(strategy_run_queue, "MANAGER", manager)
+    monkeypatch.setattr(screener_api, "ScreenerService", _ExactService)
+    engine = _FakeEngine({"m1": 0.01})
+    request = _request(tmp_path, engine)
+    response = screener_api.run_all(
+        request,
+        {
+            "as_of": AS_OF,
+            "strategy_ids": ["m1"],
+            "asset_type": "stock",
+            "timeframe": "1m",
+            "summary_only": True,
+            "exact_date": True,
+        },
+    )
+    identity = screener_api.screener_work.identity_for_inputs(
+        request.app.state.repo, engine, "stock", {"m1": {}},
+    )
+
+    deadline = time.time() + 5
+    batches = []
+    while time.time() < deadline and not batches:
+        batches = manager.minute_result_batches(as_of=AS_OF, identity=identity)
+        time.sleep(0.02)
+
+    assert "rows" not in response["results"].get("m1", {})
+    assert len(batches) == 1
+    assert batches[0]["results"]["m1"]["rows"] == [{"symbol": "000001.SZ", "close": 1.0}]
 
 
 def test_run_all_full_detail_stays_blocking(monkeypatch, tmp_path, fast_first_return):

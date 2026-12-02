@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from types import SimpleNamespace
 
 import polars as pl
@@ -86,6 +87,91 @@ def test_cached_summary_omits_rows_and_counts_realtime_expirations(monkeypatch, 
     }
     assert payload["today_ever_counts"] == {"strategy_a": 4}
     assert "rows" not in payload["results"]["strategy_a"]
+
+
+def test_cached_aggregate_scopes_monitor_merge_and_includes_exact_minute_rows(monkeypatch, tmp_path):
+    target_date = "2026-07-20"
+    cached = {
+        "as_of": target_date,
+        "results": {
+            "daily": {
+                "as_of": target_date,
+                "total": 1,
+                "rows": [{"symbol": "000001.SZ", "source": "persisted"}],
+            },
+        },
+        "today_ever_rows": {"daily": {"000002.SZ": {"symbol": "000002.SZ"}}},
+        "updated_at": 1000,
+    }
+    monkeypatch.setattr(screener_api.strategy_cache, "read_cache", lambda *_args: cached)
+    monkeypatch.setattr("app.services.daily_health.assert_usable", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(screener_api.screener_work, "hard_identity", lambda *_args: ("current",))
+    monkeypatch.setattr(screener_api, "_load_ext_value_maps", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(screener_api, "_live_quote_overlay", lambda *_args: ({}, None))
+    monkeypatch.setattr(screener_api.strategy_run_queue, "MANAGER", SimpleNamespace(
+        minute_result_batches=lambda **kwargs: [{
+            "as_of": target_date,
+            "started_at": 2000,
+            "results": {
+                "minute": {
+                    "as_of": target_date,
+                    "total": 1,
+                    "computed_at": 3000,
+                    "available_at": 3001,
+                    "rows": [{"symbol": "600000.SH", "source": "minute"}],
+                },
+            },
+        }] if kwargs == {
+            "as_of": target_date, "identity": ("current",),
+            "asset_type": "stock", "exact_date": True,
+        } else [],
+    ))
+
+    request = _request(tmp_path, monitor_results={
+        "daily": {
+            "as_of": "2026-10-20",
+            "total": 1,
+            "rows": [{"symbol": "000003.SZ", "source": "realtime"}],
+        },
+    })
+    payload = screener_api.get_cached(request, as_of=date.fromisoformat(target_date), timeframe="all")
+
+    assert payload["as_of"] == target_date
+    assert payload["results"]["daily"]["rows"] == [
+        {"symbol": "000001.SZ", "source": "persisted"},
+    ]
+    assert payload["results"]["minute"]["rows"] == [
+        {"symbol": "600000.SH", "source": "minute"},
+    ]
+    assert payload["results"]["minute"]["timeframe"] == "1m"
+    assert payload["today_ever_matched"] is None
+    assert payload["today_ever_rows"] is None
+    assert payload["updated_at"] == 3001
+
+
+def test_cached_aggregate_timeframe_filters_rows(monkeypatch, tmp_path):
+    cached = {
+        "as_of": "2026-07-20",
+        "results": {
+            "daily": {"as_of": "2026-07-20", "total": 1, "rows": [{"symbol": "000001.SZ"}]},
+        },
+        "updated_at": 10,
+    }
+    monkeypatch.setattr(screener_api.strategy_cache, "read_cache", lambda *_args: cached)
+    monkeypatch.setattr("app.services.daily_health.assert_usable", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(screener_api.screener_work, "hard_identity", lambda *_args: ("current",))
+    monkeypatch.setattr(screener_api, "_load_ext_value_maps", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(screener_api, "_live_quote_overlay", lambda *_args: ({}, None))
+    monkeypatch.setattr(screener_api.strategy_run_queue, "MANAGER", SimpleNamespace(
+        minute_result_batches=lambda **_kwargs: [{
+            "results": {"minute": {"as_of": "2026-07-20", "total": 1, "rows": [{"symbol": "600000.SH"}]}},
+        }],
+    ))
+
+    daily = screener_api.get_cached(_request(tmp_path), as_of=date(2026, 7, 20), timeframe="1d")
+    minute = screener_api.get_cached(_request(tmp_path), as_of=date(2026, 7, 20), timeframe="1m")
+    assert set(daily["results"]) == {"daily"}
+    assert set(minute["results"]) == {"minute"}
 
 
 def test_cached_result_returns_only_requested_rows_with_ext_and_strategy_membership(monkeypatch, tmp_path):

@@ -301,6 +301,41 @@ class StrategyRunManager:
             })
         return out
 
+    def minute_result_batches(
+        self,
+        *,
+        as_of: str,
+        identity: tuple,
+        asset_type: str = "stock",
+        exact_date: bool = True,
+    ) -> list[dict]:
+        """Full minute rows for one exact-date, current-identity aggregate read."""
+        with self._lock:
+            handles = list(self._handles.values()) + list(self._done_recent.values())
+
+        out: list[dict] = []
+        for handle in handles:
+            key = handle.key
+            if len(key) < 6 or key[1] != "1m" or key[0] != asset_type:
+                continue
+            if str(key[2]) != str(as_of) or key[4] != identity or key[5] is not exact_date:
+                continue
+            snapshot = handle.snapshot()
+            results = {
+                sid: dict(payload)
+                for sid, payload in snapshot["results"].items()
+                if isinstance(payload, dict)
+                and str(payload.get("as_of")) == str(as_of)
+                and isinstance(payload.get("rows"), list)
+            }
+            if results:
+                out.append({
+                    "as_of": str(as_of),
+                    "started_at": handle.started_at_ms,
+                    "results": results,
+                })
+        return out
+
     def _run_loop(self) -> None:
         while True:
             handle, job = self._queue.get()

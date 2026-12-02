@@ -60,8 +60,13 @@ vi.mock('@/components/screener/StrategyBuilderDialog', () => ({ StrategyBuilderD
 } }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
 vi.mock('@/components/screener/ScreenerTable', () => ({
-  ScreenerTable: ({ rows }: { rows: { symbol: string; close?: number; change_pct?: number }[] }) => (
-    <output>{rows.map(row => `${row.symbol} ${row.close ?? ''} ${row.change_pct ?? ''}`).join(',')}</output>
+  ScreenerTable: ({ rows, symbolStrategyMap }: {
+    rows: { symbol: string; close?: number; change_pct?: number }[]
+    symbolStrategyMap: Map<string, string[]>
+  }) => (
+    <output data-matches={JSON.stringify([...symbolStrategyMap])}>
+      {rows.map(row => `${row.symbol} ${row.close ?? ''} ${row.change_pct ?? ''}`).join(',')}
+    </output>
   ),
 }))
 vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
@@ -113,6 +118,9 @@ beforeEach(() => {
   vi.mocked(api.screenerCachedResult).mockResolvedValue({ result: {
     as_of: day, strategy: 'daily', total: 1, rows: [{ symbol: '000001.SZ', score: 1 }], elapsed_ms: 0,
   }, strategy_ids_by_symbol: {}, today_ever_rows: null } as any)
+  vi.mocked(api.screenerCached).mockResolvedValue({
+    as_of: day, results: {}, today_ever_matched: null, today_ever_rows: null, updated_at: null,
+  })
   vi.mocked(api.screenerRunPreset).mockRejectedValue(new Error(errorMessage))
 })
 
@@ -193,6 +201,39 @@ it('does not attach a late failure from the previous card to the cached strategy
   expect(host.textContent).toContain('000001.SZ')
   expect(host.textContent).not.toContain(errorMessage)
   expect(api.screenerRunPreset).toHaveBeenCalledTimes(1)
+})
+
+it('shows the whole library by default, deduplicates joint picks and keeps periods separate', async () => {
+  const base = (await api.screenerStrategies(undefined, 'all')).presets
+  vi.mocked(api.screenerStrategies).mockResolvedValue({
+    presets: [...base, {
+      id: 'library', name: '库内策略', source: 'custom', asset_types: ['stock'], timeframes: ['1d'],
+    } as typeof base[number]],
+  } as Awaited<ReturnType<typeof api.screenerStrategies>>)
+  vi.mocked(api.screenerCached).mockResolvedValue({
+    as_of: day,
+    results: {
+      daily: { as_of: day, total: 3, rows: [{ symbol: '600519.SH' }, { symbol: '000001.SZ' }, { symbol: '000001.SZ' }] },
+      minute: { as_of: day, total: 1, rows: [{ symbol: '000001.SZ' }] },
+      library: { as_of: day, total: 1, rows: [{ symbol: '000001.SZ' }] },
+      stale: { as_of: '2026-11-05', total: 1, rows: [{ symbol: '600000.SH' }] },
+    },
+    today_ever_matched: null, today_ever_rows: null, updated_at: null,
+  })
+  await render()
+  expect(api.screenerCached).toHaveBeenCalledWith(undefined, { asOf: day, timeframe: 'all' })
+  expect(host.textContent).toContain('选股结果汇总')
+  expect(host.textContent).toContain('多策略命中 1 只')
+  expect(host.querySelector('output')?.textContent?.trim()).toBe('000001.SZ  ,600519.SH')
+  const matches = () => new Map(JSON.parse(host.querySelector('output')!.dataset.matches!))
+  expect(matches().get('000001.SZ')).toEqual(['daily', 'minute', 'library'])
+
+  const daily = [...host.querySelectorAll('button')].find(button => button.textContent === '日线')!
+  await act(async () => daily.click())
+  await tick()
+  expect(api.screenerCached).toHaveBeenLastCalledWith(undefined, { asOf: day, timeframe: '1d' })
+  expect(matches().get('000001.SZ')).toEqual(['daily', 'library'])
+  expect(api.screenerRunAll).not.toHaveBeenCalled()
 })
 
 it.each(['single', 'all'] as const)('refreshes %s strategy prices on ordinary quote events', async (view) => {

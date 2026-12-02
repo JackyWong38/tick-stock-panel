@@ -11,7 +11,7 @@ import re
 import time
 from dataclasses import asdict, replace
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
@@ -574,7 +574,12 @@ def run_preset(req: PresetRequest, request: Request):
     return _result_with_ext(safe_data, ext_values)
 
 
-def _cached_with_realtime(request: Request) -> dict:
+def _cached_with_realtime(
+    request: Request,
+    *,
+    as_of: date | str | None = None,
+    scope_to_cache_date: bool = False,
+) -> dict:
     """读取盘后缓存，并用监控引擎的实时结果覆盖同策略。"""
     data_dir = request.app.state.repo.store.data_dir
     from app.services.daily_health import assert_usable
@@ -582,19 +587,31 @@ def _cached_with_realtime(request: Request) -> dict:
     cached = strategy_cache.read_cache(data_dir)
     if cached is None:
         cached = {"as_of": None, "results": {}, "updated_at": None}
+    scope_date = str(as_of)[:10] if as_of is not None else (
+        str(cached.get("as_of"))[:10] if scope_to_cache_date and cached.get("as_of") else None
+    )
 
     # 叠加监控引擎内存里的实时结果 (若有), 用新鲜数据覆盖同策略的盘后结果
     monitor_engine = getattr(request.app.state, "monitor_engine", None)
     if monitor_engine is not None:
         realtime_results = monitor_engine.latest_strategy_results()
         if realtime_results:
+            if scope_date is not None:
+                realtime_results = {
+                    sid: result
+                    for sid, result in realtime_results.items()
+                    if isinstance(result, dict) and str(result.get("as_of"))[:10] == scope_date
+                }
             results = dict(cached.get("results") or {})
-            results.update(realtime_results)
-            cached = dict(cached)
-            cached["results"] = results
-            # 有实时数据时, 以最新时间戳为准
-            import time as _time
-            cached["updated_at"] = int(_time.time() * 1000)
+            if realtime_results:
+                results.update(realtime_results)
+                cached = dict(cached)
+                cached["results"] = results
+                # 有与请求日期相符的实时数据时, 以最新时间戳为准。
+                import time as _time
+                cached["updated_at"] = int(_time.time() * 1000)
+                if scope_date is not None:
+                    cached["_realtime_updated_at"] = cached["updated_at"]
 
     return cached
 
@@ -603,6 +620,8 @@ def _cached_with_realtime(request: Request) -> dict:
 def get_cached(
     request: Request,
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
+    as_of: date | None = None,
+    timeframe: Literal["all", "1d", "1m"] | None = None,
 ):
     """读取策略结果缓存, 并叠加监控引擎本轮实时算出的结果。
 
@@ -613,6 +632,88 @@ def get_cached(
     - 价格类展示字段统一用当前实时快照覆盖 (同日才覆盖), 避免列表显示扫描时刻
       价格、详情显示实时价格造成的"同一只票两个涨幅"。
     """
+    if as_of is not None or timeframe is not None:
+        # The aggregate view intentionally does not traverse today's historical-ever rows.
+        cached = _cached_with_realtime(request, as_of=as_of, scope_to_cache_date=True)
+        target_date = as_of.isoformat() if as_of else cached.get("as_of")
+        if not target_date:
+            return {
+                "as_of": None,
+                "results": {},
+                "today_ever_matched": None,
+                "today_ever_rows": None,
+                "updated_at": cached.get("updated_at"),
+            }
+        selected_timeframe = timeframe or "all"
+        candidates: dict[str, tuple[int, dict]] = {}
+
+        def add_candidate(sid: str, result: dict, source_timeframe: str, fallback_freshness: int) -> None:
+            if not isinstance(result, dict) or str(result.get("as_of"))[:10] != str(target_date):
+                return
+            freshness = int(result.get("computed_at") or result.get("available_at") or fallback_freshness or 0)
+            current = candidates.get(sid)
+            if current is not None and current[0] > freshness:
+                return
+            value = dict(result)
+            value["as_of"] = str(target_date)
+            value["total"] = int(value.get("total") or 0)
+            value["rows"] = value.get("rows") if isinstance(value.get("rows"), list) else []
+            value["timeframe"] = source_timeframe
+            candidates[sid] = (freshness, value)
+
+        if selected_timeframe in ("all", "1d"):
+            for sid, result in (cached.get("results") or {}).items():
+                add_candidate(sid, result, "1d", int(cached.get("updated_at") or 0))
+
+        minute_updated_at = 0
+        if selected_timeframe in ("all", "1m"):
+            identity = screener_work.hard_identity(
+                request.app.state.repo,
+                getattr(request.app.state, "strategy_engine", None),
+                "stock",
+            )
+            batches = strategy_run_queue.MANAGER.minute_result_batches(
+                as_of=str(target_date), identity=identity, asset_type="stock", exact_date=True,
+            )
+            for batch in batches:
+                for sid, result in (batch.get("results") or {}).items():
+                    add_candidate(sid, result, "1m", int(batch.get("started_at") or 0))
+                    minute_updated_at = max(
+                        minute_updated_at,
+                        int(result.get("available_at") or result.get("computed_at") or 0),
+                    )
+
+        # Preserve the daily endpoint's same-date live quote display, while minute rows
+        # retain their strategy-computed bar values.
+        overlay, live_date = _live_quote_overlay(request.app.state.repo)
+        ordered: dict[str, dict] = {}
+        for sid, (_, result) in sorted(
+            candidates.items(), key=lambda item: (item[1][0], item[0]), reverse=True,
+        ):
+            if result.get("timeframe") == "1d":
+                result["rows"] = _rows_with_live_quotes(
+                    result["rows"], overlay, live_date, result.get("as_of"),
+                )
+            ordered[sid] = result
+
+        ext_values = _load_ext_value_maps(
+            request.app.state.repo, ext_columns, as_of=str(target_date),
+        )
+        ordered = _results_with_ext(ordered, ext_values)
+        cache_updated_at = (
+            cached.get("updated_at")
+            if str(cached.get("as_of"))[:10] == str(target_date) or cached.get("_realtime_updated_at")
+            else None
+        )
+        updated_values = [int(value) for value in (cache_updated_at, minute_updated_at) if value]
+        return {
+            "as_of": str(target_date),
+            "results": ordered,
+            "today_ever_matched": None,
+            "today_ever_rows": None,
+            "updated_at": max(updated_values) if updated_values else None,
+        }
+
     cached = _cached_with_live_quotes(request)
 
     # 无任何数据 (盘后缓存空 + 无实时结果) → 返回空标记, 前端据此提示
@@ -799,6 +900,20 @@ def market_snapshot(request: Request):
     return {"as_of": str(as_of), "rows": rows}
 
 
+def _has_exact_minute_history(context, as_of) -> bool:
+    history = getattr(context, "history", None)
+    if history is None or history.is_empty() or "datetime" not in history.columns:
+        return False
+    try:
+        timestamps = history.get_column("datetime")
+        if timestamps.null_count():
+            return False
+        dates = timestamps.dt.date().unique().to_list()
+    except Exception:  # noqa: BLE001 -- unsupported/missing datetime type fails closed
+        return False
+    return len(dates) == 1 and str(dates[0]) == str(as_of)
+
+
 def _run_all_progressive(
     *,
     repo,
@@ -813,6 +928,7 @@ def _run_all_progressive(
     first_return_s: float,
     t_total: float,
     ensure: bool = False,
+    exact_date: bool = False,
     on_submit=None,
 ) -> dict:
     """run_all 渐进式执行: 快策略随响应先返回, 慢策略后台算完逐个落缓存。
@@ -823,7 +939,7 @@ def _run_all_progressive(
     data_dir = repo.store.data_dir
     identity = screener_work.identity_for_inputs(repo, engine, asset_type, overrides_map)
     version = screener_work.source_version(repo, asset_type, timeframe, as_of)
-    key = (asset_type, timeframe, str(as_of), tuple(sorted(all_ids)), identity)
+    key = (asset_type, timeframe, str(as_of), tuple(sorted(all_ids)), identity, exact_date)
     ordered_ids = strategy_run_queue.order_strategy_ids(
         all_ids, strategy_run_queue.load_run_timings(data_dir)
     )
@@ -838,6 +954,10 @@ def _run_all_progressive(
             params_map=params_map,
             overrides_map=overrides_map,
         )
+        if timeframe == "1m" and exact_date and not _has_exact_minute_history(context, as_of):
+            for sid in ordered_ids:
+                handle.fail_one(sid, "目标日期无分钟K数据")
+            return
         # 逐策略 run_all 不会把矩阵回写 context.market → 每个矩阵策略都会重建
         # 全市场矩阵 (小服务器上单次数秒到十余秒)。这里按字段并集一次建好复用;
         # FakeEngine 等无该方法的实现跳过 (保持旧行为)。
@@ -870,7 +990,7 @@ def _run_all_progressive(
                             "computed_at": int(time.time() * 1000)}
 
                 payload = copy.deepcopy(screener_work.batch_results.run(
-                    (identity, asset_type, timeframe, str(as_of), sid, version),
+                    (identity, asset_type, timeframe, str(as_of), sid, version, exact_date),
                     compute, ttl_s=6 if ensure else 0,
                 ))
             except Exception as e:
@@ -886,7 +1006,8 @@ def _run_all_progressive(
                 )
                 if w:
                     payload["warnings"] = w
-            all_results[sid] = payload
+            if timeframe == "1d":
+                all_results[sid] = payload
             elapsed_map[sid] = (time.perf_counter() - t0) * 1000
             # 逐策略增量落盘 (write_cache 同日按 sid 合并), 前端轮询即可逐个看到。
             # 分钟结果不落盘 (strategy_cache 为日线语义), 改经 handle 快照合入 summary
@@ -904,7 +1025,10 @@ def _run_all_progressive(
                     all_results.pop(sid, None)
                     handle.fail_one(sid, "策略结果暂时无法保存，请稍后重试")
                     continue
-            handle.complete(sid, {k: v for k, v in payload.items() if k != "rows"})
+            handle.complete(
+                sid,
+                payload if timeframe == "1m" else {k: v for k, v in payload.items() if k != "rows"},
+            )
         # 收尾: 与旧版口径一致的整体重写 + 耗时落盘供下次排序 (分钟不落盘)
         if all_results and timeframe == "1d":
             screener_work.assert_current(repo, engine, asset_type, identity)
@@ -924,7 +1048,10 @@ def _run_all_progressive(
         time.sleep(0.2)
         snap = handle.snapshot()
 
-    done_results = snap["results"]
+    done_results = {
+        sid: {k: v for k, v in result.items() if k != "rows"}
+        for sid, result in snap["results"].items()
+    }
     if snap["error"] and not done_results:
         raise HTTPException(status_code=snap["error_status"], detail=snap["error"],
                             headers={"Retry-After": "3"} if snap["error_status"] == 503 else None)
@@ -1027,7 +1154,10 @@ def run_all(request: Request, body: Optional[dict] = None):
     # 日线与分钟都启用: 分钟策略结果不落盘, 后台算完经 handle 快照合入
     # cached-summary (见 get_cached_summary) — 请求不再整段占用线程等计算。
     first_return_s = settings.strategy_run_all_first_return_s
-    if body.get("summary_only") and first_return_s > 0:
+    exact_date = body.get("exact_date") is True
+    if body.get("summary_only") and (
+        first_return_s > 0 or (timeframe == "1m" and exact_date)
+    ):
         progressive = _run_all_progressive(
             repo=repo,
             engine=engine,
@@ -1041,6 +1171,7 @@ def run_all(request: Request, body: Optional[dict] = None):
             first_return_s=first_return_s,
             t_total=t_total,
             ensure=body.get("ensure") is True,
+            exact_date=exact_date,
             on_submit=lambda: _admit_submission(request),
         )
         if skipped_unknown:
@@ -1055,13 +1186,16 @@ def run_all(request: Request, body: Optional[dict] = None):
         with strategy_run_queue.MANAGER.execution():
             context = svc.build_strategy_context(engine, as_of, all_ids, timeframe=timeframe,
                                                  params_map=params_map, overrides_map=overrides_map)
+            if timeframe == "1m" and body.get("exact_date") is True and not _has_exact_minute_history(context, as_of):
+                raise ValueError("目标日期无分钟K数据")
             result = engine.run_all(context, params_map=params_map, overrides_map=overrides_map, strategy_ids=all_ids)
             screener_work.assert_current(repo, engine, asset_type, identity)
             return result
 
     try:
         engine_results = screener_work.full_batch_work.run(
-            (identity, asset_type, timeframe, str(as_of), tuple(sorted(all_ids)), version), compute,
+            (identity, asset_type, timeframe, str(as_of), tuple(sorted(all_ids)), version,
+             body.get("exact_date") is True), compute,
             ttl_s=6 if body.get("ensure") is True else 0,
         )
     except ValueError as e:

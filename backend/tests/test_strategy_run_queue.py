@@ -172,6 +172,37 @@ def test_minute_summaries_only_exports_1m_handles():
     assert mgr.minute_summaries() == []
 
 
+def test_minute_result_batches_keep_rows_only_for_exact_identity_date():
+    mgr = q.StrategyRunManager()
+    identity = ("current",)
+
+    def submit(exact_date, handle_identity=identity):
+        key = ("stock", "1m", "2026-03-02", ("m1",), handle_identity, exact_date)
+        return mgr.get_or_submit(
+            key,
+            ["m1"],
+            lambda handle: handle.complete("m1", {
+                "as_of": "2026-03-02",
+                "total": 1,
+                "computed_at": 100,
+                "rows": [{"symbol": "600000.SH"}],
+            }),
+        )
+
+    exact = submit(True)
+    other_identity = submit(True, ("stale",))
+    legacy = submit(False)
+    _wait_done(exact)
+    _wait_done(other_identity)
+    _wait_done(legacy)
+
+    batches = mgr.minute_result_batches(as_of="2026-03-02", identity=identity)
+    assert len(batches) == 1
+    assert batches[0]["results"]["m1"]["rows"] == [{"symbol": "600000.SH"}]
+    summaries = mgr.minute_summaries(identity=identity, asset_type="stock")
+    assert all("rows" not in result for batch in summaries for result in batch["results"].values())
+
+
 def test_running_duplicate_still_rides_same_handle():
     """执行中的重复请求仍搭车同一 handle (回归: 暂存区不能破坏搭车)。"""
     mgr = q.StrategyRunManager()

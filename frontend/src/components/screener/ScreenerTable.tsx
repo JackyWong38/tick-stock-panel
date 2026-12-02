@@ -275,6 +275,7 @@ export function ScreenerTable({
       case 'symbol': {
         const board = boardTag(r.symbol)
         const inWatchlist = watchlistSet.has(r.symbol)
+        const strategyHits = symbolStrategyMap.get(r.symbol) ?? []
         return (
           <td key={col.id} className="px-4 py-2">
             <div className="flex items-center gap-2">
@@ -299,6 +300,14 @@ export function ScreenerTable({
                   </span>
                 )}
               </button>
+              {!isExpired && strategyHits.length > 1 && (
+                <span
+                  className="shrink-0 rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+                  title={strategyHits.map(id => strategyIdToName[id] ?? id).join('、')}
+                >
+                  {strategyHits.length} 策略命中
+                </span>
+              )}
               {isExpired ? (
                 <span className="shrink-0 inline-flex items-center px-1.5 py-px rounded text-[9px] font-medium leading-tight bg-red-500/10 text-red-400/60 border border-red-500/15">
                   失效
