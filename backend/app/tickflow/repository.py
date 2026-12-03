@@ -2685,7 +2685,8 @@ class KlineRepository:
             for path in paths:
                 self._validate_repair_path(path)
                 try:
-                    symbols.update(pl.read_parquet(path, glob=False, columns=["symbol"])["symbol"].drop_nulls().to_list())
+                    with path.open("rb") as source:
+                        symbols.update(pl.read_parquet(source, columns=["symbol"])["symbol"].drop_nulls().to_list())
                 except (OSError, pl.exceptions.PolarsError):
                     complete = False
             return symbols, complete
