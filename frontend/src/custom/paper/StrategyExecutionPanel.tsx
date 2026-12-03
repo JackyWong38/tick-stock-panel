@@ -11,14 +11,21 @@ import { executionApi, executionKey, executionListKey, sourceFromReport, type Ex
 const input = 'mt-1 w-full rounded-btn border border-border bg-base px-3 py-2 text-xs outline-none focus:border-accent/50'
 const button = 'rounded-btn border border-border px-3 py-1.5 text-xs hover:bg-elevated disabled:opacity-40'
 const reasonLabels: Record<string, string> = { signal: '策略买卖点', stop_loss: '止损', take_profit: '止盈', trailing_stop: '移动止损', trailing_take_profit: '移动止盈', max_hold: '持仓到期' }
+const stockSymbolPattern = /^\d{6}\.(SH|SZ|BJ)$/
+
+function parseSymbolPool(value: string) {
+  return value.split(/[,，;；\s]+/).map(symbol => symbol.trim()).filter(Boolean)
+}
 
 function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
   const s = preview.snapshot
   const intraday = s.execution_mode === 'intraday'
+  const minuteIntraday = intraday && s.timeframe === '1m'
   return <div className="space-y-3 rounded-card border border-border bg-base/40 p-3 text-xs">
     <div className="flex flex-wrap items-center gap-2"><strong>{s.name}</strong><span className="text-muted">{s.source}</span><code className="text-[10px] text-muted">快照 {preview.revision.slice(0, 10)}</code></div>
     <dl className="grid grid-cols-2 gap-x-4 gap-y-2">
-      <div><dt className="text-muted">买卖时序</dt><dd>{intraday ? '盘中信号确认 → 新鲜快照市价委托' : '收盘确认 → 次日开盘'}</dd></div>
+      <div><dt className="text-muted">买卖时序</dt><dd>{minuteIntraday ? '当日分钟信号确认 → 新鲜报价市价委托' : intraday ? '盘中信号确认 → 新鲜快照市价委托' : '收盘确认 → 次日开盘'}</dd></div>
+      <div><dt className="text-muted">策略周期</dt><dd>{s.timeframe === '1m' ? '1 分钟' : '日线'}</dd></div>
       <div><dt className="text-muted">仓位</dt><dd>最多 {s.max_positions} 仓 · 敞口 {Math.round(s.max_exposure_pct * 100)}%</dd></div>
       {intraday && <>
         <div><dt className="text-muted">每笔仓位</dt><dd>下单时权益的 {s.entry_pct_equity}%</dd></div>
@@ -44,6 +51,7 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
   const [entryPctEquity, setEntryPctEquity] = useState(50)
   const [maxPositions, setMaxPositions] = useState(5)
   const [cooldownDays, setCooldownDays] = useState(5)
+  const [symbolsText, setSymbolsText] = useState('')
   const [id, setId] = useState('')
   const [report, setReport] = useState<ExecutionSource | null>(null)
   const [preview, setPreview] = useState<{ source: ExecutionSource; value: ExecutionPreview } | null>(null)
@@ -60,8 +68,16 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
   const validIntradayInput = Number.isFinite(entryPctEquity) && entryPctEquity > 0 && entryPctEquity <= 100
     && Number.isInteger(maxPositions) && maxPositions >= 1 && maxPositions <= 50
     && Number.isInteger(cooldownDays) && cooldownDays >= 0
+  const selectedStrategy = strategies.data?.presets.find(strategy => strategy.id === id)
+  const minuteStrategy = executionMode === 'intraday' && selectedStrategy?.execution_backend === 'minute_filter'
+  const symbolPool = parseSymbolPool(symbolsText)
+  const symbolPoolError = minuteStrategy && symbolPool.length > 0
+    ? symbolPool.length > 20 ? '分钟实时股票池最多 20 只。'
+      : symbolPool.some(symbol => !stockSymbolPattern.test(symbol)) ? '请输入六位 A 股代码并带 .SH、.SZ 或 .BJ 后缀。'
+        : new Set(symbolPool).size !== symbolPool.length ? '股票池中有重复代码。' : ''
+    : ''
   const source = executionMode === 'intraday'
-    ? id && validIntradayInput ? { strategy_id: id, execution_mode: executionMode, entry_pct_equity: entryPctEquity, max_positions: maxPositions, cooldown_days: cooldownDays } : null
+    ? id && validIntradayInput && !symbolPoolError ? { strategy_id: id, execution_mode: executionMode, entry_pct_equity: entryPctEquity, max_positions: maxPositions, cooldown_days: cooldownDays, ...(minuteStrategy && symbolPool.length ? { symbols: symbolPool } : {}) } : null
     : kind === 'report' ? report : id ? kind === 'strategy' ? { strategy_id: id } : { candidate_id: id } : null
   return <Modal onClose={() => { if (!busy) onClose() }} closeOnBackdrop={!busy} ariaLabel="绑定策略参数快照" panelClassName="flex max-h-[88vh] w-[94vw] max-w-2xl flex-col overflow-hidden rounded-card border border-border bg-surface shadow-xl">
     <div className="min-h-0 space-y-4 overflow-y-auto p-5">
@@ -79,13 +95,18 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
         <label className="text-xs text-muted">每笔权益比例 (%)<input aria-label="每笔权益比例" className={input} type="number" min="0.01" max="100" step="0.1" value={entryPctEquity} disabled={busy} onChange={e => setEntryPctEquity(Number(e.target.value))} /></label>
         <label className="text-xs text-muted">最大持仓数<input aria-label="最大持仓数" className={input} type="number" min="1" max="50" step="1" value={maxPositions} disabled={busy} onChange={e => setMaxPositions(Number(e.target.value))} /></label>
         <label className="text-xs text-muted">买入冷却 (自然日)<input aria-label="买入冷却" className={input} type="number" min="0" step="1" value={cooldownDays} disabled={busy} onChange={e => setCooldownDays(Number(e.target.value))} /></label>
-        <p className="text-[11px] leading-relaxed text-muted sm:col-span-3">盘中信号在当前分钟数据可用时评估，随后按新鲜行情提交市价模拟委托。买入冷却按自然日计算；持仓止盈止损仍按快照风控执行。</p>
+        <p className="text-[11px] leading-relaxed text-muted sm:col-span-3">日线策略按当日新鲜行情评估；分钟策略只读当日新鲜分钟K和报价，数据缺失或过期时等待，不回放历史信号。委托按新鲜行情提交市价模拟单。买入冷却按自然日计算；持仓止盈止损仍按快照风控执行。</p>
       </div>}
       <label className="block text-xs text-muted">参数来源<select aria-label="参数来源" className={input} value={kind} disabled={busy || executionMode === 'intraday'} onChange={e => { setKind(e.target.value as typeof kind); setId(''); reset() }}>
         <option value="candidate">已保存的回测候选</option><option value="strategy">当前策略配置</option><option value="report">回测结果 / 配置 JSON</option>
       </select></label>
       {kind === 'candidate' && <label className="block text-xs text-muted">回测候选<select aria-label="回测候选" className={input} value={id} disabled={busy || candidates.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">{candidates.isPending ? '加载中…' : '请选择回测候选'}</option>{candidates.data?.items.filter(c => c.kind === 'strategy').map(c => <option value={c.id} key={c.id}>{c.name}</option>)}</select>{!candidates.isPending && !candidates.isError && !candidates.data?.items.some(c => c.kind === 'strategy') && <span className="mt-1 block">暂无候选，可在回测完成后保存候选，或选择其他来源。</span>}{candidates.isError && <span role="alert" className="text-danger">{candidates.error.message}</span>}</label>}
-      {kind === 'strategy' && <label className="block text-xs text-muted">策略<select aria-label="策略" className={input} value={id} disabled={busy || strategies.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">{executionMode === 'intraday' ? '请选择 A 股独立日线策略' : '请选择日线策略'}</option><StrategyOptions strategies={(strategies.data?.presets ?? []).filter(s => executionMode !== 'intraday' || (s.asset_types?.includes('stock') && s.timeframes?.includes('1d') && !s.research_only && s.execution_backend !== 'composite' && s.execution_backend !== 'minute_filter'))} selected={[id]} /></select>{strategies.isError && <span role="alert" className="text-danger">{strategies.error.message}</span>}{executionMode === 'close' && <span className="mt-1 block">冻结已保存调参，仓位默认最多 10 仓、敞口 100%；精确复用回测请选回测候选或结果。</span>}</label>}
+      {kind === 'strategy' && <label className="block text-xs text-muted">策略<select aria-label="策略" className={input} value={id} disabled={busy || strategies.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">{executionMode === 'intraday' ? '请选择 A 股盘中策略（日线或分钟）' : '请选择日线策略'}</option><StrategyOptions strategies={(strategies.data?.presets ?? []).filter(s => executionMode !== 'intraday' || (s.asset_types?.includes('stock') && !s.research_only && (s.execution_backend === 'minute_filter' ? s.timeframes?.includes('1m') : s.timeframes?.includes('1d') && s.execution_backend !== 'composite')))} selected={[id]} /></select>{strategies.isError && <span role="alert" className="text-danger">{strategies.error.message}</span>}{executionMode === 'close' && <span className="mt-1 block">冻结已保存调参，仓位默认最多 10 仓、敞口 100%；精确复用回测请选回测候选或结果。</span>}</label>}
+      {minuteStrategy && <label className="block text-xs text-muted">分钟实时股票池（可选，最多 20 只）
+        <input aria-label="分钟实时股票池" className={input} value={symbolsText} disabled={busy} placeholder="例如：600000.SH, 000001.SZ" onChange={event => { setSymbolsText(event.target.value); reset() }} />
+        <span className="mt-1 block text-[11px] leading-relaxed">留空使用全量分钟分区；若该数据源有延迟，状态会说明原因。填写代码时用已配置的普通分钟源拉取当日行情，适合有限标的池。</span>
+        {symbolPoolError && <span role="alert" className="mt-1 block text-danger">{symbolPoolError}</span>}
+      </label>}
       {kind === 'report' && <div className="space-y-2 text-xs"><label className="block text-muted">读取回测 JSON<input aria-label="读取回测 JSON" type="file" accept=".json,application/json" className={input} disabled={busy} onChange={async e => {
         const file = e.target.files?.[0]
         reset(); setReport(null)

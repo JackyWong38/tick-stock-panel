@@ -12,8 +12,19 @@ from app.strategy import config, paper
 from app.strategy.engine import StrategyEngine
 
 
-def _write_strategy(directory, strategy_id, *, research_only=False, risk=False):
+def _write_strategy(directory, strategy_id, *, research_only=False, risk=False, minute=False):
     directory.mkdir(parents=True, exist_ok=True)
+    if minute:
+        (directory / f"{strategy_id}.py").write_text(
+            "import polars as pl\n"
+            f"META = {{'id': {strategy_id!r}, 'name': {('策略 ' + strategy_id)!r}, 'asset_types': ['stock'], 'timeframes': ['1m']}}\n"
+            "EXECUTION_BACKEND = 'minute_filter'\n"
+            "BASIC_FILTER = {'enabled': False}\nENTRY_SIGNALS = []\nEXIT_SIGNALS = []\n"
+            "def filter_minute_history(df, params):\n"
+            "    return df.group_by('symbol').agg(close=pl.col('close').last(), last_datetime=pl.col('datetime').max())\n",
+            encoding="utf-8",
+        )
+        return
     flags = "\nSTOP_LOSS = 0.05\nTAKE_PROFIT = 0.1" if risk else ""
     (directory / f"{strategy_id}.py").write_text(
         "import polars as pl\n"
@@ -25,7 +36,7 @@ def _write_strategy(directory, strategy_id, *, research_only=False, risk=False):
     )
 
 
-def _service(tmp_path, strategy_ids):
+def _service(tmp_path, strategy_ids, *, minute_strategy_ids=()):
     strategy_dir = tmp_path / "strategies" / "custom"
     for strategy_id in strategy_ids:
         _write_strategy(
@@ -33,6 +44,7 @@ def _service(tmp_path, strategy_ids):
             strategy_id,
             research_only=strategy_id == "research",
             risk=strategy_id == "first",
+            minute=strategy_id in minute_strategy_ids,
         )
     engine = StrategyEngine([strategy_dir])
     service = ExecutionService(tmp_path, engine, SimpleNamespace())
@@ -88,6 +100,39 @@ def test_group_preview_returns_all_29_meta_members_without_creating_accounts(tmp
     assert len(preview["rows"]) == 29
     assert {row["status"] for row in preview["rows"]} == {"ready"}
     assert not paper.accounts_base(tmp_path).exists()
+
+
+def test_six_minute_strategy_group_is_available_only_in_intraday_mode(tmp_path):
+    strategy_ids = [f"minute_{index}" for index in range(6)]
+    service = _service(tmp_path, strategy_ids, minute_strategy_ids=strategy_ids)
+    _write_group(tmp_path, strategy_ids, group_id="claude-neighbor", name="claude领居大爷")
+
+    close_preview = service.preview_group(_options(group_id="claude-neighbor"))
+    assert {row["status"] for row in close_preview["rows"]} == {"unsupported"}
+    assert all("盘中执行模式" in row["reason"] for row in close_preview["rows"])
+
+    options = _options(
+        group_id="claude-neighbor", execution_mode="intraday", max_positions=5,
+        entry_pct_equity=10.0, cooldown_days=5,
+    )
+    preview = service.preview_group(options)
+    assert {row["status"] for row in preview["rows"]} == {"ready"}
+    created = service.create_group(options, preview["revision"])["created"]
+    assert len(created) == 6
+    assert all(service.get(row["account"])["snapshot"]["timeframe"] == "1m" for row in created)
+
+
+def test_group_realtime_symbol_pool_applies_only_to_minute_strategies(tmp_path):
+    service = _service(tmp_path, ["daily", "minute"], minute_strategy_ids=["minute"])
+    _write_group(tmp_path, ["daily", "minute"])
+    symbols = ["600000.SH", "000001.SZ"]
+    options = _options(execution_mode="intraday", symbols=symbols)
+    preview = service.preview_group(options)
+    assert {row["status"] for row in preview["rows"]} == {"ready"}
+    created = service.create_group(options, preview["revision"])["created"]
+    snapshots = {row["strategy_id"]: service.get(row["account"])["snapshot"] for row in created}
+    assert snapshots["minute"]["symbols"] == symbols
+    assert snapshots["daily"]["symbols"] is None
 
 
 def test_group_creation_freezes_each_strategy_and_preserves_skipped_rows(tmp_path):

@@ -7,6 +7,11 @@ import { executionApi, type GroupBatchOptions, type GroupBatchPreview } from './
 const input = 'mt-1 w-full rounded-btn border border-border bg-base px-3 py-2 text-xs outline-none focus:border-accent/50 disabled:opacity-50'
 const button = 'rounded-btn border border-border px-3 py-1.5 text-xs hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-40'
 const statusLabel = { ready: '可创建', unsupported: '不支持', existing: '已有账户' } as const
+const stockSymbolPattern = /^\d{6}\.(SH|SZ|BJ)$/
+
+function parseSymbolPool(value: string) {
+  return value.split(/[,，;；\s]+/).map(symbol => symbol.trim()).filter(Boolean)
+}
 
 export interface GroupBatchModalProps {
   onClose: () => void
@@ -28,6 +33,7 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
   const [maxPositions, setMaxPositions] = useState('5')
   const [entryPctEquity, setEntryPctEquity] = useState('50')
   const [cooldownDays, setCooldownDays] = useState('5')
+  const [symbolsText, setSymbolsText] = useState('')
   const [reviewed, setReviewed] = useState<ReviewedBatch | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -40,6 +46,12 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
     () => [...pool.metaMap.values()].filter(meta => meta.group === groupId).length,
     [groupId, pool.metaMap],
   )
+  const symbolPool = parseSymbolPool(symbolsText)
+  const symbolPoolError = executionMode === 'intraday' && symbolPool.length > 0
+    ? symbolPool.length > 20 ? '盘中股票池最多 20 只。'
+      : symbolPool.some(symbol => !stockSymbolPattern.test(symbol)) ? '请输入六位 A 股代码并带 .SH、.SZ 或 .BJ 后缀。'
+        : new Set(symbolPool).size !== symbolPool.length ? '股票池中有重复代码。' : ''
+    : ''
 
   const validationError = useMemo(() => {
     if (!groupId || !groupName) return '请选择有效的策略分组。'
@@ -57,8 +69,8 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
         return '盘中参数无效：持仓数为 1–50，每笔权益比例为 0–100%，冷却天数为非负整数。'
       }
     }
-    return ''
-  }, [cash, commissionWan, cooldownDays, entryPctEquity, executionMode, groupId, groupName, maxPositions, slippageBps, stampQian])
+    return symbolPoolError
+  }, [cash, commissionWan, cooldownDays, entryPctEquity, executionMode, groupId, groupName, maxPositions, slippageBps, stampQian, symbolPoolError])
 
   const options = (): GroupBatchOptions => ({
     group_id: groupId,
@@ -72,6 +84,7 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
       max_positions: Number(maxPositions),
       entry_pct_equity: Number(entryPctEquity),
       cooldown_days: Number(cooldownDays),
+      ...(symbolPool.length ? { symbols: symbolPool } : {}),
     } : {}),
   })
 
@@ -181,8 +194,14 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
         <label className="text-xs text-muted">买入冷却 (自然日)
           <input aria-label="买入冷却" className={input} type="number" min="0" step="1" value={cooldownDays} disabled={busy} onChange={event => change(setCooldownDays)(event.target.value)} />
         </label>
-        <p className="text-[11px] leading-relaxed text-muted sm:col-span-3">盘中买卖点使用各策略自己的参数快照；每笔权益比例按百分数填写，例如 10 表示 10%。</p>
+        <p className="text-[11px] leading-relaxed text-muted sm:col-span-3">日线策略按当日新鲜行情评估，分钟策略仅使用当日新鲜分钟K与报价；数据缺失或过期时等待，不回放历史信号。每笔权益比例按百分数填写，例如 10 表示 10%。</p>
       </div>}
+
+      {executionMode === 'intraday' && <label className="block text-xs text-muted">分钟实时股票池（可选，仅应用于本组分钟策略）
+        <input aria-label="盘中股票池" className={input} value={symbolsText} disabled={busy} placeholder="例如：600000.SH, 000001.SZ" onChange={event => change(setSymbolsText)(event.target.value)} />
+        <span className="mt-1 block text-[11px] leading-relaxed">最多 20 只。分钟策略使用已配置的普通分钟源拉取当日数据；留空则使用全量分钟分区。</span>
+        {symbolPoolError && <span role="alert" className="mt-1 block text-danger">{symbolPoolError}</span>}
+      </label>}
 
       <p className="text-[11px] leading-relaxed text-muted">本金与费用对本次所有账户相同。先预览支持状态和账户名称，再确认创建；已有账户与不支持策略不会重复创建。</p>
 

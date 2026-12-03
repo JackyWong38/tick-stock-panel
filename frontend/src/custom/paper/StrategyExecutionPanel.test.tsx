@@ -120,6 +120,33 @@ it('previews and binds explicit intraday settings with market-order timing', asy
   expect(executionApi.bind).toHaveBeenCalledWith('account-a', source, preview.revision, false)
 })
 
+it('offers minute_filter strategies in intraday mode and binds a minute snapshot', async () => {
+  vi.mocked(api.screenerStrategies).mockResolvedValueOnce({ presets: [
+    { id: 'minute', name: '分钟策略', asset_types: ['stock'], timeframes: ['1m'], research_only: false, execution_backend: 'minute_filter' },
+    { id: 'daily', name: '日线策略', asset_types: ['stock'], timeframes: ['1d'], research_only: false, execution_backend: 'matrix_native' },
+    { id: 'composite', name: '叠加策略', asset_types: ['stock'], timeframes: ['1d'], research_only: false, execution_backend: 'composite' },
+  ] as StrategyDetail[], load_errors: [], legacy_migration: undefined })
+  vi.mocked(executionApi.preview).mockResolvedValueOnce({
+    ...preview,
+    snapshot: { ...preview.snapshot, execution_mode: 'intraday', timeframe: '1m', entry_fill: 'market', exit_fill: 'market', entry_pct_equity: 50, cooldown_days: 5 },
+    differences: ['只评估当日且新鲜的一分钟K窗口'],
+  })
+  await render()
+  await click('绑定参数快照')
+  await select('执行模式', 'intraday')
+  const choices = document.querySelector('select[aria-label="策略"]')!
+  expect(choices.textContent).toContain('分钟策略')
+  expect(choices.textContent).toContain('日线策略')
+  expect(choices.textContent).not.toContain('叠加策略')
+  await select('策略', 'minute')
+  await click('预览并核对参数')
+  expect(executionApi.preview).toHaveBeenCalledWith('account-a', {
+    strategy_id: 'minute', execution_mode: 'intraday', entry_pct_equity: 50, max_positions: 5, cooldown_days: 5,
+  })
+  expect(document.body.textContent).toContain('当日分钟信号确认 → 新鲜报价市价委托')
+  expect(document.body.textContent).toContain('1 分钟')
+})
+
 it('isolates accounts and reports loading failures without showing another account binding', async () => {
   await render('account-a')
   vi.mocked(executionApi.state).mockRejectedValueOnce(new Error('扩展未就绪'))

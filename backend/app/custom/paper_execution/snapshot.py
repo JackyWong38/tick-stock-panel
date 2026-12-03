@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from copy import deepcopy
 from dataclasses import fields
 from pathlib import Path
@@ -30,6 +31,13 @@ INTRADAY_DIFFERENCES = [
     "每笔按委托时权益比例估算买入金额，费用、可用资金和涨跌停会改变实际数量与成交。",
     "冷却按自然日计算，最大持有期限按标的实际交易日计算。",
     "保护性风控仅使用新鲜行情，盘中两次报价之间的走势无法回放。卖出遵守 T+1。",
+    "冻结策略、依赖、仓位比例、冷却及风控。持续模拟仓无回测期末强平。",
+]
+MINUTE_INTRADAY_DIFFERENCES = [
+    "盘中仅评估当日且新鲜的一分钟K窗口；策略结果和委托不回放历史日期或陈旧分钟信号。",
+    "命中后使用同一时点的新鲜原始行情提交市价模拟委托；分钟K或报价过期时等待。",
+    "每笔按委托时权益比例估算买入金额，费用、可用资金、涨跌停和实际数量可能变化。",
+    "冷却按自然日计算，最大持有期限按标的实际交易日计算；卖出遵守 T+1。",
     "冻结策略、依赖、仓位比例、冷却及风控。持续模拟仓无回测期末强平。",
 ]
 RISK_FIELDS = (
@@ -145,12 +153,18 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     if not isinstance(sid, str) or not sid:
         raise ValueError("请选择策略或有效的策略回测配置")
     s = engine.get(sid)
-    if s.meta.get("research_only") or s.execution_backend in {"composite", "minute_filter"}:
-        raise ValueError("当前跟单支持正式日线独立策略，暂不支持叠加、研究模板或分钟策略")
-    if "stock" not in s.meta.get("asset_types", ["stock"]) or "1d" not in s.meta.get(
+    minute_strategy = s.execution_backend == "minute_filter"
+    if s.meta.get("research_only"):
+        raise ValueError("暂不支持研究策略跟单")
+    if s.execution_backend == "composite":
+        raise ValueError("暂不支持叠加策略跟单")
+    if minute_strategy and execution_mode != "intraday":
+        raise ValueError("分钟策略仅支持盘中执行模式")
+    timeframe = "1m" if minute_strategy else "1d"
+    if "stock" not in s.meta.get("asset_types", ["stock"]) or timeframe not in s.meta.get(
         "timeframes", ["1d"]
     ):
-        raise ValueError("当前跟单仅支持 A 股日线策略")
+        raise ValueError("当前跟单仅支持 A 股日线策略或盘中分钟策略")
     valid = {f.name for f in fields(StrategyBacktestConfig)} | {
         "score_min",
         "score_max",
@@ -159,8 +173,8 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     }
     if set(raw) - valid:
         raise ValueError("不支持的回测配置字段: " + ", ".join(sorted(set(raw) - valid)))
-    if raw.get("asset_type", "stock") != "stock" or raw.get("timeframe", "1d") != "1d":
-        raise ValueError("当前跟单仅支持 A 股日线")
+    if raw.get("asset_type", "stock") != "stock" or raw.get("timeframe", timeframe) != timeframe:
+        raise ValueError("回测配置的资产或周期与所选策略执行模式不匹配")
     if (
         raw.get("mode", "position") != "position"
         or raw.get("minute_fill")
@@ -246,7 +260,23 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         cooldown_days = source.get("cooldown_days")
         if isinstance(cooldown_days, bool) or not isinstance(cooldown_days, int) or cooldown_days < 0:
             raise ValueError("冷却天数必须是非负自然日整数")
-    symbols = raw.get("symbols")
+    requested_symbols = source.get("symbols")
+    if requested_symbols is not None:
+        if not minute_strategy or execution_mode != "intraday":
+            raise ValueError("实时股票池仅适用于盘中分钟策略")
+        if (
+            not isinstance(requested_symbols, list)
+            or not requested_symbols
+            or len(requested_symbols) > 20
+            or any(
+                not isinstance(symbol, str)
+                or not re.fullmatch(r"\d{6}\.(?:SH|SZ|BJ)", symbol)
+                for symbol in requested_symbols
+            )
+            or len(set(requested_symbols)) != len(requested_symbols)
+        ):
+            raise ValueError("盘中股票池需为 1–20 个不重复的六位 A 股代码并带 .SH/.SZ/.BJ 后缀")
+    symbols = requested_symbols if requested_symbols is not None else raw.get("symbols")
     if symbols is not None and (
         not isinstance(symbols, list)
         or not symbols
@@ -279,10 +309,11 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         if item["id"] in refs or f"csg_{item['id']}" in refs or f"signal_{item['id']}" in refs:
             if (
                 item.get("enabled") is False
-                or item.get("timeframe", "daily") != "daily"
+                or item.get("timeframe", "daily") not in ({"daily", "intraday"} if minute_strategy else {"daily"})
                 or item.get("error")
             ):
-                raise ValueError(f"引用的因子或信号不可用于日线跟单: {item['label']}")
+                kind = "分钟" if minute_strategy else "日线"
+                raise ValueError(f"引用的因子或信号不可用于{kind}跟单: {item['label']}")
             roots.append({"kind": item["kind"], "id": item["id"]})
     entries, summary = collect_resources(data_dir, engine, roots)
     if summary.warnings:
@@ -299,7 +330,7 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         "overrides": overrides,
         "symbols": symbols,
         "asset_type": "stock",
-        "timeframe": "1d",
+        "timeframe": timeframe,
         "entry_fill": "market" if execution_mode == "intraday" else "open_t+1",
         "exit_fill": "market" if execution_mode == "intraday" else "open_t+1",
         "fees": fees,
@@ -317,6 +348,8 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
 
 
 def execution_differences(snapshot: dict) -> list[str]:
+    if snapshot.get("execution_mode") == "intraday" and snapshot.get("timeframe") == "1m":
+        return MINUTE_INTRADAY_DIFFERENCES
     return INTRADAY_DIFFERENCES if snapshot.get("execution_mode") == "intraday" else DIFFERENCES
 
 

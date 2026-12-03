@@ -1,13 +1,16 @@
 """扩展的信号/参数/订单契约，使用真实策略引擎与模拟仓账务。"""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import polars as pl
 import pytest
 
 from app.custom.paper_execution.service import ExecutionService
+from app.data_providers.base import ProviderRequestError
 from app.market_time import CN_TZ
+from app.services import kline_sync
 from app.strategy import config, paper, paper_auto
 from app.strategy.engine import StrategyDataContext, StrategyEngine
 
@@ -41,10 +44,21 @@ def filter(df, params):
     )
 
     class Screener:
+        minute_history = pl.DataFrame()
+        daily_history = None
+
         def latest_date(self):
             return DAY
 
         def build_strategy_context(self, _engine, as_of, *_args, **kwargs):
+            timeframe = kwargs.get("timeframe", "1d")
+            if timeframe == "1m":
+                return StrategyDataContext(
+                    "stock", "1m", as_of,
+                    current=kwargs.get("current", self.frame),
+                    history=self.minute_history if kwargs.get("minute_history") is None else kwargs["minute_history"],
+                    daily_history=self.daily_history,
+                )
             return StrategyDataContext("stock", "1d", as_of, current=kwargs.get("current", self.frame))
 
     screener = Screener()
@@ -100,6 +114,54 @@ def set_intraday_quotes(env, now, *, entry=True, exit=False, timestamps=None):
     env.service.screener = env.screener
 
 
+def add_minute_strategy(env, strategy_id="minute_demo"):
+    path = env.path.parent / f"{strategy_id}.py"
+    path.write_text("""import polars as pl
+META = {"id": "minute_demo", "name": "分钟示例", "asset_types": ["stock"], "timeframes": ["1m"], "exact_minute_date": True, "limit": 20}
+EXECUTION_BACKEND = "minute_filter"
+BASIC_FILTER = {"enabled": False}
+ENTRY_SIGNALS = []
+EXIT_SIGNALS = ["exit"]
+def filter_minute_history(df, params):
+    return (df.group_by("symbol").agg(
+        pl.col("close").last(), pl.col("datetime").max().alias("last_datetime")
+    ).filter(pl.col("close") > 10.0))
+""", encoding="utf-8")
+    env.engine.reload()
+    return path
+
+
+def set_minute_bars(env, now, *, last_close=10.5, timestamp=None):
+    symbols = env.screener.frame["symbol"].to_list()
+    latest = timestamp or now.replace(tzinfo=None)
+    earlier = latest - timedelta(minutes=1)
+    env.screener.minute_history = pl.DataFrame({
+        "symbol": [symbol for symbol in symbols for _ in range(2)],
+        "datetime": [earlier, latest] * len(symbols),
+        "open": [10.0] * (len(symbols) * 2),
+        "high": [last_close] * (len(symbols) * 2),
+        "low": [9.9] * (len(symbols) * 2),
+        "close": [10.2, last_close] * len(symbols),
+        "volume": [1000.0] * (len(symbols) * 2),
+        "amount": [10000.0] * (len(symbols) * 2),
+    })
+
+
+def bind_minute_intraday(env, *, max_positions=2, symbols=None):
+    source = {
+        "strategy_id": "minute_demo",
+        "execution_mode": "intraday",
+        "max_positions": max_positions,
+        "entry_pct_equity": 10,
+        "cooldown_days": 0,
+    }
+    if symbols is not None:
+        source["symbols"] = symbols
+    preview = env.service.preview(source)
+    assert preview["snapshot"]["timeframe"] == "1m"
+    return env.service.bind("default", source, preview["revision"], now=NOW)
+
+
 def test_six_signals_are_not_truncated_or_merged_and_restart_does_not_duplicate(env):
     bind(env)
     env.service.tick(NOW)
@@ -145,6 +207,117 @@ def test_intraday_waits_for_stale_or_missing_symbol_quotes(env):
 
     assert paper.load_orders(env.root) == []
     assert env.service.get("default")["status"] == "waiting"
+
+
+def test_minute_filter_can_only_be_previewed_for_intraday_execution(env):
+    add_minute_strategy(env)
+    with pytest.raises(ValueError, match="分钟策略仅支持盘中"):
+        env.service.preview({"strategy_id": "minute_demo"})
+
+    preview = env.service.preview({
+        "strategy_id": "minute_demo", "execution_mode": "intraday",
+        "max_positions": 2, "entry_pct_equity": 10, "cooldown_days": 0,
+    })
+    assert preview["snapshot"]["timeframe"] == "1m"
+    assert preview["snapshot"]["entry_fill"] == "market"
+    assert "当日且新鲜的一分钟K" in preview["differences"][0]
+
+
+def test_minute_filter_uses_current_minute_evaluator_and_is_idempotent(env):
+    add_minute_strategy(env)
+    now = NOW.replace(hour=10, minute=15)
+    set_intraday_quotes(env, now)
+    set_minute_bars(env, now)
+    bind_minute_intraday(env, max_positions=2)
+
+    env.service.tick(now)
+    orders = paper.load_orders(env.root)
+    assert len(orders) == 2
+    assert all(order["side"] == "buy" and order["order_type"] == "market" for order in orders)
+    assert all(order["status"] == "filled" for order in orders)
+    assert all(order["execution_time_kind"] == "intraday" for order in orders)
+
+    env.service.tick(now.replace(second=15))
+    assert len(paper.load_orders(env.root)) == 2
+
+
+def test_minute_filter_waits_for_stale_or_previous_day_bars(env):
+    add_minute_strategy(env)
+    now = NOW.replace(hour=10, minute=15)
+    set_intraday_quotes(env, now)
+    bind_minute_intraday(env)
+    set_minute_bars(env, now, timestamp=now.replace(tzinfo=None) - timedelta(seconds=120))
+    env.service.tick(now)
+    assert paper.load_orders(env.root) == []
+    assert env.service.get("default")["status"] == "waiting"
+    assert "分钟K已过期" in env.service.get("default")["message"]
+
+    set_minute_bars(env, now, timestamp=now.replace(tzinfo=None) - timedelta(days=1))
+    env.service.tick(now.replace(second=15))
+    assert paper.load_orders(env.root) == []
+    assert env.service.get("default")["status"] == "waiting"
+    assert "拒绝历史回放" in env.service.get("default")["message"]
+
+
+def test_minute_pool_uses_selected_feed_and_invalidates_cache_on_source_change(env, monkeypatch):
+    add_minute_strategy(env)
+    now = NOW.replace(hour=10, minute=15)
+    set_intraday_quotes(env, now)
+    set_minute_bars(env, now)
+    symbol = "000001.SZ"
+    bars = env.screener.minute_history.filter(pl.col("symbol") == symbol)
+    env.screener.minute_history = pl.DataFrame()
+    bind_minute_intraday(env, symbols=[symbol])
+
+    source = ["first"]
+    monkeypatch.setattr(kline_sync, "minute_source_stamp", lambda: source[0])
+    monkeypatch.setattr(kline_sync, "intraday_monitor_support", lambda _: {
+        "available": True, "source": "custom_minute", "max_symbols": 20,
+    })
+    fetch = Mock(return_value=bars)
+    monkeypatch.setattr(kline_sync, "fetch_intraday_monitor_batch", fetch)
+    env.service.tick(now)
+    fetch.assert_called_once_with([symbol], None, now=now)
+    assert [order["symbol"] for order in paper.load_orders(env.root)] == [symbol]
+
+    env.service.tick(now.replace(second=15))
+    assert fetch.call_count == 1
+    source[0] = "switched"
+    fetch.side_effect = ProviderRequestError("上游断开连接")
+    env.service.tick(now.replace(second=30))
+    env.service.tick(now.replace(second=45))
+    assert fetch.call_count == 2
+    binding = env.service.get("default")
+    assert binding["status"] == "waiting" and "上游断开连接" in binding["message"]
+    assert len(paper.load_orders(env.root)) == 1
+
+
+def test_minute_strategy_exit_still_obeys_t_plus_one(env, monkeypatch):
+    add_minute_strategy(env)
+    now = NOW.replace(hour=10, minute=15)
+    set_intraday_quotes(env, now)
+    set_minute_bars(env, now)
+    bind_minute_intraday(env, max_positions=1)
+    env.service.tick(now)
+    assert len(paper.load_orders(env.root)) == 1
+
+    same_day = now.replace(minute=16)
+    set_intraday_quotes(env, same_day, entry=False, exit=True)
+    set_minute_bars(env, same_day)
+    env.service.tick(same_day)
+    assert len([o for o in paper.load_orders(env.root) if o["side"] == "sell"]) == 0
+    assert env.service.get("default")["exits"]
+
+    next_day = now.replace(day=27, second=15)
+    monkeypatch.setattr(paper, "cn_today", lambda: next_day.date())
+    monkeypatch.setattr(paper, "cn_now", lambda: next_day)
+    set_intraday_quotes(env, next_day, entry=False, exit=False)
+    set_minute_bars(env, next_day, last_close=9.0)
+    env.service.tick(next_day)
+    sells = [o for o in paper.load_orders(env.root) if o["side"] == "sell"]
+    assert len(sells) == 1
+    assert sells[0]["status"] == "filled"
+    assert sells[0]["order_type"] == "market"
 
 
 def test_intraday_signal_exit_queues_market_order_without_bypassing_t_plus_one(env, monkeypatch):

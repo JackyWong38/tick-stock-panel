@@ -8,7 +8,7 @@ import sqlite3
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -19,6 +19,7 @@ from app.strategy import paper, paper_watch
 from .service import ExecutionService
 
 logger = logging.getLogger(__name__)
+StockSymbol = Annotated[str, Field(pattern=r"^\d{6}\.(SH|SZ|BJ)$")]
 
 
 class Source(BaseModel):
@@ -32,6 +33,7 @@ class Source(BaseModel):
     max_positions: int | None = None
     entry_pct_equity: float | None = None
     cooldown_days: int | None = None
+    symbols: list[StockSymbol] | None = Field(default=None, min_length=1, max_length=20)
 
     @model_validator(mode="after")
     def validate_source(self):
@@ -39,6 +41,8 @@ class Source(BaseModel):
             raise ValueError("请选择一个策略、回测候选或回测配置来源")
         if len(json.dumps(self.model_dump(), allow_nan=False)) > 128 * 1024:
             raise ValueError("回测配置过大，请只导入配置和策略信息")
+        if self.symbols is not None and len(set(self.symbols)) != len(self.symbols):
+            raise ValueError("盘中股票池不能包含重复代码")
         return self
 
 
@@ -67,6 +71,15 @@ class GroupRequest(BaseModel):
     )
     entry_pct_equity: float | None = Field(default=None, strict=True, gt=0, le=100)
     cooldown_days: int | None = Field(default=None, strict=True, ge=0)
+    symbols: list[StockSymbol] | None = Field(default=None, min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def validate_symbols(self):
+        if self.symbols is not None and self.execution_mode != "intraday":
+            raise ValueError("分钟实时股票池仅适用于盘中执行模式")
+        if self.symbols is not None and len(set(self.symbols)) != len(self.symbols):
+            raise ValueError("盘中股票池不能包含重复代码")
+        return self
 
 
 class GroupCreateRequest(GroupRequest):
@@ -96,7 +109,8 @@ def build_router() -> APIRouter:
             lease = sqlite3.connect(root / "runner.sqlite", timeout=0)
             lease.execute("BEGIN EXCLUSIVE")
             service = ExecutionService(
-                data_dir, engine, ScreenerService(repo), getattr(app.state, "quote_service", None)
+                data_dir, engine, ScreenerService(repo), getattr(app.state, "quote_service", None),
+                getattr(app.state, "capabilities", None),
             )
 
             def refresh_watch():

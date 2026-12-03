@@ -10,6 +10,7 @@ export interface ExecutionSource {
   max_positions?: number
   entry_pct_equity?: number
   cooldown_days?: number
+  symbols?: string[]
 }
 
 export interface GroupBatchOptions {
@@ -23,6 +24,7 @@ export interface GroupBatchOptions {
   max_positions?: number
   entry_pct_equity?: number
   cooldown_days?: number
+  symbols?: string[]
 }
 
 export interface GroupBatchPreview {
@@ -45,6 +47,7 @@ export interface ExecutionSnapshot {
   params: Record<string, unknown>
   overrides: Record<string, unknown> & { entry_signals: string[]; exit_signals: string[] }
   symbols: string[] | null
+  timeframe?: '1d' | '1m'
   max_positions: number
   max_exposure_pct: number
   position_sizing: string

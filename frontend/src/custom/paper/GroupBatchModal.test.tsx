@@ -68,6 +68,7 @@ async function select(label: string, value: string) {
 
 it('previews every strategy status and creates only from the reviewed revision', async () => {
   await render()
+  expect(document.body.textContent).toContain('分钟策略仅使用当日新鲜分钟K与报价')
   await select('策略分组', 'group-a')
   expect(document.body.textContent).toContain('4 个组内策略记录')
   await click('预览批量创建')

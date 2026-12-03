@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import threading
+import time as clock
 from contextlib import suppress
 from datetime import date, datetime, time
 from pathlib import Path
@@ -25,12 +26,14 @@ PREFIX = STRATEGY_EXECUTION_SOURCE_PREFIX
 
 
 class ExecutionService:
-    def __init__(self, data_dir: Path, engine, screener, quotes=None):
+    def __init__(self, data_dir: Path, engine, screener, quotes=None, capabilities=None):
         self.data_dir = Path(data_dir)
         self.root = self.data_dir / "user_data" / "extensions" / "paper_execution"
         self.engine = engine
         self.screener = screener
         self.quotes = quotes
+        self.capabilities = capabilities
+        self._minute_pool_cache: dict[tuple, tuple[float, pl.DataFrame, str | None]] = {}
         # 与 worker/API 串行；重计算不持 PAPER_LOCK，只有检查与下单持核心锁。
         self.lock = threading.RLock()
         self.stopping = threading.Event()
@@ -180,8 +183,11 @@ class ExecutionService:
         for strategy_id, meta in sorted(members):
             account_id = self._group_account_id(group_id, strategy_id, name_prefix)
             strategy_name = strategy_id
+            minute_strategy = False
             with suppress(ValueError):
-                strategy_name = str(self.engine.get(strategy_id).meta.get("name") or strategy_id)
+                strategy = self.engine.get(strategy_id)
+                strategy_name = str(strategy.meta.get("name") or strategy_id)
+                minute_strategy = strategy.execution_backend == "minute_filter"
             account_name = f"{name_prefix} - {strategy_name}"
             row = {
                 "strategy_id": strategy_id,
@@ -194,6 +200,8 @@ class ExecutionService:
                 failure = "策略已归档，不能批量创建账户"
             else:
                 source = {"strategy_id": strategy_id, **source_defaults}
+                if minute_strategy and options.get("symbols") is not None:
+                    source["symbols"] = options["symbols"]
                 try:
                     snapshot_result = make_snapshot(
                         self.data_dir, self.engine, source, pseudo_account
@@ -806,8 +814,104 @@ class ExecutionService:
                     available -= cost
                     capacity -= cost
 
+    def _minute_wait_message(self, reason: str, *, selected_pool: bool) -> str:
+        if selected_pool:
+            return f"{reason}；检查所选股票代码和普通分钟数据源配置"
+        minute_refresh = getattr(getattr(self.quotes, "_app_state", None), "minute_refresh", None)
+        source_status = {}
+        with suppress(Exception):
+            source_status = minute_refresh.status() if minute_refresh is not None else {}
+        provider = source_status.get("provider_effective") or source_status.get("provider")
+        delay = source_status.get("source_delay_minutes") or 0
+        if delay:
+            return (
+                f"{reason}；全量分钟源 {provider or '当前配置'} 标记延迟约 {delay:g} 分钟。"
+                "可重新绑定并填写最多 20 个 A 股代码，改用普通分钟源的实时股票池。"
+            )
+        return (
+            f"{reason}；全量分钟刷新尚未提供新鲜数据。可重新绑定并填写最多 20 个 A 股代码，"
+            "改用普通分钟源的实时股票池。"
+        )
+
+    def _minute_pool_bars(self, symbols: list[str], now: datetime) -> tuple[pl.DataFrame, str | None]:
+        from app.data_providers.base import ProviderRequestError
+        from app.services.kline_sync import (
+            fetch_intraday_monitor_batch,
+            intraday_monitor_support,
+            minute_source_stamp,
+        )
+        from app.services.shared_work import WorkBusyError
+
+        support = intraday_monitor_support(self.capabilities)
+        if not support["available"]:
+            return pl.DataFrame(), str(support.get("reason") or "普通分钟数据源不可用")
+        source = str(support.get("source") or "configured_minute")
+        max_symbols = int(support.get("max_symbols") or 0)
+        if not max_symbols or len(symbols) > max_symbols:
+            return pl.DataFrame(), f"当前普通分钟数据源单轮最多支持 {max_symbols} 个代码"
+        fetched_at = clock.monotonic()
+        try:
+            source_stamp = minute_source_stamp()
+        except Exception:  # noqa: BLE001 — a changed or unreadable source must wait
+            return pl.DataFrame(), "无法确认当前普通分钟数据源，请核对数据源设置"
+        key = (now.date(), source, source_stamp, tuple(symbols))
+        cached = self._minute_pool_cache.get(key)
+        if cached and fetched_at - cached[0] <= 55:
+            return cached[1], cached[2]
+
+        error = None
+        try:
+            frame = fetch_intraday_monitor_batch(symbols, self.capabilities, now=now)
+            if minute_source_stamp() != source_stamp:
+                return pl.DataFrame(), "分钟数据源在取数期间发生变化，请重新预览后重试"
+        except WorkBusyError:
+            frame, error = pl.DataFrame(), "普通分钟请求繁忙，本轮暂不评估"
+        except ProviderRequestError as exc:
+            frame, error = pl.DataFrame(), f"普通分钟数据源请求失败: {exc}"
+        except Exception as exc:  # noqa: BLE001 — keep provider failures local to this binding
+            frame, error = pl.DataFrame(), f"普通分钟数据源请求失败: {type(exc).__name__}"
+        if frame is None or frame.is_empty():
+            frame = pl.DataFrame()
+            error = error or "普通分钟数据源暂未返回当日分钟K"
+        self._minute_pool_cache[key] = (fetched_at, frame, error)
+        for old_key, (stamp, _frame, _error) in list(self._minute_pool_cache.items()):
+            if fetched_at - stamp > 60 or len(self._minute_pool_cache) > 8:
+                self._minute_pool_cache.pop(old_key, None)
+        return frame, error
+
+    def _minute_hold_exits(self, state: dict, now: datetime, prices: dict[str, float]) -> None:
+        max_hold_days = state["snapshot"]["overrides"].get("max_hold_days")
+        if not max_hold_days and not state.get("exits"):
+            return
+        today_text = now.date().isoformat()
+        with paper.PAPER_LOCK:
+            _, initial_positions, _ = self._check_account(state)
+        hold_days = (
+            self._holding_days(initial_positions, today_text, observed_today=True)
+            if max_hold_days else {}
+        )
+        with paper.PAPER_LOCK:
+            _, positions, orders = self._check_account(state)
+            held = {symbol for symbol, pos in positions.items() if pos["qty"] > 0}
+            for symbol in held:
+                if max_hold_days and hold_days.get(symbol, 0) >= max_hold_days:
+                    state["exits"].setdefault(
+                        symbol,
+                        {"reason": "max_hold", "bar": today_text, "price": prices.get(symbol)},
+                    )
+            if state.get("exits"):
+                self._save(state)
+                self._sell_intents(
+                    state, positions, orders, prices,
+                    attempt_day=today_text, market=True,
+                )
+        paper.evaluate_intraday(
+            self.data_dir, prices, account_id=state["account"],
+            fresh_strategy_snapshot=prices,
+        )
+
     def _intraday_orders(self, state: dict, now: datetime, results: dict) -> None:
-        """Evaluate the frozen daily strategy on fresh intraday raw-price rows."""
+        """Evaluate frozen strategies on fresh intraday quotes and, for minute rules, bars."""
         if not in_continuous_session(now) or not self.quotes:
             state.update(status="waiting", message="盘中模式仅在连续竞价时段评估")
             return
@@ -816,6 +920,9 @@ class ExecutionService:
         if age is None or not 0 <= age <= 90_000:
             state.update(status="waiting", message="实时快照过期，等待新鲜行情")
             return
+        snapshot = state["snapshot"]
+        strategy = self.engine.get(snapshot["strategy_id"])
+        minute_strategy = strategy.execution_backend == "minute_filter"
         frame, frame_date = self.quotes.get_enriched_today()
         if frame_date != now.date() or frame.is_empty():
             state.update(status="waiting", message="当日实时行情尚未就绪")
@@ -823,70 +930,26 @@ class ExecutionService:
         if not {"symbol", "raw_close", "quote_ts"}.issubset(frame.columns):
             state.update(status="waiting", message="实时行情缺少原始价格或报价时间戳")
             return
+        if minute_strategy and snapshot.get("symbols"):
+            frame = frame.filter(pl.col("symbol").is_in(snapshot["symbols"]))
+            if frame.is_empty():
+                state.update(status="waiting", message="所选股票池没有当前行情快照")
+                return
         now_ms = now.timestamp() * 1000
         today_text = now.date().isoformat()
         fresh = frame.filter(
             pl.col("raw_close").is_not_null()
             & pl.col("quote_ts").is_not_null()
-            & (pl.col("quote_ts") <= now_ms + 5_000)
+            & (pl.col("quote_ts") <= now_ms + (0 if minute_strategy else 5_000))
             & (pl.col("quote_ts") >= now_ms - 90_000)
             & (pl.col("quote_ts") >= datetime.combine(now.date(), time.min, tzinfo=CN_TZ).timestamp() * 1000)
         )
         if fresh.is_empty():
             state.update(status="waiting", message="没有满足新鲜度要求的当日行情")
             return
-        snapshot = state["snapshot"]
-        quote_stamp = int(fresh["quote_ts"].max())
-        quote_revision = digest(
-            fresh.select("symbol", "raw_close", "quote_ts").sort("symbol").to_dicts()
-        )
-        key = (state["revision"], now.date(), "intraday", quote_revision)
-        if key not in results:
-            context = self.screener.build_strategy_context(
-                self.engine,
-                now.date(),
-                [snapshot["strategy_id"]],
-                timeframe="1d",
-                params_map={snapshot["strategy_id"]: snapshot["params"]},
-                overrides_map={snapshot["strategy_id"]: snapshot["overrides"]},
-                current=fresh,
-                cache_key=f"paper-execution-intraday:{snapshot['strategy_id']}:{quote_stamp}",
-            )
-            history = context.history
-            if history is not None and not history.is_empty():
-                if "date" not in history.columns:
-                    raise ValueError("策略历史缺少交易日期")
-                history = pl.concat(
-                    [history.filter(pl.col("date") < now.date()), fresh],
-                    how="diagonal_relaxed",
-                )
-            else:
-                history = fresh
-            context = type(context)(
-                asset_type=context.asset_type,
-                timeframe=context.timeframe,
-                as_of=now.date(),
-                current=fresh,
-                history=history,
-                daily_history=context.daily_history,
-                market=context.market,
-                cache_key=context.cache_key,
-                data_generation=context.data_generation,
-            )
-            result = self.engine.run(
-                snapshot["strategy_id"], context, pool=snapshot["symbols"],
-                params=snapshot["params"], overrides=snapshot["overrides"],
-            )
-            results[key] = (result, context.current)
-        result, current = results[key]
-        if not result or current is None or current.is_empty():
-            state.update(status="waiting", message="当前快照未产生可评估结果")
-            return
-        if "quote_ts" not in current.columns or "raw_close" not in current.columns:
-            raise ValueError("策略结果缺少新鲜报价时间或不复权价格")
         fresh_rows = [
             row
-            for row in current.select("symbol", "raw_close", "quote_ts").to_dicts()
+            for row in fresh.select("symbol", "raw_close", "quote_ts").to_dicts()
             if _price(row["raw_close"]) is not None
             and isinstance(row["quote_ts"], (int, float))
             and 0 <= now_ms - row["quote_ts"] <= 90_000
@@ -895,6 +958,165 @@ class ExecutionService:
         if not prices:
             state.update(status="waiting", message="策略结果没有新鲜有效行情")
             return
+        quote_stamp = int(fresh["quote_ts"].max())
+        quote_revision = digest(
+            fresh.select("symbol", "raw_close", "quote_ts").sort("symbol").to_dicts()
+        )
+        if minute_strategy:
+            self._minute_hold_exits(state, now, prices)
+        key = (
+            state["revision"], now.date(), "minute" if minute_strategy else "intraday", quote_revision
+        )
+        if key not in results:
+            if minute_strategy:
+                if snapshot.get("timeframe") != "1m":
+                    raise ValueError("分钟策略绑定快照周期无效，请重新预览并绑定")
+                minute_frame = None
+                selected_pool = bool(snapshot.get("symbols"))
+                if selected_pool:
+                    minute_frame, minute_error = self._minute_pool_bars(snapshot["symbols"], now)
+                    if minute_error:
+                        state.update(
+                            status="waiting",
+                            message=self._minute_wait_message(minute_error, selected_pool=True),
+                        )
+                        return
+                try:
+                    context = self.screener.build_strategy_context(
+                        self.engine,
+                        now.date(),
+                        [snapshot["strategy_id"]],
+                        timeframe="1m",
+                        params_map={snapshot["strategy_id"]: snapshot["params"]},
+                        overrides_map={snapshot["strategy_id"]: snapshot["overrides"]},
+                        current=fresh,
+                        minute_history=minute_frame,
+                        cache_key=f"paper-execution-minute:{snapshot['strategy_id']}:{quote_stamp}",
+                    )
+                except ValueError as exc:
+                    if "无分钟K数据" in str(exc):
+                        state.update(
+                            status="waiting",
+                            message=self._minute_wait_message(
+                                "当日分钟K数据尚未就绪，不使用历史分钟数据替代",
+                                selected_pool=selected_pool,
+                            ),
+                        )
+                        return
+                    raise
+                bars = context.history
+                if bars is None or bars.is_empty():
+                    state.update(
+                        status="waiting",
+                        message=self._minute_wait_message(
+                            "当日分钟K数据尚未就绪，不使用历史分钟数据替代",
+                            selected_pool=bool(snapshot.get("symbols")),
+                        ),
+                    )
+                    return
+                if "datetime" not in bars.columns:
+                    raise ValueError("分钟策略输入缺少分钟时间戳，已停止执行")
+                try:
+                    if bars.filter(pl.col("datetime").dt.date() != now.date()).height:
+                        state.update(
+                            status="waiting",
+                            message=self._minute_wait_message(
+                                "分钟K不是当日数据，已拒绝历史回放",
+                                selected_pool=bool(snapshot.get("symbols")),
+                            ),
+                        )
+                        return
+                    minute_cutoff = now.replace(tzinfo=None)
+                    bars = bars.filter(pl.col("datetime") <= minute_cutoff)
+                except (TypeError, pl.exceptions.PolarsError) as exc:
+                    raise ValueError("分钟K时间戳格式不可用，已停止执行") from exc
+                if bars.is_empty():
+                    state.update(
+                        status="waiting",
+                        message=self._minute_wait_message(
+                            "当日尚无已形成的分钟K，等待新数据",
+                            selected_pool=bool(snapshot.get("symbols")),
+                        ),
+                    )
+                    return
+                last_minute = bars["datetime"].max()
+                if not isinstance(last_minute, datetime):
+                    raise ValueError("分钟K时间戳格式不可用，已停止执行")
+                if last_minute.tzinfo is not None:
+                    last_minute = last_minute.astimezone(CN_TZ).replace(tzinfo=None)
+                minute_age_ms = (minute_cutoff - last_minute).total_seconds() * 1000
+                if not 0 <= minute_age_ms <= 90_000:
+                    state.update(
+                        status="waiting",
+                        message=self._minute_wait_message(
+                            "最新分钟K已过期，等待当日新鲜分钟行情",
+                            selected_pool=bool(snapshot.get("symbols")),
+                        ),
+                    )
+                    return
+                fresh_minute_symbols = set()
+                minute_latest = bars.group_by("symbol").agg(
+                    pl.col("datetime").max().alias("last_datetime")
+                )
+                for row in minute_latest.iter_rows(named=True):
+                    stamp = row["last_datetime"]
+                    if stamp.tzinfo is not None:
+                        stamp = stamp.astimezone(CN_TZ).replace(tzinfo=None)
+                    age_ms = (minute_cutoff - stamp).total_seconds() * 1000
+                    if 0 <= age_ms <= 90_000:
+                        fresh_minute_symbols.add(str(row["symbol"]))
+                context.history = bars
+                context.current = fresh
+                result = self.engine.run(
+                    snapshot["strategy_id"], context, pool=snapshot["symbols"],
+                    params=snapshot["params"], overrides=snapshot["overrides"],
+                )
+                results[key] = (result, context.current, last_minute, fresh_minute_symbols)
+            else:
+                context = self.screener.build_strategy_context(
+                    self.engine,
+                    now.date(),
+                    [snapshot["strategy_id"]],
+                    timeframe="1d",
+                    params_map={snapshot["strategy_id"]: snapshot["params"]},
+                    overrides_map={snapshot["strategy_id"]: snapshot["overrides"]},
+                    current=fresh,
+                    cache_key=f"paper-execution-intraday:{snapshot['strategy_id']}:{quote_stamp}",
+                )
+                history = context.history
+                if history is not None and not history.is_empty():
+                    if "date" not in history.columns:
+                        raise ValueError("策略历史缺少交易日期")
+                    history = pl.concat(
+                        [history.filter(pl.col("date") < now.date()), fresh],
+                        how="diagonal_relaxed",
+                    )
+                else:
+                    history = fresh
+                context = type(context)(
+                    asset_type=context.asset_type,
+                    timeframe=context.timeframe,
+                    as_of=now.date(),
+                    current=fresh,
+                    history=history,
+                    daily_history=context.daily_history,
+                    market=context.market,
+                    cache_key=context.cache_key,
+                    data_generation=context.data_generation,
+                )
+                result = self.engine.run(
+                    snapshot["strategy_id"], context, pool=snapshot["symbols"],
+                    params=snapshot["params"], overrides=snapshot["overrides"],
+                )
+                results[key] = (result, context.current, None, None)
+        result, current, _last_minute, fresh_minute_symbols = results[key]
+        if not result or current is None or current.is_empty():
+            state.update(status="waiting", message="当前快照未产生可评估结果")
+            return
+        if "quote_ts" not in current.columns or "raw_close" not in current.columns:
+            raise ValueError("策略结果缺少新鲜报价时间或不复权价格")
+        fresh_minute_bar_symbols = fresh_minute_symbols or set()
+        fresh_minute_result_symbols: set[str] | None = None
         max_hold_days = snapshot["overrides"].get("max_hold_days")
         with paper.PAPER_LOCK:
             _, initial_positions, _ = self._check_account(state)
@@ -910,7 +1132,24 @@ class ExecutionService:
                 order["symbol"] for order in orders
                 if order["status"] == "pending" and order["side"] == "sell"
             }
+            minute_row_by_symbol = {
+                str(row.get("symbol")): row for row in result.rows
+                if row.get("symbol") is not None
+            }
+            if minute_strategy:
+                fresh_minute_result_symbols = set()
+                for symbol, row in minute_row_by_symbol.items():
+                    stamp = row.get("last_datetime")
+                    if not isinstance(stamp, datetime):
+                        raise ValueError("分钟策略结果缺少 last_datetime，已停止执行")
+                    if stamp.tzinfo is not None:
+                        stamp = stamp.astimezone(CN_TZ).replace(tzinfo=None)
+                    age_ms = (now.replace(tzinfo=None) - stamp).total_seconds() * 1000
+                    if 0 <= age_ms <= 90_000 and symbol in fresh_minute_bar_symbols:
+                        fresh_minute_result_symbols.add(symbol)
             exit_hits = {row["symbol"] for row in result.exit_signal_hits}
+            if minute_strategy:
+                exit_hits &= fresh_minute_bar_symbols
             exit_signals = {
                 str(row["symbol"]): list(row.get("signals") or [])
                 for row in result.exit_signal_hits
@@ -945,7 +1184,9 @@ class ExecutionService:
                 if order["side"] == "sell" and str(order.get("created_at", "")).startswith(today_text)
             }
             candidates = []
-            row_symbols = {row["symbol"] for row in result.rows}
+            row_symbols = fresh_minute_result_symbols if minute_strategy else {
+                row["symbol"] for row in result.rows
+            }
             for row in result.entry_signal_hits:
                 symbol = row["symbol"]
                 if symbol not in row_symbols or symbol in blocked or symbol not in prices:
