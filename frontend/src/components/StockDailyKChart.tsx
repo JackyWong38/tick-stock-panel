@@ -86,14 +86,15 @@ function buildLimitMarkers(rows: KlineRow[], includeLimitDown: boolean): ChartMa
   for (const r of rows) {
     const date = typeof r.date === 'string' ? r.date.slice(0, 10) : String(r.date)
     if (includeLimitDown && r.signal_limit_down) {
-      markers.push({ date, kind: 'sell', above: false, color: '#22D3EE', label: '跌', event: 'limit_down' })
+      markers.push({ date, kind: 'sell', above: false, color: '#22D3EE', label: '跌停', event: 'limit_down' })
     } else if (r.signal_broken_limit_up) {
-      markers.push({ date, kind: 'neutral', above: true, color: '#8B5CF6', label: '炸', event: 'broken_limit_up' })
+      markers.push({ date, kind: 'neutral', above: true, color: '#8B5CF6', label: '炸板', event: 'broken_limit_up' })
     } else if (r.signal_limit_up) {
-      const boards: number = r.consecutive_limit_ups ?? 1
-      markers.push({ date, kind: 'buy', above: true, color: '#FACC15', label: boards <= 1 ? '板' : String(boards), event: 'limit_up' })
+      const boards = r.consecutive_limit_ups
+      const label = boards === 1 ? '首板' : typeof boards === 'number' && Number.isInteger(boards) && boards > 1 ? `${boards}板` : '涨停'
+      markers.push({ date, kind: 'buy', above: true, color: '#FACC15', label, event: 'limit_up' })
     } else if (includeLimitDown && isRecoveredLimitDown(r)) {
-      markers.push({ date, kind: 'neutral', above: false, color: '#60A5FA', label: '翘', event: 'limit_down_recovery' })
+      markers.push({ date, kind: 'neutral', above: false, color: '#60A5FA', label: '翘板', event: 'limit_down_recovery' })
     }
   }
   return markers
@@ -270,7 +271,7 @@ export function StockDailyKChart({
                 />
                 {renderer === 'lightweight' && <select
                   aria-label="异动显示方式"
-                  title="文字：显示板/炸/跌/翘标记；颜色：涨停为黄，跌停为青蓝；炸板收阳为玫紫、收阴为蓝紫；翘板收阳为薄荷青、收阴为钢蓝。开收同价沿用对应收阴色，影线保留原涨跌色。"
+                  title="文字模式显示首板、2板、炸板、跌停、翘板等标记。颜色模式中涨停为黄色，跌停为青蓝色，炸板收阳为玫紫、收阴为蓝紫，翘板收阳为薄荷青、收阴为钢蓝。"
                   value={markerStyle}
                   disabled={!showMarkers}
                   onChange={event => updateMarkerStyle(event.target.value as DailyMarkerStyle)}

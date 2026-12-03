@@ -696,17 +696,19 @@ it('switches text labels and candle-body colors while preserving strategy marker
     { date: '2026-11-05', open: 10.5, high: 11, low: 10, close: 10.8 },
   ]
   const events: ChartMarker[] = [
-    { date: rows[0].date, kind: 'buy', above: true, event: 'limit_up', color: '#FACC15', label: '3' },
-    { date: rows[1].date, kind: 'neutral', above: true, event: 'broken_limit_up', color: '#8B5CF6', label: '炸' },
+    { date: rows[0].date, kind: 'buy', above: true, event: 'limit_up', color: '#FACC15', label: '3板' },
+    { date: rows[1].date, kind: 'neutral', above: true, event: 'broken_limit_up', color: '#8B5CF6', label: '炸板' },
     { date: rows[2].date, kind: 'buy', label: '策略买点' },
   ]
   const render = async (markerStyle: DailyMarkerStyle, showMarkers = true, markers = events) => act(async () => root.render(
     <LightweightDaily symbol="A" data={rows} markers={markers} markerStyle={markerStyle} showMarkers={showMarkers} />))
   const markers = () => native.markers.setMarkers.mock.calls.at(-1)![0]
   await render('label')
-  expect(markers()[0]).toMatchObject({ text: '3', size: 0, shape: 'circle' })
+  expect(markers()[0]).toMatchObject({ text: '3板', size: 0, shape: 'circle' })
   expect(markers()[2]).toMatchObject({ text: '策略买点', shape: 'arrowUp' })
   await render('candle')
+  await act(async () => native.handlers.hover({ time: rows[0].date }))
+  expect(host.textContent).toContain('3板')
   const candleData = () => native.series[0].setData.mock.calls.at(-1)![0]
   expect(candleData()[0]).toMatchObject({ color: '#FACC15', open: 10, close: 11 })
   expect(candleData()[1]).toMatchObject({ color: '#8B5CF6', open: 11, close: 10.5 })

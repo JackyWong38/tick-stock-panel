@@ -174,7 +174,7 @@ export function LightweightDaily({ data, assetType, symbol = '', height = 480, a
         {currentEvent && <span style={{ color: eventTextColor(currentEvent, current, theme) }} title="阴阳按收盘价与开盘价判断，影线保留原来的涨跌色">
           {currentEvent.event === 'limit_down' ? '跌停' : currentEvent.event === 'broken_limit_up' || currentEvent.event === 'limit_down_recovery'
             ? `${currentEvent.event === 'broken_limit_up' ? '炸板' : '翘板'} · ${current.close > current.open ? '收阳' : current.close < current.open ? '收阴' : '开收同价'}`
-            : currentEvent.label && /^\d+$/.test(currentEvent.label) ? `${currentEvent.label}连板` : '涨停'}
+            : currentEvent.label || '涨停'}
         </span>}
         {([['开', current?.open], ['高', current?.high], ['低', current?.low], ['收', current?.close]] as const).map(([name, value]) =>
           <span key={name} className="text-muted">{name} <span className="text-secondary">{price(value, precision)}</span></span>)}

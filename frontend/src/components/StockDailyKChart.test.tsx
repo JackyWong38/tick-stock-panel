@@ -53,11 +53,22 @@ it('identifies limit events from existing signals, prioritizing a limit-down clo
   expect(props().markerStyle).toBe('label')
   expect(props().markers).toEqual([
     expect.objectContaining({ label: '策略买点' }),
-    expect.objectContaining({ date: '2026-11-03', event: 'limit_up', label: '3', color: '#FACC15' }),
-    expect.objectContaining({ date: '2026-11-04', event: 'broken_limit_up', label: '炸', color: '#8B5CF6' }),
-    expect.objectContaining({ date: '2026-11-06', event: 'limit_down', kind: 'sell', above: false, label: '跌', color: '#22D3EE' }),
+    expect.objectContaining({ date: '2026-11-03', event: 'limit_up', label: '3板', color: '#FACC15' }),
+    expect.objectContaining({ date: '2026-11-04', event: 'broken_limit_up', label: '炸板', color: '#8B5CF6' }),
+    expect.objectContaining({ date: '2026-11-06', event: 'limit_down', kind: 'sell', above: false, label: '跌停', color: '#22D3EE' }),
   ])
   expect(props().markers[0].event).toBeUndefined()
+})
+
+it('labels first boards, consecutive boards and recoveries without inferring a missing streak', async () => {
+  fixture.rows = [
+    { ...originalRows[0], consecutive_limit_ups: 1 },
+    { ...originalRows[0], date: '2026-11-04', consecutive_limit_ups: 2 },
+    { ...originalRows[0], date: '2026-11-05', consecutive_limit_ups: null },
+    { ...originalRows[2], date: '2026-11-06', signal_limit_down_recovery: true },
+  ]
+  await render()
+  expect(props().markers.map((marker: { label: string }) => marker.label)).toEqual(['首板', '2板', '涨停', '翘板'])
 })
 
 it.each([
