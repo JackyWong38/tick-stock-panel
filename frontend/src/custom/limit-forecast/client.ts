@@ -1,17 +1,20 @@
 export type ForecastState = 'ready' | 'warming' | 'stale'
-export type ForecastOutcome = 'hit' | 'missed' | 'false_positive'
+export type ForecastOutcome = 'hit' | 'missed' | 'false_positive' | 'pending'
 
 export interface ForecastRow {
   symbol: string
   name: string
   probability: number
   samples: number
+  reasons?: string[]
 }
 
 export interface ForecastLive {
+  snapshot_kind?: 'close' | 'intraday'
   as_of: string | null
   feature_date: string | null
   target_date: string | null
+  threshold?: number
   model_version: string | null
   covered: number
   universe: number
@@ -35,6 +38,16 @@ export interface ForecastReviewRow {
   name: string
   probability: number | null
   outcome: ForecastOutcome
+  reasons?: string[]
+}
+
+export type ForecastReviewState = 'settled' | 'pending' | 'unavailable'
+
+export interface ForecastReviewCounts {
+  hit: number
+  missed: number
+  false_positive: number
+  pending: number
 }
 
 export interface ForecastReview {
@@ -43,6 +56,9 @@ export interface ForecastReview {
   feature_date: string | null
   rows: ForecastReviewRow[]
   weekly: WeeklyReview | null
+  threshold?: number | null
+  state?: ForecastReviewState
+  counts?: ForecastReviewCounts
 }
 
 async function fetchForecast<T>(path: string): Promise<T> {
@@ -68,9 +84,14 @@ export function getForecastReview(date?: string): Promise<ForecastReview> {
   return fetchForecast(`/api/custom/limit-forecast/review${query}`)
 }
 
+export function getPreviousForecastReview(): Promise<ForecastReview> {
+  return fetchForecast('/api/custom/limit-forecast/review?previous=true')
+}
+
 export const limitForecastKeys = {
   live: (symbols: readonly string[] = []) => ['custom', 'limit-forecast', 'live', ...symbols] as const,
   review: (date?: string) => ['custom', 'limit-forecast', 'review', date ?? 'latest'] as const,
+  previousReview: () => ['custom', 'limit-forecast', 'review', 'previous'] as const,
 }
 
 export function formatForecastProbability(probability: number | null | undefined): string | null {

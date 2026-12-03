@@ -301,6 +301,7 @@ export const WIDGET_DEFS: WidgetDef[] = [
             hint={<span className="inline-flex items-center gap-1">{`涨停 ${ctx.data.limit.limit_up}`}{ctx.isSealedDegrade && <span className="text-[9px] px-1 rounded bg-yellow-500/10 text-yellow-600 dark:text-yellow-500">{ctx.hasDepth ? '未修正' : '降级'}</span>}</span>}
           />
           <LadderMini limit={ctx.data.limit} activeSymbol={ctx.activeSymbol('ladder')}
+            forecastDate={ctx.hasExtensionRoute('/limit-forecast') ? ctx.data.as_of ?? undefined : undefined}
             onStockClick={(symbol, name, navList) => ctx.openStock('ladder', symbol, name, navList)}
           />
         </>,

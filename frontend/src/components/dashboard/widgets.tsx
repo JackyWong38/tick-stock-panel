@@ -16,6 +16,7 @@ import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { strategyEventMeta, strategyName } from '@/lib/strategyMonitorEvents'
 import { boardTag } from '@/components/stock-table/primitives'
 import { toNavItems, type NavItem } from '@/lib/listNav'
+import { formatForecastProbability, getLiveForecast, limitForecastKeys } from '@/custom/limit-forecast/client'
 import { fmtPrice, fmtIndexPct, fmtStockPct, pctClass, scoreColor as scoreColorValue, SectionTitle, StockNameButton } from './shared'
 
 const RANK_ROWS = 5
@@ -166,43 +167,69 @@ export function EmotionRadar({ radar, score }: { radar: OverviewMarket['radar'];
 }
 
 // ===== 涨停梯队 =====
-export function LadderMini({ limit, onStockClick, activeSymbol }: {
+export function LadderMini({ limit, onStockClick, activeSymbol, forecastDate }: {
   limit: OverviewMarket['limit']
   onStockClick: (symbol: string, name?: string, navList?: NavItem[]) => void
   activeSymbol?: string
+  forecastDate?: string
 }) {
-  const tiers = limit.tiers.filter(t => t.boards >= 2).slice(0, 6)
+  const allTiers = limit.tiers.filter(t => t.boards >= 2)
+  const tiers = allTiers.slice(0, 6)
+  const maxCount = Math.max(1, ...tiers.map(tier => tier.count))
+  const multiBoardCount = allTiers.reduce((total, tier) => total + tier.count, 0)
+  const symbols = [...new Set(tiers.flatMap(tier => (tier.stocks ?? []).slice(0, 4).map(stock => stock.symbol)).filter(Boolean))].sort()
+  const { data: forecast } = useQuery({
+    queryKey: limitForecastKeys.live(symbols),
+    queryFn: () => getLiveForecast(symbols),
+    enabled: !!forecastDate && symbols.length > 0,
+    staleTime: 10_000,
+    refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
+  })
+  const probabilities = new Map(forecastDate && forecast?.state === 'ready' && forecast.feature_date === forecastDate
+    ? forecast.requested.map(row => [row.symbol, row.probability]) : [])
   const openStock = (symbol: string, name?: string) => {
     const stocks = tiers.flatMap(tier => tier.stocks ?? []).filter(stock => stock.symbol)
     onStockClick(symbol, name, toNavItems(stocks))
   }
   return (
-    <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
-      <div className="flex items-center justify-between rounded bg-elevated/55 px-2 py-1.5 text-[11px]">
-        <span className="text-muted">封板率</span>
-        <span className="font-mono text-accent">{(limit.seal_rate ?? 0).toFixed(0)}%</span>
+    <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5">
+      <div className="grid grid-cols-2 gap-1.5">
+        <div className="flex min-w-0 items-center justify-between gap-1 rounded-md border border-border/60 bg-elevated/45 px-2 py-1.5">
+          <span className="truncate text-[10px] text-muted">封板率</span>
+          <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-accent">{(limit.seal_rate ?? 0).toFixed(0)}%</span>
+        </div>
+        <div className="flex min-w-0 items-center justify-between gap-1 rounded-md border border-border/60 bg-elevated/45 px-2 py-1.5">
+          <span className="truncate text-[10px] text-muted">2板以上</span>
+          <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-foreground">{multiBoardCount}只</span>
+        </div>
       </div>
-      {tiers.length === 0 && <div className="rounded border border-dashed border-border py-5 text-center text-xs text-muted">暂无 2 板以上</div>}
+      {tiers.length === 0 && <div className="rounded-md border border-dashed border-border bg-base/40 py-5 text-center text-[11px] text-muted">暂无 2 板以上</div>}
       {tiers.map(t => (
-        <div key={t.boards} className="rounded bg-elevated/35 px-2 py-1.5">
-          <div className="grid grid-cols-[42px_1fr_auto] items-center gap-2">
-            <span className={`font-mono text-sm font-bold ${t.boards >= 5 ? 'text-bull' : t.boards >= 3 ? 'text-accent' : 'text-secondary'}`}>{t.boards}板</span>
+        <div key={t.boards} className="rounded-md border border-border/60 bg-surface/45 px-2 py-1.5">
+          <div className="grid grid-cols-[42px_minmax(0,1fr)_auto] items-center gap-2">
+            <span className={`inline-flex h-6 items-center justify-center rounded border text-[11px] font-bold tabular-nums ${t.boards >= 5 ? 'border-bull/25 bg-bull/10 text-bull' : t.boards >= 3 ? 'border-accent/25 bg-accent/10 text-accent' : 'border-border bg-elevated text-secondary'}`}>{t.boards}板</span>
             <div className="h-1.5 overflow-hidden rounded-full bg-base">
-              <div className="h-full rounded-full bg-bull/70" style={{ width: `${Math.min(100, t.count * 12)}%` }} />
+              <div className="h-full rounded-full bg-bull/70 transition-[width]" style={{ width: `${Math.max(8, (t.count / maxCount) * 100)}%` }} />
             </div>
-            <span className="font-mono text-xs text-foreground">{t.count}</span>
+            <span className="font-mono text-[11px] font-semibold tabular-nums text-foreground">{t.count}<span className="ml-0.5 text-[9px] font-normal text-muted">只</span></span>
           </div>
           {!!t.stocks?.length && (
-            <div className="mt-1 flex flex-wrap gap-x-2 pl-[50px]">
-              {t.stocks.map(s => (
-                <StockNameButton key={s.symbol} symbol={s.symbol} name={s.name}
-                  onClick={openStock}
-                  className={cn('min-h-5 max-w-full text-[10px]', s.symbol === activeSymbol ? 'text-accent' : 'text-secondary')}
-                />
-              ))}
-              </div>
-            )}
-          </div>
+            <div className="mt-1.5 grid grid-cols-2 gap-x-2 gap-y-0.5 pl-[50px]">
+              {t.stocks.slice(0, 4).map(s => {
+                const percent = formatForecastProbability(probabilities.get(s.symbol))
+                return <div key={s.symbol} className="flex min-w-0 items-center gap-1">
+                  <StockNameButton symbol={s.symbol} name={s.name}
+                    onClick={openStock}
+                    className={cn('min-h-5 max-w-full text-[10px]', s.symbol === activeSymbol ? 'text-accent' : 'text-secondary')}
+                  />
+                  {percent && <span className="shrink-0 font-mono text-[9px] tabular-nums text-accent" title={`次交易日收盘涨停概率 ${percent}`}>{percent}</span>}
+                </div>
+              })}
+              {t.stocks.length > 4 && <span className="self-center text-[9px] text-muted">另有 {t.stocks.length - 4} 只</span>}
+            </div>
+          )}
+        </div>
       ))}
     </div>
   )

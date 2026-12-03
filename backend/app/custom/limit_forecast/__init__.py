@@ -1,4 +1,5 @@
 """Next-session limit-up probability and outcomes for the Panel extension."""
+
 from __future__ import annotations
 
 from datetime import date as trading_date
@@ -29,5 +30,5 @@ def live(request: Request, symbols: str = Query("", max_length=12_000)) -> dict:
 
 
 @_router.get("/review")
-def review(request: Request, date: trading_date | None = None) -> dict:
-    return _runtime(request).review(date)
+def review(request: Request, date: trading_date | None = None, previous: bool = False) -> dict:
+    return _runtime(request).review(date, previous=previous)

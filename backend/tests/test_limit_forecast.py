@@ -12,23 +12,40 @@ from app.market_time import CN_TZ
 
 
 def bars(day, values):
-    return pl.DataFrame([{
-        "symbol": symbol, "date": day, "raw_close": close, "raw_high": close,
-        "limit_up_price": limit, "volume": volume, "consecutive_limit_ups": 2 if close >= (limit or 20) else 0,
-    } for symbol, close, limit, volume in values])
+    return pl.DataFrame(
+        [
+            {
+                "symbol": symbol,
+                "date": day,
+                "raw_close": close,
+                "raw_high": close,
+                "limit_up_price": limit,
+                "volume": volume,
+                "consecutive_limit_ups": 2 if close >= (limit or 20) else 0,
+            }
+            for symbol, close, limit, volume in values
+        ]
+    )
 
 
 def at(day, hour, minute=0):
-    return datetime.combine(day, datetime.min.time(), tzinfo=CN_TZ).replace(hour=hour, minute=minute)
+    return datetime.combine(day, datetime.min.time(), tzinfo=CN_TZ).replace(
+        hour=hour, minute=minute
+    )
 
 
 def test_uses_exact_adjacent_sessions_and_excludes_suspended_or_unlimited_rows():
     friday, monday, tuesday = date(2026, 11, 27), date(2026, 11, 30), date(2026, 12, 1)
-    data = pl.concat([
-        bars(friday, [("A", 11, 11, 200), ("B", 11, 11, 200), ("C", 11, 11, 200), ("D", 11, 11, 200)]),
-        bars(monday, [("A", 12, 12, 200), ("C", 12, 12, 0), ("D", 12, None, 200)]),
-        bars(tuesday, [("B", 12, 12, 200)]),
-    ])
+    data = pl.concat(
+        [
+            bars(
+                friday,
+                [("A", 11, 11, 200), ("B", 11, 11, 200), ("C", 11, 11, 200), ("D", 11, 11, 200)],
+            ),
+            bars(monday, [("A", 12, 12, 200), ("C", 12, 12, 0), ("D", 12, None, 200)]),
+            bars(tuesday, [("B", 12, 12, 200)]),
+        ]
+    )
     result = model.examples(data, {friday: monday, monday: tuesday})
     assert result.select("symbol", "target", "actual").rows() == [("A", monday, True)]
 
@@ -45,17 +62,78 @@ def test_weekly_promotion_uses_separate_validation_and_holdout_days():
         target = date(2026, 10, 20) + timedelta(days=day)
         for item in range(150):
             streak = 1 if item < 75 else 2
-            records.append({"cohort": "sealed", "streak": streak, "target": target,
-                            "actual": item % 75 < (9 if streak == 1 else 47)})
+            records.append(
+                {
+                    "cohort": "sealed",
+                    "streak": streak,
+                    "target": target,
+                    "actual": item % 75 < (0 if streak == 1 else 47),
+                }
+            )
     data = pl.DataFrame(records)
     good = model.weekly_candidate(data, "cohort")
     assert good["samples"] == 750
     assert good["adopted"] and good["brier"] < good["baseline_brier"]
     end = data["target"].max() - timedelta(days=4)
-    changed = data.with_columns(pl.when(pl.col("target") >= end).then(~pl.col("actual"))
-                                .otherwise(pl.col("actual")).alias("actual"))
+    changed = data.with_columns(
+        pl.when(pl.col("target") >= end)
+        .then(~pl.col("actual"))
+        .otherwise(pl.col("actual"))
+        .alias("actual")
+    )
     bad = model.weekly_candidate(changed, "cohort")
     assert not bad["adopted"] and bad["variant"] == "cohort"
+
+
+def test_playbook_learns_from_prior_board_state_and_turnover_without_missing_data_boosts():
+    rows = []
+    for day_index in range(30):
+        day = date(2026, 10, 20) + timedelta(days=day_index)
+        for item in range(180):
+            active = item >= 90
+            rows.append(
+                {
+                    "target": day,
+                    "cohort": "sealed",
+                    "streak": 1,
+                    "market": "mixed",
+                    "turnover_band": "active" if active else "light",
+                    "prior_cohort": "opened" if active else "rising",
+                    "actual": active and item % 4 < 2,
+                }
+            )
+    examples = pl.DataFrame(rows)
+    fitted = model.fit(examples, "playbook")
+    supported = fitted.estimate("sealed", 1, "mixed", "active", "opened")
+    missing = fitted.estimate("sealed", 1, "mixed", "unknown", "opened")
+    assert supported[0] > missing[0] and "playbook" in supported[2] and "playbook" not in missing[2]
+    decision = model.weekly_candidate(examples, "streak-shrunk")
+    assert decision["candidate"] == "playbook" and decision["adopted"]
+
+
+def test_market_breadth_and_prior_state_never_read_target_day():
+    thursday, friday, monday = date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 30)
+    names = [f"S{i}" for i in range(600)]
+    first = bars(thursday, [(name, 10, 11, 100) for name in names]).with_columns(
+        pl.lit(11).alias("raw_high")
+    )
+    second = bars(friday, [(name, 11, 11, 100) for name in names]).with_columns(
+        pl.lit(12.5).alias("turnover_rate")
+    )
+    final = bars(monday, [(name, 12, 12, 100) for name in names])
+    examples = model.examples(
+        pl.concat([first, second, final], how="diagonal_relaxed"),
+        {thursday: friday, friday: monday},
+    )
+    fr = examples.filter(pl.col("date") == friday).row(0, named=True)
+    thu = examples.filter(pl.col("date") == thursday).row(0, named=True)
+    assert (fr["market"], fr["prior_cohort"], fr["turnover_band"]) == ("strong", "opened", "active")
+    assert (thu["market"], thu["prior_cohort"], thu["turnover_band"]) == (
+        "weak",
+        "unknown",
+        "unknown",
+    )
+    assert fr["target"] == monday and fr["actual"] is True
 
 
 def test_pins_close_snapshot_and_reviews_confirmed_market_outcomes(tmp_path, monkeypatch):
@@ -68,21 +146,28 @@ def test_pins_close_snapshot_and_reviews_confirmed_market_outcomes(tmp_path, mon
         get_enriched_range=lambda *args, **kwargs: tomorrow,
     )
     forecast = runtime.ForecastRuntime(repo, tmp_path)
-    forecast.model = model.CohortModel({"sealed": (200, 155), "other": (1000, 30)}, {}, .1, "cohort")
+    forecast.model = model.CohortModel(
+        {"sealed": (200, 155), "other": (1000, 30)}, {}, 0.1, "cohort"
+    )
     forecast.model_version = "cohort-v1/test"
     forecast._capture(today, start, end, at(start, 10), final=False)
     live = forecast.active_view({"C"}, at(start, 10, 1))
     assert live["state"] == "ready" and live["covered"] == 3
+    assert live["threshold"] == 0.20 and live["rows"][0]["reasons"]
     assert [row["symbol"] for row in live["rows"]] == ["A", "B"]
-    assert live["requested"][0]["symbol"] == "C" and live["requested"][0]["probability"] < .4
+    assert live["requested"][0]["symbol"] == "C" and live["requested"][0]["probability"] < 0.4
     forecast._capture(today, start, end, at(start, 15, 25), final=True)
-    forecast.model = model.CohortModel({"sealed": (200, 10), "other": (1000, 30)}, {}, .1, "cohort")
+    forecast.model = model.CohortModel(
+        {"sealed": (200, 10), "other": (1000, 30)}, {}, 0.1, "cohort"
+    )
     forecast._capture(today, start, end, at(start, 15, 30), final=True)
     forecast._settle(end, include_today=False)
     assert forecast.review(None)["rows"] == []
     forecast._settle(end, include_today=True)
     assert [(row["symbol"], row["outcome"]) for row in forecast.review(None)["rows"]] == [
-        ("A", "hit"), ("C", "missed"), ("B", "false_positive"),
+        ("A", "hit"),
+        ("C", "missed"),
+        ("B", "false_positive"),
     ]
     restored = runtime.ForecastRuntime(repo, tmp_path)
     assert restored.active_view(set(), at(end, 12))["state"] == "stale"
@@ -91,8 +176,59 @@ def test_pins_close_snapshot_and_reviews_confirmed_market_outcomes(tmp_path, mon
     monkeypatch.setattr(app.state, "limit_forecast", restored, raising=False)
     monkeypatch.setattr("app.services.auth.is_configured", lambda: False)
     client = TestClient(app, client=("127.0.0.1", 5080))
-    assert client.get("/api/custom/limit-forecast/live?symbols=A").json()["requested"][0]["symbol"] == "A"
-    assert client.get(f"/api/custom/limit-forecast/review?date={end}").json()["rows"][0]["outcome"] == "hit"
+    assert (
+        client.get("/api/custom/limit-forecast/live?symbols=A").json()["requested"][0]["symbol"]
+        == "A"
+    )
+    assert (
+        client.get(f"/api/custom/limit-forecast/review?date={end}").json()["rows"][0]["outcome"]
+        == "hit"
+    )
+
+
+def test_live_strict_twenty_threshold_and_exact_previous_session(tmp_path, monkeypatch):
+    earlier, friday, monday = date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 30)
+    monkeypatch.setattr(runtime, "_sessions", lambda _now: [earlier, friday, monday])
+    rows = [
+        {"symbol": "A", "name": "甲", "probability": 0.2},
+        {"symbol": "B", "name": "乙", "probability": 0.2001},
+    ]
+    snapshot = runtime.Snapshot(
+        at(friday, 16).isoformat(),
+        str(friday),
+        str(monday),
+        "cohort-v2/playbook",
+        2,
+        2,
+        tuple(rows),
+        closed=True,
+    )
+    assert [row["symbol"] for row in snapshot.public(set(), state="ready")["rows"]] == ["B"]
+    service = runtime.ForecastRuntime(None, tmp_path)
+    with service._db() as db:
+        db.execute(
+            "INSERT INTO review VALUES (?, ?, ?)", (str(friday), str(earlier), runtime._pack([]))
+        )
+    absent = service.review(None, previous=True, now=at(monday, 10))
+    assert (absent["state"], absent["date"], absent["feature_date"]) == (
+        "unavailable",
+        str(monday),
+        str(friday),
+    )
+    assert absent["dates"] == [str(friday)] and absent["rows"] == []
+    with service._db() as db:
+        db.execute(
+            "INSERT INTO close_forecast VALUES (?, ?, ?)",
+            (
+                str(monday),
+                str(friday),
+                runtime._pack({"ranked": rows, "threshold": model.THRESHOLD}),
+            ),
+        )
+    pending = service.review(None, previous=True, now=at(monday, 10))
+    assert pending["state"] == "pending" and pending["counts"]["pending"] == 1
+    assert [(row["symbol"], row["outcome"]) for row in pending["rows"]] == [("B", "pending")]
+    assert service.review(friday)["threshold"] == 0.40
 
 
 def test_live_job_moves_rank_when_new_market_quote_arrives(tmp_path, monkeypatch):
@@ -103,12 +239,17 @@ def test_live_job_moves_rank_when_new_market_quote_arrives(tmp_path, monkeypatch
     monkeypatch.setattr(runtime, "_sessions", lambda _: [day, target])
 
     def snapshot():
-        return bars(day, market).with_columns(pl.lit(int(now.timestamp() * 1000)).alias("quote_ts")), day
+        return bars(day, market).with_columns(
+            pl.lit(int(now.timestamp() * 1000)).alias("quote_ts")
+        ), day
 
-    repo = SimpleNamespace(get_enriched_latest=snapshot, get_name_map=lambda: {},
-                           get_instruments=lambda: bars(day, market))
+    repo = SimpleNamespace(
+        get_enriched_latest=snapshot,
+        get_name_map=lambda: {},
+        get_instruments=lambda: bars(day, market),
+    )
     service = runtime.ForecastRuntime(repo, tmp_path)
-    service.model = model.CohortModel({"sealed": (200, 150), "other": (1000, 9)}, {}, .1, "cohort")
+    service.model = model.CohortModel({"sealed": (200, 150), "other": (1000, 9)}, {}, 0.1, "cohort")
     service.model_day = day
     service.run()
     service.run()
@@ -121,6 +262,30 @@ def test_live_job_moves_rank_when_new_market_quote_arrives(tmp_path, monkeypatch
         assert db.execute("SELECT count(*) FROM intraday").fetchone()[0] == 2
 
 
+def test_post_close_restart_can_show_last_quote_without_freezing_it(tmp_path, monkeypatch):
+    day, target = date(2026, 11, 30), date(2026, 12, 1)
+    now = at(day, 15, 18)
+    latest = bars(day, [("A", 11, 11, 200)]).with_columns(
+        pl.lit(int(at(day, 14, 59).timestamp() * 1000)).alias("quote_ts")
+    )
+    monkeypatch.setattr(runtime, "cn_now", lambda: now)
+    monkeypatch.setattr(runtime, "_sessions", lambda _: [day, target])
+    repo = SimpleNamespace(
+        get_enriched_latest=lambda: (latest, day),
+        get_name_map=lambda: {},
+        get_instruments=lambda: latest,
+    )
+    service = runtime.ForecastRuntime(repo, tmp_path)
+    service.model = model.CohortModel({"sealed": (200, 150)}, {}, 0.1, "cohort")
+    service.model_day = day
+    service.run()
+    live = service.active_view(set(), now)
+    assert live["state"] == "stale" and live["snapshot_kind"] == "intraday"
+    assert live["rows"][0]["reasons"] and live["as_of"] == at(day, 14, 59).isoformat()
+    with service._db() as db:
+        assert db.execute("SELECT count(*) FROM close_forecast").fetchone()[0] == 0
+
+
 @pytest.mark.asyncio
 async def test_ai_weekly_report_uses_only_aggregates_and_runs_once(tmp_path, monkeypatch):
     monday = date(2026, 11, 30)
@@ -130,10 +295,14 @@ async def test_ai_weekly_report_uses_only_aggregates_and_runs_once(tmp_path, mon
     monkeypatch.setattr(runtime.ai_provider, "generate_ai_text", generate)
     service = runtime.ForecastRuntime(None, tmp_path)
     with service._db() as db:
-        db.execute("INSERT INTO weekly(week, metrics) VALUES (?, ?)",
-                   ("2026-11-23", runtime._pack({"variant": "cohort", "samples": 500})))
-        db.execute("INSERT INTO review VALUES (?, ?, ?)",
-                   ("2026-11-26", "2026-11-25", runtime._pack([{"symbol": "PRIVATE", "outcome": "hit"}])))
+        db.execute(
+            "INSERT INTO weekly(week, metrics) VALUES (?, ?)",
+            ("2026-11-23", runtime._pack({"variant": "cohort", "samples": 500})),
+        )
+        db.execute(
+            "INSERT INTO review VALUES (?, ?, ?)",
+            ("2026-11-26", "2026-11-25", runtime._pack([{"symbol": "PRIVATE", "outcome": "hit"}])),
+        )
     await service.weekly_report()
     await service.weekly_report()
     generate.assert_awaited_once()
