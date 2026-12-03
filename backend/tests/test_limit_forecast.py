@@ -231,6 +231,45 @@ def test_live_strict_twenty_threshold_and_exact_previous_session(tmp_path, monke
     assert service.review(friday)["threshold"] == 0.40
 
 
+@pytest.mark.parametrize(
+    ("persisted_threshold", "expected_threshold"),
+    [
+        (None, model.LEGACY_THRESHOLD),
+        (model.LEGACY_THRESHOLD, model.LEGACY_THRESHOLD),
+        (model.THRESHOLD, model.THRESHOLD),
+    ],
+)
+def test_restored_close_snapshot_keeps_its_persisted_threshold(
+    tmp_path, persisted_threshold, expected_threshold
+):
+    day, target = date(2026, 11, 27), date(2026, 11, 30)
+    service = runtime.ForecastRuntime(None, tmp_path)
+    payload = {
+        "as_of": at(day, 16).isoformat(),
+        "feature_date": str(day),
+        "target_date": str(target),
+        "model_version": "cohort-v1/legacy",
+        "covered": 1,
+        "universe": 1,
+        "ranked": [{"symbol": "A", "probability": 0.3}],
+    }
+    if persisted_threshold is not None:
+        payload["threshold"] = persisted_threshold
+    with service._db() as db:
+        db.execute(
+            "INSERT INTO close_forecast VALUES (?, ?, ?)",
+            (str(target), str(day), runtime._pack(payload)),
+        )
+
+    restored = runtime.ForecastRuntime(None, tmp_path)
+    live = restored.active_view(set(), at(day, 16))
+
+    assert live["threshold"] == expected_threshold
+    assert [row["symbol"] for row in live["rows"]] == (
+        ["A"] if expected_threshold < 0.3 else []
+    )
+
+
 def test_live_job_moves_rank_when_new_market_quote_arrives(tmp_path, monkeypatch):
     day, target = date(2026, 11, 30), date(2026, 12, 1)
     now = at(day, 10)

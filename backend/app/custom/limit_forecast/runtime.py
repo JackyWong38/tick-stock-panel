@@ -75,15 +75,16 @@ class Snapshot:
     universe: int
     ranked: tuple[dict, ...]
     closed: bool = False
+    threshold: float = model.THRESHOLD
 
     def public(self, symbols: set[str], *, state: str) -> dict:
         result = {key: getattr(self, key) for key in _FIELDS}
         return {
             **result,
             "state": state,
-            "threshold": model.THRESHOLD,
+            "threshold": self.threshold,
             "snapshot_kind": "close" if self.closed else "intraday",
-            "rows": [row for row in self.ranked if row["probability"] > model.THRESHOLD],
+            "rows": [row for row in self.ranked if row["probability"] > self.threshold],
             "requested": [row for row in self.ranked if row["symbol"] in symbols],
         }
 
@@ -158,7 +159,11 @@ class ForecastRuntime:
             ).fetchone()
         if old:
             saved = _unpack(old[0])
-            self.latest = Snapshot(**{key: saved[key] for key in (*_FIELDS, "ranked")}, closed=True)
+            self.latest = Snapshot(
+                **{key: saved[key] for key in (*_FIELDS, "ranked")},
+                closed=True,
+                threshold=saved.get("threshold", model.LEGACY_THRESHOLD),
+            )
 
     def _db(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=5)
@@ -472,7 +477,7 @@ class ForecastRuntime:
                 payload = {key: getattr(snapshot, key) for key in _FIELDS} | {
                     "ranked": rows,
                     "shadow": shadow,
-                    "threshold": model.THRESHOLD,
+                    "threshold": snapshot.threshold,
                 }
                 inserted = db.execute(
                     "INSERT OR IGNORE INTO close_forecast VALUES (?, ?, ?)",
