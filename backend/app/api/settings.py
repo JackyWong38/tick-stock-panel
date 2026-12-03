@@ -280,7 +280,7 @@ class AiTestIn(BaseModel):
 
     provider: str = "openai_compat"
     base_url: str = ""
-    api_key: str | None = None      # 留空回退已保存 Key (改模型/协议不必重输)
+    api_key: str | None = None      # 同源草稿留空时复用已保存 Key
     model: str = ""
     protocol: str = ""
     profile_id: str | None = None
@@ -310,10 +310,7 @@ async def test_ai_settings(req: AiTestIn) -> dict:
     protocol = req.protocol if req.protocol == RESPONSES_PROTOCOL else ""
     try:
         if not api_key and provider != "codex_cli":
-            if req.profile_id is None and not secrets_store.load().get("ai_profile_active"):
-                api_key = secrets_store.get_ai_key()
-            else:
-                api_key = ai_profiles.profile_key(req.profile_id, req.base_url)
+            api_key = ai_profiles.profile_key(req.profile_id, req.base_url)
         text = await probe_ai_config(
             provider=provider,
             api_key=api_key,

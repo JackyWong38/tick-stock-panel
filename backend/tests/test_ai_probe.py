@@ -209,8 +209,12 @@ async def test_test_endpoint_failure_reports_error_without_saving(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_test_endpoint_falls_back_to_saved_key(monkeypatch):
-    """表单 Key 留空时回退已保存 Key (改模型/协议不必重输)。"""
+@pytest.mark.parametrize(("base_url", "expected_key"), [
+    ("https://api.example/v2", "sk-saved"),
+    ("https://other.example/v1", ""),
+])
+async def test_test_endpoint_reuses_legacy_key_only_for_same_origin(monkeypatch, base_url, expected_key):
+    """旧配置也只能在同源测试中复用已保存密钥。"""
     seen: dict = {}
 
     async def fake_probe(**kwargs):
@@ -218,18 +222,21 @@ async def test_test_endpoint_falls_back_to_saved_key(monkeypatch):
         return "OK"
 
     monkeypatch.setattr(ai_provider, "probe_ai_config", fake_probe)
+    monkeypatch.setattr(settings_api.secrets_store, "load", lambda: {
+        "ai_base_url": "https://api.example/v1", "ai_api_key": "sk-saved",
+    })
     monkeypatch.setattr(settings_api.secrets_store, "get_ai_key", lambda: "sk-saved")
 
     result = await settings_api.test_ai_settings(settings_api.AiTestIn(
         provider="openai_compat",
-        base_url="https://api.example/v1",
+        base_url=base_url,
         api_key=None,
         model="m1",
         protocol="responses",
     ))
 
     assert result["ok"] is True
-    assert seen["api_key"] == "sk-saved"
+    assert seen["api_key"] == expected_key
     assert seen["protocol"] == "responses"
 
 
