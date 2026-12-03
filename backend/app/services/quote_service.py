@@ -87,6 +87,11 @@ _WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feishu
 _SYSNOTIFY_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sys-notify")
 
 
+def submit_webhook(send, *args) -> None:
+    """Reuse the application's asynchronous webhook delivery pool."""
+    _WEBHOOK_EXECUTOR.submit(send, *args)
+
+
 def shutdown_delivery_executors() -> None:
     """应用关闭时放弃仍在排队的投递并关闭投递线程池 (lifespan shutdown 调用)。
 
@@ -2018,30 +2023,20 @@ class QuoteService:
             logger.warning("Webhook 提交异常 (不影响告警主流程): %s", e)
 
     def _maybe_send_paper_webhook(self, events: list[dict]) -> None:
-        """模拟盘成交 → 已配置的飞书/企业微信/自定义 Webhook (异步投递, 失败静默)。
-
-        与监控规则的按规则勾选不同: 成交事件无规则载体, 渠道地址已配置即投递。
-        模拟盘成交低频 (手动 + cooldown 规则), 刷屏风险低。
-        """
+        """盘中模拟成交继续转发到已配置的企业微信和自定义 Webhook。"""
         try:
             from app import secrets_store
             from app.services import preferences, webhook_adapter
 
-            feishu_url = preferences.get_feishu_webhook_url()
-            feishu_secret = preferences.get_feishu_webhook_secret()
             wecom_url = preferences.get_wecom_webhook_url()
             custom_url = preferences.get_custom_webhook_url()
             custom_secret = secrets_store.get_custom_webhook_secret()
-            if not any((feishu_url, wecom_url, custom_url)):
+            if not any((wecom_url, custom_url)):
                 return
 
             enqueued = 0
             for ev in events:
                 body = f"{ev.get('symbol', '')} {ev.get('message', '')}".strip()
-                if feishu_url:
-                    _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_feishu, feishu_url, "模拟盘成交", body, feishu_secret)
-                    enqueued += 1
                 if wecom_url:
                     _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, "模拟盘成交", body)
                     enqueued += 1

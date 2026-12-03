@@ -190,6 +190,7 @@ export const QK = {
   paperAll:             ['paper'] as const,
   apiTokens:            ['settings', 'api-tokens'] as const,
   paperAccounts:        ['paper', 'accounts'] as const,
+  paperFeishuPush:      ['paper', 'feishu-push'] as const,
   paperOverview:        (acc: string) => ['paper', 'overview', acc] as const,
   paperOrders:          (acc: string) => ['paper', 'orders', acc] as const,
   paperTrades:          (acc: string) => ['paper', 'trades', acc] as const,

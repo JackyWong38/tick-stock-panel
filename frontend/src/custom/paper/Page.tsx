@@ -16,7 +16,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as echarts from 'echarts'
-import { Banknote, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, History, Layers3, ListChecks, PieChart, Plus, RefreshCw, Settings, ShieldAlert, SlidersHorizontal, Snowflake, Trash2, TrendingUp, Wallet, X, Zap } from 'lucide-react'
+import { Banknote, Bell, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, History, Layers3, ListChecks, PieChart, Plus, RefreshCw, Settings, ShieldAlert, SlidersHorizontal, Snowflake, Trash2, TrendingUp, Wallet, X, Zap } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { api, type PaperCompareRow, type PaperFill, type PaperHolding, type PaperOrder, type PaperRound } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
@@ -28,6 +28,7 @@ import { boardTag } from '@/components/stock-table/primitives'
 import { PageHeader } from '@/components/PageHeader'
 import { Modal } from '@/components/Modal'
 import { toast } from '@/components/Toast'
+import { FeishuPushModal } from './FeishuPushModal'
 import { GroupBatchModal } from './GroupBatchModal'
 import { StrategyExecutionPanel } from './StrategyExecutionPanel'
 import { executionApi, executionListKey } from './executionClient'
@@ -1509,6 +1510,7 @@ function SortTh({ label, sortKey, sort, onSort, align = 'left', title }: {
 function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
   const [createMode, setCreateMode] = useState<'group' | 'legacy' | null>(null)
   const [baseOpen, setBaseOpen] = useState(false)
+  const [feishuOpen, setFeishuOpen] = useState(false)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<PaperCompareRow | null>(null)
   const qc = useQueryClient()
@@ -1590,6 +1592,14 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
             >
               <Plus className="h-3 w-3" />
               单账户
+            </button>
+            <button
+              type="button"
+              onClick={() => setFeishuOpen(true)}
+              className="flex items-center gap-1 rounded-btn border border-border px-2 py-1 text-[11px] text-muted transition-colors hover:border-accent/40 hover:text-accent"
+            >
+              <Bell className="h-3 w-3" aria-hidden="true" />
+              飞书推送
             </button>
             <button
               onClick={() => setBaseOpen(true)}
@@ -1820,6 +1830,7 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
         }}
       />}
       {baseOpen && <BaseDefaultsModal onClose={() => setBaseOpen(false)} />}
+      {feishuOpen && <FeishuPushModal onClose={() => setFeishuOpen(false)} />}
       {deleting && (
         <DeleteAccountModal
           acc={deleting.account}

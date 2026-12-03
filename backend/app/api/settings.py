@@ -1623,6 +1623,27 @@ def update_feishu_webhook(req: FeishuWebhookPrefsIn) -> dict:
     return {"feishu_webhook_url": saved_url, "feishu_webhook_secret": saved_secret}
 
 
+class PaperFeishuPushIn(BaseModel):
+    account_ids: list[str]
+
+
+@router.get("/preferences/paper-feishu-push", dependencies=_MANAGE)
+def get_paper_feishu_push(request: Request) -> dict:
+    from app.services import paper_feishu
+
+    return paper_feishu.status(request.app.state.repo.store.data_dir)
+
+
+@router.put("/preferences/paper-feishu-push", dependencies=_MANAGE)
+def update_paper_feishu_push(request: Request, req: PaperFeishuPushIn) -> dict:
+    from app.services import paper_feishu
+
+    try:
+        return paper_feishu.save_selection(request.app.state.repo.store.data_dir, req.account_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 class WecomWebhookPrefsIn(BaseModel):
     url: str
 

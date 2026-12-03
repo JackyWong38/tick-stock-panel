@@ -1387,6 +1387,11 @@ export interface PaperAccountSummary {
   created_at?: string
 }
 
+export interface PaperFeishuPush {
+  account_ids: string[]
+  webhook_configured: boolean
+}
+
 /** 多账户横向对比行 (GET /api/paper/compare): 概览 + 回合统计 + 定版净值
  *  holdings_count 起的对比字段为后端加法扩展, 旧响应可能缺失 → 可选 */
 export interface PaperCompareRow {
@@ -5495,6 +5500,14 @@ export const api = {
   // ===== Paper (虚拟账户/模拟盘: 虚拟资金 + 真实行情价格模拟撮合, 多账户) =====
   paperAccounts: () =>
     request<{ accounts: PaperAccountSummary[] }>('/api/paper/accounts'),
+
+  paperFeishuPush: () => request<PaperFeishuPush>('/api/settings/preferences/paper-feishu-push'),
+
+  savePaperFeishuPush: (accountIds: string[]) =>
+    request<PaperFeishuPush>('/api/settings/preferences/paper-feishu-push', {
+      method: 'PUT',
+      body: JSON.stringify({ account_ids: accountIds }),
+    }),
 
   paperOverview: (account?: string) =>
     request<PaperOverview>(accUrl('/api/paper/overview', account)),

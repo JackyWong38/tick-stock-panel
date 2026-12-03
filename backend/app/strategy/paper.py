@@ -902,6 +902,13 @@ def _fill_order(
     except Exception as e:
         logger.warning("paper 成交告警落盘失败 (不影响账务): %s", e)
 
+    try:
+        from app.services import paper_feishu
+
+        paper_feishu.enqueue_fill(account_id, acc, fill)
+    except Exception:  # noqa: BLE001 - optional delivery must not interrupt a booked fill
+        logger.warning("模拟盘飞书推送入队失败（不影响账务），账户 %s，订单 %s", account_id, order["id"])
+
     logger.info("paper filled: %s %s %d x %.3f fee %.2f", side, symbol, qty, price, fee)
     return fill
 
@@ -974,7 +981,7 @@ def evaluate_intraday(
     snapshot: {symbol: raw 最新价} (来自 enriched raw_close)。仅处理 market 单;
     调用方 (quote_service) 已保证交易时段。ETF 不在快照内自然顺延。
     盘中执行时间记录实际撮合墙钟, 不用可能早于委托创建时刻的行情快照时间代替。
-    事件由调用方广播 (SSE/语音/系统通知/留痕/Webhook), 域模块只产出不投递。
+    事件由调用方广播 (SSE/语音/系统通知等)，飞书订阅由新成交入账时独立提交。
     """
     events: list[dict] = []
     with PAPER_LOCK:
