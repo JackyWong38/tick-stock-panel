@@ -1031,6 +1031,10 @@ class StrategyEngine:
             # 每个命中行自带最后K线时间戳 (last_datetime)。
             if history is None:
                 raise ValueError(f"strategy {strategy_id} requires minute history data")
+            if s.meta.get("exact_minute_date") and "datetime" in history.columns:
+                # Strategies comparing minute prices with daily references must
+                # not evaluate the screener's fallback partition as this date.
+                history = history.filter(pl.col("datetime").dt.date() == as_of)
             if history.is_empty():
                 return StrategyResult(
                     as_of=as_of,
@@ -1056,7 +1060,7 @@ class StrategyEngine:
                 df = s.filter_minute_history_fn(history, params)
             # 基础过滤/展示列 (name/total_shares/change_pct 等) 来自 enriched 快照,
             # 在命中结果上事后联表, 避免把 enriched 列铺到全市场分钟行上。
-            if current is not None and not current.is_empty():
+            if not df.is_empty() and current is not None and not current.is_empty():
                 df = self._join_basic_columns(df, current)
         elif s.filter_history_fn:
             if history is None:

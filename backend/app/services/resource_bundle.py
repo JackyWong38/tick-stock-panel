@@ -483,6 +483,10 @@ def _same(left: bytes, right: bytes, suffix: str) -> bool:
             return json.loads(left) == json.loads(right)
         except (ValueError, UnicodeDecodeError):
             return False
+    if suffix == ".py":
+        # Windows's text writer expands LF on import. A portable pack with
+        # identical Python source should still be reusable on the next import.
+        return left.replace(b"\r\n", b"\n") == right.replace(b"\r\n", b"\n")
     return left == right
 
 

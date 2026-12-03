@@ -4,8 +4,8 @@
 消除回测/实盘偏差。语义铁律:
 
 - 分钟侧: 传入当日全量分钟分区, 策略函数自身因果 (第 m 根只用 <=m 的K线);
-- 日线侧: T 日的日线条件窗口只含 T-1 及更早的完成态日K — 与实盘盘中行为一致
-  (当日成形K不进窗口), 杜绝未来函数;
+- 日线侧: T 日的日线条件窗口只含 T-1 及更早的完成态日K。允许显式传入
+  T 日开盘已知的原始涨跌停判定价，不传入当日的成交或价格走势;
 - 按交易日精确对日: 缺分钟分区的日子显式跳过, 不做"回退最近分区" (那是实盘语义)。
 """
 
@@ -33,9 +33,10 @@ MINUTE_DAILY_PANEL_COLUMNS = frozenset({
     "signal_limit_up", "signal_limit_down", "signal_broken_limit_up",
 })
 MINUTE_INSTRUMENT_COLUMNS = frozenset({"name", "total_shares", "float_shares"})
+SESSION_THRESHOLD_COLUMNS = frozenset({"limit_up_price", "limit_down_price"})
 
 
-def minute_replay_feature_plan(daily_bars: int):
+def minute_replay_feature_plan(daily_bars: int, *, exact_session: bool = False):
     """分钟回测的日线面板加载计划。
 
     execution_backend 用 polars_expr 走"按需计算信号"路径: enriched 分区只落
@@ -45,13 +46,12 @@ def minute_replay_feature_plan(daily_bars: int):
     # 函数级导入规避与 strategy.py 的循环依赖 (strategy 顶层导入本模块)。
     from app.backtest.strategy import ResolvedFeaturePlan
 
+    signals = {"signal_limit_up", "signal_limit_down", "signal_broken_limit_up"}
     return ResolvedFeaturePlan(
         base_columns=MINUTE_DAILY_PANEL_COLUMNS,
         intermediate_columns=frozenset(),
-        indicator_columns=frozenset(),
-        signal_columns=frozenset({
-            "signal_limit_up", "signal_limit_down", "signal_broken_limit_up",
-        }),
+        indicator_columns=frozenset({"ma20", "ma60"}) if exact_session else frozenset(),
+        signal_columns=frozenset(signals | SESSION_THRESHOLD_COLUMNS) if exact_session else frozenset(signals),
         matrix_columns=frozenset(),
         instrument_columns=MINUTE_INSTRUMENT_COLUMNS,
         warmup_bars=max(daily_bars, 1),
@@ -222,6 +222,15 @@ class MinuteSignalReplayer:
                 # T-1 收盘/名称 + T 日复权因子查表。
                 _refresh_day_lookups(prev_raw_close, prev_name, prev_adj_factor, current, prior)
             adj_factor = _adj_factors(day_rows)
+            if strategy.meta.get("exact_minute_date") and not daily_history.is_empty():
+                # Limit thresholds are derived from reference prices; projecting
+                # only these fields keeps the T-day OHLCV out of the signal input.
+                columns = [name for name in sorted(SESSION_THRESHOLD_COLUMNS) if name in day_rows.columns]
+                if columns:
+                    daily_history = pl.concat(
+                        [daily_history, day_rows.select("symbol", "date", *columns)],
+                        how="diagonal_relaxed",
+                    )
 
             context = StrategyDataContext(
                 asset_type="stock",

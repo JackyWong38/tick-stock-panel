@@ -2360,6 +2360,9 @@ class StrategyBacktestService:
             return _err("分钟策略回测当前仅支持 A 股 (stock)")
         if config.exit_fill == "signal_next_minute":
             return _err("分钟策略回测暂不支持「信号触发卖出」离场口径")
+        exact_session = bool(s.meta.get("exact_minute_date"))
+        if exact_session and config.price_basis != "qfq":
+            return _err("此分钟策略使用交易所原始价格，请选择默认的前复权回测口径")
 
         minute_days = self.engine.repo.list_minute_dates(config.start, config.end, "stock")
         if not minute_days:
@@ -2371,7 +2374,7 @@ class StrategyBacktestService:
 
         # 日线面板一次加载: 覆盖首个回测日的日线窗口 + 模拟区间 (含 full 模式尾部)。
         daily_bars = int(s.minute_daily_bars or 0)
-        feature_plan = minute_replay_feature_plan(daily_bars)
+        feature_plan = minute_replay_feature_plan(daily_bars, exact_session=exact_session)
         load_start = minute_panel_start(config.start, daily_bars)
         full_horizon_days = int(max_hold_days or config.holding_days or 5)
         load_end = config.end
