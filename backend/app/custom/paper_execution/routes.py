@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.services.screener import ScreenerService
-from app.strategy import paper_watch
+from app.strategy import paper, paper_watch
 
 from .service import ExecutionService
 
@@ -51,6 +51,26 @@ class BindingRequest(BaseModel):
 
 class EnabledRequest(BaseModel):
     enabled: bool
+
+
+class GroupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    group_id: str = Field(min_length=1, max_length=120)
+    initial_cash: float = Field(strict=True, gt=0, le=1e12)
+    name_prefix: str | None = Field(default=None, max_length=48)
+    commission_pct: float | None = Field(default=None, strict=True, ge=0, le=0.01)
+    stamp_tax_pct: float | None = Field(default=None, strict=True, ge=0, le=0.05)
+    slippage_bps: float | None = Field(default=None, strict=True, ge=0, le=200)
+    execution_mode: Literal["intraday", "close"] = "close"
+    max_positions: int | None = Field(
+        default=None, strict=True, ge=1, le=paper.MAX_POSITION_SYMBOLS
+    )
+    entry_pct_equity: float | None = Field(default=None, strict=True, gt=0, le=100)
+    cooldown_days: int | None = Field(default=None, strict=True, ge=0)
+
+
+class GroupCreateRequest(GroupRequest):
+    revision: str = Field(min_length=64, max_length=64)
 
 
 def build_router() -> APIRouter:
@@ -142,6 +162,15 @@ def build_router() -> APIRouter:
     @router.post("/preview")
     def preview(body: Source, account: str = "default"):
         return call(require_service().preview, body.model_dump(exclude_none=True), account)
+
+    @router.post("/group-preview")
+    def group_preview(body: GroupRequest):
+        return call(require_service().preview_group, body.model_dump(exclude_none=True))
+
+    @router.post("/group-create")
+    def group_create(body: GroupCreateRequest):
+        options = body.model_dump(exclude={"revision"}, exclude_none=True)
+        return call(require_service().create_group, options, body.revision)
 
     @router.put("/binding")
     def bind(body: BindingRequest, account: str = "default"):

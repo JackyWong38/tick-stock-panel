@@ -12,6 +12,32 @@ export interface ExecutionSource {
   cooldown_days?: number
 }
 
+export interface GroupBatchOptions {
+  group_id: string
+  initial_cash: number
+  name_prefix?: string
+  commission_pct?: number
+  stamp_tax_pct?: number
+  slippage_bps?: number
+  execution_mode?: 'intraday' | 'close'
+  max_positions?: number
+  entry_pct_equity?: number
+  cooldown_days?: number
+}
+
+export interface GroupBatchPreview {
+  group_id: string
+  group_name: string
+  revision: string
+  rows: Array<{
+    strategy_id: string
+    name: string
+    account_name: string
+    status: 'ready' | 'unsupported' | 'existing'
+    reason?: string
+  }>
+}
+
 export interface ExecutionSnapshot {
   strategy_id: string
   name: string
@@ -51,11 +77,12 @@ export const executionListKey = ['custom', 'paper-execution', 'bindings'] as con
 
 export const executionKey = (account: string) => ['custom', 'paper-execution', 'state', account] as const
 
-async function request<T>(account: string, endpoint: string, method = 'GET', body?: unknown): Promise<T> {
+async function request<T>(account: string | null, endpoint: string, method = 'GET', body?: unknown): Promise<T> {
   const controller = new AbortController()
   const timeout = window.setTimeout(() => controller.abort(), 30_000)
   try {
-    const response = await fetch(`/api/custom/paper-execution/${endpoint}?account=${encodeURIComponent(account)}`, {
+    const query = account === null ? '' : `?account=${encodeURIComponent(account)}`
+    const response = await fetch(`/api/custom/paper-execution/${endpoint}${query}`, {
       method, headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body), signal: controller.signal,
     })
@@ -81,6 +108,9 @@ export const executionApi = {
   bind: (account: string, source: ExecutionSource, revision: string, disableLegacy: boolean) =>
     request<{ binding: ExecutionBinding }>(account, 'binding', 'PUT', { source, revision, disable_legacy: disableLegacy }),
   enabled: (account: string, enabled: boolean) => request<{ binding: ExecutionBinding }>(account, 'enabled', 'POST', { enabled }),
+  groupPreview: (body: GroupBatchOptions) => request<GroupBatchPreview>(null, 'group-preview', 'POST', body),
+  groupCreate: (body: GroupBatchOptions, revision: string) =>
+    request<{ created: Array<{ account: string; name: string; strategy_id: string }> }>(null, 'group-create', 'POST', { ...body, revision }),
 }
 
 /** 接受完整回测结果或配置；大体量交易记录不发给后端。 */

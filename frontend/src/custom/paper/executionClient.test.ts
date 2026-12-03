@@ -16,3 +16,20 @@ it('keeps backend validation errors readable', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: [{ msg: '不支持分钟成交' }] }), { status: 422 })))
   await expect(executionApi.preview('a', { config: { strategy_id: 'demo', minute_fill: true } })).rejects.toThrow('不支持分钟成交')
 })
+
+it('sends the configured group and its preview revision without an account scope', async () => {
+  const payload = { group_id: 'leaders', initial_cash: 200_000, execution_mode: 'intraday' as const, entry_pct_equity: 10 }
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify({ group_id: 'leaders', revision: 'preview-id', rows: [] })))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ created: [] })))
+  vi.stubGlobal('fetch', fetcher)
+  const preview = await executionApi.groupPreview(payload)
+  await executionApi.groupCreate(payload, preview.revision)
+  expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+    '/api/custom/paper-execution/group-preview', '/api/custom/paper-execution/group-create',
+  ])
+  expect(fetcher.mock.calls.map(([, request]) => ({ method: request.method, body: JSON.parse(request.body) }))).toEqual([
+    { method: 'POST', body: payload },
+    { method: 'POST', body: { ...payload, revision: 'preview-id' } },
+  ])
+})

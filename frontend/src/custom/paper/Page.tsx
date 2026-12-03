@@ -16,7 +16,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as echarts from 'echarts'
-import { Banknote, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, History, ListChecks, PieChart, Plus, RefreshCw, Settings, ShieldAlert, SlidersHorizontal, Snowflake, Trash2, TrendingUp, Wallet, X, Zap } from 'lucide-react'
+import { Banknote, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, History, Layers3, ListChecks, PieChart, Plus, RefreshCw, Settings, ShieldAlert, SlidersHorizontal, Snowflake, Trash2, TrendingUp, Wallet, X, Zap } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import { api, type PaperCompareRow, type PaperFill, type PaperHolding, type PaperOrder, type PaperRound } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
@@ -27,6 +27,8 @@ import { cnDateTimeFromUtc, fmtPct, priceColorClass } from '@/lib/format'
 import { boardTag } from '@/components/stock-table/primitives'
 import { PageHeader } from '@/components/PageHeader'
 import { Modal } from '@/components/Modal'
+import { toast } from '@/components/Toast'
+import { GroupBatchModal } from './GroupBatchModal'
 import { StrategyExecutionPanel } from './StrategyExecutionPanel'
 import { executionApi, executionListKey } from './executionClient'
 import { fillPoint, orderPoint, PaperExecutionLine, PaperStockButton, roundPoints, tradeReasonText } from './tradeDetails'
@@ -1505,7 +1507,7 @@ function SortTh({ label, sortKey, sort, onSort, align = 'left', title }: {
 }
 
 function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
-  const [createOpen, setCreateOpen] = useState(false)
+  const [createMode, setCreateMode] = useState<'group' | 'legacy' | null>(null)
   const [baseOpen, setBaseOpen] = useState(false)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<PaperCompareRow | null>(null)
@@ -1562,11 +1564,21 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
         title="模拟盘"
         subtitle="多账户并行对比 — 同本金 · 同费率 · 点表头排序, 点行展开完整账户操作"
         right={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => setCreateOpen(true)}
+              type="button"
+              onClick={() => setCreateMode('group')}
               className="flex items-center gap-1 rounded-btn bg-accent px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:bg-accent/90"
-              title="同本金同费率批量创建一批账户, 各绑一条策略/监控规则跟单, 保证对比口径一致"
+              title="为策略组内各个可跟单策略创建独立模拟账户"
+            >
+              <Layers3 className="h-3 w-3" />
+              按策略组建户
+            </button>
+            <button
+              type="button"
+              onClick={() => setCreateMode('legacy')}
+              className="flex items-center gap-1 rounded-btn border border-border px-2 py-1 text-[11px] text-muted transition-colors hover:border-accent/40 hover:text-accent"
+              title="手动选择策略或监控规则创建旧事件跟单账户"
             >
               <Plus className="h-3 w-3" />
               批量创建账户
@@ -1610,16 +1622,15 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
             <GitCompare className="mx-auto h-8 w-8 text-muted/50" />
             <div className="mt-3 text-sm font-medium">还没有对比账户</div>
             <div className="mt-1.5 text-xs leading-relaxed text-muted">
-              同本金、同费率批量创建一批账户, 各绑一个策略或监控规则,
-              信号自动跟单 — 同口径的并行对比才有参考意义。
+              选择策略组，为组内可跟单的策略分别创建同本金、同费率的模拟账户。
             </div>
             <div className="mt-4 flex justify-center gap-2">
               <button
-                onClick={() => setCreateOpen(true)}
+                onClick={() => setCreateMode('group')}
                 className="flex items-center gap-1 rounded-btn bg-accent px-3 py-1.5 text-xs font-medium text-white transition-opacity hover:bg-accent/90"
               >
-                <Plus className="h-3.5 w-3.5" />
-                批量创建账户
+                <Layers3 className="h-3.5 w-3.5" />
+                按策略组建户
               </button>
               <button
                 onClick={onCreateSingle}
@@ -1797,7 +1808,17 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
           </div>
         )}
       </div>
-      {createOpen && <BatchCreateModal onClose={() => setCreateOpen(false)} onCreated={() => setCreateOpen(false)} />}
+      {createMode === 'legacy' && <BatchCreateModal onClose={() => setCreateMode(null)} onCreated={() => setCreateMode(null)} />}
+      {createMode === 'group' && <GroupBatchModal
+        defaults={loadNewAccountDefaults()}
+        onClose={() => setCreateMode(null)}
+        onCreated={count => {
+          setCreateMode(null)
+          void qc.invalidateQueries({ queryKey: QK.paperAll })
+          void qc.invalidateQueries({ queryKey: executionListKey })
+          if (count > 0) toast(`已创建 ${count} 个策略模拟账户`, 'success')
+        }}
+      />}
       {baseOpen && <BaseDefaultsModal onClose={() => setBaseOpen(false)} />}
       {deleting && (
         <DeleteAccountModal

@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import threading
+from contextlib import suppress
 from datetime import date, datetime, time
 from pathlib import Path
 
@@ -119,6 +120,243 @@ class ExecutionService:
             return make_snapshot(
                 self.data_dir, self.engine, source, paper.get_account(self.data_dir, account)
             )
+
+    def _group_snapshot(self) -> dict:
+        """Read the authoritative strategy library without consulting global settings."""
+        from app.services.strategy_pool import validate_snapshot
+
+        path = self.data_dir / "user_data" / "strategy_pool.json"
+        if not path.is_file():
+            raise ValueError("策略库分组不存在")
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return validate_snapshot(raw)
+        except (OSError, json.JSONDecodeError, TypeError) as exc:
+            raise ValueError("策略库分组数据无法读取") from exc
+
+    @staticmethod
+    def _group_account_id(group_id: str, strategy_id: str, name_prefix: str) -> str:
+        identity = f"{group_id}\0{strategy_id}\0{name_prefix}".encode()
+        return "grp_" + hashlib.sha256(identity).hexdigest()[:24]
+
+    def _group_plan(self, options: dict) -> tuple[dict, list[dict]]:
+        """Build the public preview and the account plans eligible for confirmation."""
+        library = self._group_snapshot()
+        group_id = options["group_id"]
+        group = next((item for item in library["groups"] if item["id"] == group_id), None)
+        if group is None:
+            raise ValueError("策略分组不存在")
+        members = [
+            (strategy_id, meta)
+            for strategy_id, meta in library["meta"].items()
+            if meta.get("group") == group_id
+        ]
+        # Account names are readable; account IDs include the prefix in a bounded hash.
+        name_prefix = (options.get("name_prefix") or group["name"]).strip()
+        if not name_prefix:
+            raise ValueError("账户名前缀不能为空")
+        if len(name_prefix) > 48:
+            raise ValueError("账户名前缀过长")
+        pseudo_account = {
+            "initial_cash": options["initial_cash"],
+            "commission_pct": options.get("commission_pct", paper.DEFAULT_COMMISSION_PCT),
+            "stamp_tax_pct": options.get("stamp_tax_pct", paper.DEFAULT_STAMP_TAX_PCT),
+            "slippage_bps": options.get("slippage_bps", paper.DEFAULT_SLIPPAGE_BPS),
+        }
+        source_defaults = {
+            "execution_mode": options.get("execution_mode", "close"),
+        }
+        if options.get("max_positions") is not None:
+            source_defaults["max_positions"] = options["max_positions"]
+        if source_defaults["execution_mode"] == "intraday":
+            source_defaults.update(
+                max_positions=options.get("max_positions", 5),
+                entry_pct_equity=options.get("entry_pct_equity", 50),
+                cooldown_days=options.get("cooldown_days", 5),
+            )
+        rows: list[dict] = []
+        plans: list[dict] = []
+        revision_rows: list[dict] = []
+        for strategy_id, meta in sorted(members):
+            account_id = self._group_account_id(group_id, strategy_id, name_prefix)
+            strategy_name = strategy_id
+            with suppress(ValueError):
+                strategy_name = str(self.engine.get(strategy_id).meta.get("name") or strategy_id)
+            account_name = f"{name_prefix} - {strategy_name}"
+            row = {
+                "strategy_id": strategy_id,
+                "name": strategy_name,
+                "account_name": account_name,
+            }
+            snapshot_result = None
+            failure = None
+            if meta.get("archived"):
+                failure = "策略已归档，不能批量创建账户"
+            else:
+                source = {"strategy_id": strategy_id, **source_defaults}
+                try:
+                    snapshot_result = make_snapshot(
+                        self.data_dir, self.engine, source, pseudo_account
+                    )
+                except ValueError as exc:
+                    failure = str(exc) or "策略暂不支持快照跟单"
+                except (OSError, TypeError, KeyError):
+                    failure = "策略或依赖数据不可用，暂不能创建跟单账户"
+            if failure is not None:
+                row.update(status="unsupported", reason=failure)
+                revision_rows.append(
+                    {"strategy_id": strategy_id, "status": "unsupported", "reason": failure}
+                )
+            else:
+                account_dir = paper.accounts_base(self.data_dir) / account_id
+                binding_file = self._path(account_id)
+                if (
+                    account_dir.exists()
+                    or account_dir.is_symlink()
+                    or binding_file.exists()
+                    or binding_file.is_symlink()
+                ):
+                    row.update(
+                        status="existing", reason="目标账户或跟单记录已存在，为避免占用而跳过"
+                    )
+                    revision_rows.append(
+                        {"strategy_id": strategy_id, "status": "existing", "account_id": account_id}
+                    )
+                else:
+                    row["status"] = "ready"
+                    plan = {
+                        "strategy_id": strategy_id,
+                        "strategy_name": strategy_name,
+                        "account": account_id,
+                        "account_name": account_name,
+                        "source": source,
+                        "revision": snapshot_result["revision"],
+                        "fees": pseudo_account,
+                    }
+                    plans.append(plan)
+                    revision_rows.append(
+                        {
+                            "strategy_id": strategy_id,
+                            "status": "ready",
+                            "account_id": account_id,
+                            "snapshot_revision": snapshot_result["revision"],
+                        }
+                    )
+            rows.append(row)
+        revision = digest(
+            {
+                "group_id": group_id,
+                "group_name": group["name"],
+                "options": {
+                    **options,
+                    "name_prefix": name_prefix,
+                    "commission_pct": pseudo_account["commission_pct"],
+                    "stamp_tax_pct": pseudo_account["stamp_tax_pct"],
+                    "slippage_bps": pseudo_account["slippage_bps"],
+                },
+                "rows": revision_rows,
+            }
+        )
+        return {
+            "group_id": group_id,
+            "group_name": group["name"],
+            "revision": revision,
+            "rows": rows,
+        }, plans
+
+    def preview_group(self, options: dict) -> dict:
+        with self.lock:
+            preview, _plans = self._group_plan(options)
+            return preview
+
+    def create_group(self, options: dict, revision: str) -> dict:
+        with self.lock, paper.PAPER_LOCK:
+            preview, plans = self._group_plan(options)
+            if revision != preview["revision"]:
+                raise ValueError("策略分组、策略参数或账户状态已变化，请重新预览")
+            created: list[dict] = []
+            try:
+                for plan in plans:
+                    # Never adopt an account that appeared after preview, even if the
+                    # deterministic ID happens to match this batch's target.
+                    account_dir = paper.accounts_base(self.data_dir) / plan["account"]
+                    binding_file = self._path(plan["account"])
+                    if (
+                        account_dir.exists()
+                        or account_dir.is_symlink()
+                        or binding_file.exists()
+                        or binding_file.is_symlink()
+                    ):
+                        raise ValueError("目标账户已存在，请重新预览并核对账户列表")
+                    # Track the path before writing: create_account can fail after mkdir.
+                    created.append(plan)
+                    fee = plan["fees"]
+                    account = paper.create_account(
+                        self.data_dir,
+                        fee["initial_cash"],
+                        account_id=plan["account"],
+                        name=plan["account_name"],
+                        commission_pct=fee["commission_pct"],
+                        stamp_tax_pct=fee["stamp_tax_pct"],
+                        slippage_bps=fee["slippage_bps"],
+                    )
+                    if account.get("id") != plan["account"]:
+                        raise ValueError("目标账户已被其他操作占用，请重新预览")
+                    bound = self.bind(plan["account"], plan["source"], plan["revision"])
+                    if (
+                        not bound
+                        or bound.get("snapshot", {}).get("strategy_id") != plan["strategy_id"]
+                    ):
+                        raise ValueError("策略账户绑定未完成")
+            except Exception:
+                self._rollback_group_accounts(created)
+                raise
+            return {
+                "created": [
+                    {
+                        "account": plan["account"],
+                        "name": plan["account_name"],
+                        "strategy_id": plan["strategy_id"],
+                    }
+                    for plan in created
+                ]
+            }
+
+    def _rollback_group_accounts(self, created: list[dict]) -> None:
+        base = paper.accounts_base(self.data_dir).resolve()
+        for plan in reversed(created):
+            account = paper.validate_account_id(plan["account"])
+            account_dir = base / account
+            if account_dir.is_symlink():
+                logger.error("refusing to roll back symlinked batch account %s", account)
+                continue
+            resolved = account_dir.resolve()
+            if not resolved.is_relative_to(base) or resolved != account_dir:
+                logger.error("refusing to roll back account outside paper account root")
+                continue
+            try:
+                binding_file = self._path(account)
+                binding_file.unlink(missing_ok=True)
+                binding_file.with_suffix(".json.tmp").unlink(missing_ok=True)
+                account_file = resolved / "account.json"
+                if account_file.is_symlink():
+                    logger.error("refusing to roll back symlinked account data for %s", account)
+                elif account_file.is_file():
+                    _result, error = paper.delete_account(self.data_dir, account)
+                    if error:
+                        logger.error(
+                            "new batch account %s could not be rolled back: %s", account, error
+                        )
+                elif resolved.exists():
+                    # create_account may fail after mkdir but before writing account.json.
+                    account_file.with_suffix(".json.tmp").unlink(missing_ok=True)
+                    for name in ("orders", "nav", "auto_rules"):
+                        empty_dir = resolved / name
+                        if empty_dir.is_dir() and not empty_dir.is_symlink():
+                            empty_dir.rmdir()
+                    resolved.rmdir()
+            except OSError:
+                logger.exception("failed to roll back new batch account %s", account)
 
     def bind(
         self, account: str, source: dict, revision: str, *, disable_legacy=False, now=None

@@ -232,7 +232,7 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     max_positions = (
         source.get("max_positions")
         if execution_mode == "intraday"
-        else raw.get("max_positions", 10)
+        else raw.get("max_positions", source.get("max_positions", 10))
     )
     if execution_mode == "intraday" and max_positions is None:
         raise ValueError("盘中模式必须指定最大持仓数")
