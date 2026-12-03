@@ -299,35 +299,32 @@ export function Screener() {
     return tfFilter === '1m' ? isMinute : !isMinute
   }), [visiblePool, strategyMap, tfFilter])
 
-  // 分组横向 tab: [全部][未分组][各分组...], 按组过滤卡片 (与弹窗分组 chip 交互一致);
-  // 无分组时退化为平铺 (不渲染 tab 行)
+  // 分组在切换周期时保持可选，即使该组在新周期暂时没有卡片。
   const [poolGroupTab, setPoolGroupTab] = useState<string>(() => storage.screenerPoolGroupTab.get('all'))
-  const changePoolGroupTab = (tab: string) => {
-    setPoolGroupTab(tab)
-    storage.screenerPoolGroupTab.set(tab)
-  }
   const poolGroupTabs = useMemo(() => {
     if (groups.length === 0) return null
     const groupIdSet = new Set(groups.map(g => g.id))
     const tabs = groups
-      .map(g => ({ key: g.id, name: g.name, ids: displayPool.filter(id => metaMap.get(id)?.group === g.id) }))
+      .map(g => ({ key: g.id, name: g.name, ids: visiblePool.filter(id => metaMap.get(id)?.group === g.id) }))
       .filter(tab => tab.ids.length > 0)
-    const ungrouped = displayPool.filter(id => {
+    const ungrouped = visiblePool.filter(id => {
       const g = metaMap.get(id)?.group
       return !g || !groupIdSet.has(g)
     })
     if (ungrouped.length > 0) tabs.unshift({ key: 'none', name: '未分组', ids: ungrouped })
-    return tabs
-  }, [groups, displayPool, metaMap])
-  // tab 失效 (分组删除/当前无成员) 时回退全部
-  const activePoolTab = poolGroupTabs?.some(tab => tab.key === poolGroupTab) ? poolGroupTab : 'all'
-  const activePoolIds = poolGroupTabs
-    ? (activePoolTab === 'all' ? displayPool : poolGroupTabs.find(tab => tab.key === activePoolTab)!.ids)
-    : displayPool
+    const displayed = new Set(displayPool)
+    return tabs.map(tab => ({ ...tab, visibleIds: tab.ids.filter(id => displayed.has(id)) }))
+  }, [groups, visiblePool, displayPool, metaMap])
+  const activePoolGroup = poolGroupTabs?.find(tab => tab.key === poolGroupTab)
+  const activePoolTab = activePoolGroup?.key ?? 'all'
+  const activePoolIds = activePoolGroup?.visibleIds ?? displayPool
 
-  // 汇总按完整策略库计算，策略卡片仍按用户的池和分组展示。
-  const resultStrategies = useMemo(() => selectableStrategies(strategyPresets)
-    .filter(s => !metaMap.get(s.id)?.archived), [strategyPresets, metaMap])
+  // 默认汇总完整策略库，选组后汇总该组策略池成员。结果仍共用日期与周期缓存。
+  const resultStrategies = useMemo(() => {
+    const groupIds = activePoolGroup ? new Set(activePoolGroup.ids) : null
+    return selectableStrategies(strategyPresets)
+      .filter(s => !metaMap.get(s.id)?.archived && (!groupIds || groupIds.has(s.id)))
+  }, [strategyPresets, metaMap, activePoolGroup])
   const dailyResultIds = useMemo(
     () => resultStrategies.filter(s => !s.timeframes?.includes('1m')).map(s => s.id),
     [resultStrategies],
@@ -339,6 +336,7 @@ export function Screener() {
   const resultStrategyIds = useMemo(() => new Set(
     tfFilter === '1d' ? dailyResultIds : tfFilter === '1m' ? minuteResultIds : [...dailyResultIds, ...minuteResultIds],
   ), [dailyResultIds, minuteResultIds, tfFilter])
+  const emptyGroupPeriod = showAll && !!activePoolGroup && resultStrategyIds.size === 0
 
   // 策略列表加载后,自动清除池中失效的自定义策略(如本地开发残留的、
   // 当前后端已不存在的策略 ID),避免"策略池"对话框持续显示失效项。
@@ -459,7 +457,7 @@ export function Screener() {
     () => dailyResultIds.filter(id => summaryQuery.data?.results[id]?.as_of !== asOf),
     [dailyResultIds, summaryQuery.data, asOf],
   )
-  const cacheCoversLibrary = dailyResultIds.length > 0 && missingStrategyIds.length === 0
+  const cacheCoversSelection = dailyResultIds.length > 0 && missingStrategyIds.length === 0
 
   // 防止 reload / auto-run / StrictMode 叠出并发 run_all（后端 Numba 会崩溃）
   // 用 ref 同步门闩，避免同一渲染周期内 isPending 尚未更新导致重复触发
@@ -568,7 +566,8 @@ export function Screener() {
       return map
     }
     for (const [symbol, ids] of Object.entries(singleCachedQuery.data?.strategy_ids_by_symbol ?? {})) {
-      map.set(symbol, ids)
+      const matching = activePoolGroup ? ids.filter(id => resultStrategyIds.has(id)) : ids
+      if (matching.length) map.set(symbol, matching)
     }
     if (activeStrategy && result) {
       for (const row of result.rows) {
@@ -576,7 +575,7 @@ export function Screener() {
       }
     }
     return map
-  }, [showAll, effectiveResults, singleCachedQuery.data, activeStrategy, result])
+  }, [showAll, effectiveResults, singleCachedQuery.data, activeStrategy, result, activePoolGroup, resultStrategyIds])
 
   // "全部" 模式: 合并所有策略的去重个股
   const allRows = useMemo(() => {
@@ -769,8 +768,8 @@ export function Screener() {
     if (!asOf || strategyPresets.length === 0 || !summaryQuery.isSuccess || runAll.isPending || dailyResultIds.length === 0) return
     const runKey = `${asOf}|${dailyResultIds.join(',')}`
     if (runAllDateRef.current === runKey) return
-    // 已有全库结果时复用缓存。
-    if (cacheCoversLibrary) {
+    // 已有当前范围结果时复用缓存。
+    if (cacheCoversSelection) {
       runAllDateRef.current = runKey
       return
     }
@@ -778,7 +777,7 @@ export function Screener() {
     if (!screenerAutoRun) return
     runAllDateRef.current = runKey
     requestRunAll({ date: asOf, strategyIds: missingStrategyIds, ensure: true })
-  }, [documentVisible, asOf, strategyPresets.length, summaryQuery.isSuccess, dailyResultIds, cacheCoversLibrary, missingStrategyIds, screenerAutoRun, assetType, tfFilter, runAll.isPending, runAllMinute.isPending, pendingRun, requestRunAll])
+  }, [documentVisible, asOf, strategyPresets.length, summaryQuery.isSuccess, dailyResultIds, cacheCoversSelection, missingStrategyIds, screenerAutoRun, assetType, tfFilter, runAll.isPending, runAllMinute.isPending, pendingRun, requestRunAll])
 
   // 分钟策略按汇总日期单独派发，避免覆盖正在轮询的日线任务。
   useEffect(() => {
@@ -829,6 +828,20 @@ export function Screener() {
     run.mutate({ id: s.id, date: asOf, timeframe: tf, ensure: true })
   }
 
+  const showSummary = () => {
+    run.reset()
+    setActiveStrategy(null)
+    setResult(null)
+    setFilter(defaultFilter)
+  }
+
+  const changePoolGroupTab = (tab: string) => {
+    if (poolGroupTab === tab && activeStrategy === null) return
+    setPoolGroupTab(tab)
+    storage.screenerPoolGroupTab.set(tab)
+    showSummary()
+  }
+
   // 日期变化交给统一 effect 计算一次，避免这里与 effect 重复请求。
   const handleDateChange = (newDate: string) => {
     setAsOf(newDate)
@@ -873,7 +886,7 @@ export function Screener() {
     },
   })
 
-  // 重新运行策略：重载策略文件 + 重跑全部策略，刷新符合条件的个股
+  // 重载策略文件后重跑当前汇总范围内的策略。
   const reloadStrategies = useMutation({
     mutationFn: api.strategyReload,
     onSuccess: () => {
@@ -1030,11 +1043,10 @@ export function Screener() {
                 </button>
               ))}
             </div>
-            {/* 重新运行策略：重载策略文件并重跑全部策略，更新命中个股 */}
             <button
               onClick={() => reloadStrategies.mutate()}
               disabled={reloadStrategies.isPending || runAll.isPending || runAllMinute.isPending || !!pendingRun}
-              title="重新加载策略并运行全部策略，刷新当前符合条件的个股"
+              title={activePoolGroup ? '重新加载并运行当前组内策略' : '重新加载策略并运行全部策略，刷新当前符合条件的个股'}
               className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-btn
                 border border-border bg-surface text-xs font-medium text-muted
                 hover:text-accent hover:border-accent/50 transition-colors cursor-pointer
@@ -1051,25 +1063,19 @@ export function Screener() {
                 max={maxDate}
               />
             )}
-            {/* 单个策略结果可以返回全库汇总 */}
             {assetType === 'stock' && (
               <button
                 type="button"
-                onClick={() => {
-                  if (showAll) return
-                  run.reset()
-                  setActiveStrategy(null)
-                  setFilter(defaultFilter)
-                }}
+                onClick={() => { if (!showAll) showSummary() }}
                 aria-pressed={showAll}
-                title="显示全部策略个股"
+                title={activePoolGroup ? '显示当前策略组选股结果' : '显示全部策略个股'}
                 className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-btn border text-xs transition-colors cursor-pointer
                   ${showAll
                     ? 'border-accent/50 bg-accent/10 text-accent'
                     : 'border-border bg-surface text-muted hover:text-secondary hover:border-accent/40'
                   }`}
               >
-                <Network className="h-3.5 w-3.5" />全部结果
+                <Network className="h-3.5 w-3.5" />{activePoolGroup ? '本组结果' : '全部结果'}
               </button>
             )}
             {/* 卡片尺寸切换 */}
@@ -1206,7 +1212,7 @@ export function Screener() {
               {poolGroupTabs.map(tab => (
                 <button key={tab.key} type="button" role="tab" aria-selected={activePoolTab === tab.key} onClick={() => changePoolGroupTab(tab.key)}
                   className={cn('rounded-btn px-2.5 py-1 text-[11px] transition-colors', activePoolTab === tab.key ? 'bg-accent/10 font-medium text-accent' : 'text-secondary hover:bg-elevated hover:text-foreground')}>
-                  {tab.name}<span className="ml-1 tabular-nums text-muted">{tab.ids.length}</span>
+                  {tab.name}<span className="ml-1 tabular-nums text-muted">{tab.visibleIds.length}</span>
                 </button>
               ))}
             </div>
@@ -1228,7 +1234,7 @@ export function Screener() {
 
           {(showAll ? !!asOf : !!result) && (
             <motion.div
-              key={showAll ? `all-${asOf}` : `${result!.as_of}-${result!.strategy}`}
+              key={showAll ? `${activePoolTab}-${asOf}` : `${result!.as_of}-${result!.strategy}`}
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
@@ -1239,6 +1245,7 @@ export function Screener() {
                   {!showAll && activeStrategy && (
                     <span className="text-secondary">{strategyIdToName[activeStrategy] ?? ''}</span>
                   )}
+                  {showAll && activePoolGroup && <span className="text-secondary">{activePoolGroup.name}</span>}
                   <TrendingUp className="h-4 w-4 text-accent" />
                   {showAll ? '选股结果汇总' : '命中'}
                   <span className="text-accent num">{displayRows.length} 只</span>
@@ -1367,12 +1374,13 @@ export function Screener() {
                 <EmptyState
                   icon={ScanSearch}
                   title={filterActive(filter) ? '筛选后无命中'
+                    : emptyGroupPeriod ? '当前策略组没有此周期的策略'
                     : showAll && fullCachedQuery.isError ? '暂时无法读取策略结果'
                     : showAll && (fullCachedQuery.isPending || runAll.isPending || runAllMinute.isPending || pendingRun) ? '正在汇总选股结果'
                     : showAll && completedResults === 0 ? '所选日期暂无结果' : '所选日期无命中'}
                   hint={filterActive(filter)
                     ? '当前筛选条件过严, 试试放宽或重置筛选。'
-                    : showAll && completedResults === 0 && !fullCachedQuery.isPending
+                    : showAll && !emptyGroupPeriod && completedResults === 0 && !fullCachedQuery.isPending
                       ? '可点上方「重载」运行策略。分钟策略需要所选交易日的分钟行情。'
                       : undefined}
                 />

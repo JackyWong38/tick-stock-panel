@@ -10,6 +10,8 @@ import { useQuoteStream } from '@/lib/useQuoteStream'
 
 const state = vi.hoisted(() => ({
   pool: ['minute', 'daily'],
+  groups: [] as { id: string; name: string }[],
+  memberships: {} as Record<string, string>,
   prune: vi.fn(),
   builderSaved: null as null | ((id: string, researchOnly?: boolean) => Promise<void>),
   prefs: { screener_auto_run: false },
@@ -19,7 +21,7 @@ vi.mock('@/lib/api', async importOriginal => {
   const original = await importOriginal<typeof import('@/lib/api')>()
   return { ...original, api: { ...original.api,
     screenerStrategies: vi.fn(), screenerCachedSummary: vi.fn(), screenerCachedResult: vi.fn(), screenerCached: vi.fn(),
-    screenerRunPreset: vi.fn(), screenerRunAll: vi.fn(),
+    screenerRunPreset: vi.fn(), screenerRunAll: vi.fn(), strategyReload: vi.fn(),
     watchlistList: vi.fn(async () => ({ symbols: [] })),
     monitorRulesList: vi.fn(async () => ({ rules: [] })),
     minuteRefreshStatus: vi.fn(async () => ({ enabled: false, running: false })),
@@ -34,9 +36,9 @@ vi.mock('@/lib/useSharedQueries', () => ({
 vi.mock('@/lib/useDataVersions', () => ({ useDataVersions: () => {} }))
 vi.mock('@/lib/useStrategyPool', () => ({ useStrategyPool: () => ({
   pool: state.pool,
-  groups: [],
+  groups: state.groups,
   groupNames: new Map(),
-  metaMap: new Map(state.pool.map(id => [id, { group: null, archived: false, archived_at: null, added_at: '2026-01-01T00:00:00' }])),
+  metaMap: new Map(state.pool.map(id => [id, { group: state.memberships[id] ?? null, archived: false, archived_at: null, added_at: '2026-01-01T00:00:00' }])),
   archivedIds: [],
   isLoading: false,
   isError: false,
@@ -102,6 +104,9 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.clearAllMocks()
   localStorage.clear()
+  state.pool = ['minute', 'daily']
+  state.groups = []
+  state.memberships = {}
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} })
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request in Screener test') }))
   host = document.createElement('div')
@@ -234,6 +239,80 @@ it('shows the whole library by default, deduplicates joint picks and keeps perio
   expect(api.screenerCached).toHaveBeenLastCalledWith(undefined, { asOf: day, timeframe: '1d' })
   expect(matches().get('000001.SZ')).toEqual(['daily', 'library'])
   expect(api.screenerRunAll).not.toHaveBeenCalled()
+})
+
+it('shows the selected strategy group’s union, scopes labels and keeps the group on period changes', async () => {
+  state.pool = ['minute', 'daily', 'other']
+  state.groups = [{ id: 'g1', name: 'claude领居大爷' }, { id: 'g2', name: '龙头战法' }]
+  state.memberships = { minute: 'g1', daily: 'g1', other: 'g2' }
+  const base = (await api.screenerStrategies(undefined, 'all')).presets
+  vi.mocked(api.screenerStrategies).mockResolvedValue({
+    presets: [...base,
+      { ...base[1], id: 'other', name: '另一组日线' },
+      { ...base[1], id: 'library', name: '库内策略' },
+    ],
+  } as Awaited<ReturnType<typeof api.screenerStrategies>>)
+  vi.mocked(api.screenerCached).mockResolvedValue({
+    as_of: day,
+    results: {
+      daily: { as_of: day, total: 2, rows: [{ symbol: '000001.SZ' }, { symbol: '600519.SH' }] },
+      minute: { as_of: day, total: 1, rows: [{ symbol: '000001.SZ' }] },
+      other: { as_of: day, total: 2, rows: [{ symbol: '000001.SZ' }, { symbol: '600000.SH' }] },
+      library: { as_of: day, total: 1, rows: [{ symbol: '600100.SH' }] },
+    },
+    today_ever_matched: null, today_ever_rows: null, updated_at: null,
+  })
+  vi.mocked(api.screenerCachedResult).mockImplementation(async () => ({
+    result: { as_of: day, strategy: 'daily', total: 1, rows: [{ symbol: '000001.SZ', score: 1 }], elapsed_ms: 0 },
+    strategy_ids_by_symbol: { '000001.SZ': ['daily', 'minute', 'other'] }, today_ever_rows: null, updated_at: null,
+  }))
+  vi.mocked(api.strategyReload).mockResolvedValue({ ok: true, count: 4 })
+  vi.mocked(api.screenerRunAll).mockResolvedValue({ as_of: day, results: {} })
+  const output = () => host.querySelector('output')?.textContent ?? ''
+  const matches = () => new Map(JSON.parse(host.querySelector('output')!.dataset.matches!))
+  const tab = (name: string) => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+    .find(el => el.textContent?.startsWith(name))!
+  const clickTab = async (name: string) => {
+    await act(async () => tab(name).click())
+    await tick()
+  }
+
+  await render()
+  expect(output()).toContain('600100.SH')
+  await clickTab('claude领居大爷')
+  expect(host.querySelector('h2')?.textContent).toContain('claude领居大爷')
+  expect(host.textContent).toContain('2/2 个策略已有结果')
+  expect(host.textContent).toContain('多策略命中 1 只')
+  expect(output()).toContain('600519.SH')
+  expect(output()).not.toContain('600100.SH')
+  expect(output()).not.toContain('600000.SH')
+  expect(matches().get('000001.SZ')).toEqual(['daily', 'minute'])
+
+  await clickCard('日线策略')
+  expect(matches().get('000001.SZ')).toEqual(['daily', 'minute'])
+  await clickCard('本组结果')
+  expect(output()).toContain('600519.SH')
+
+  await clickCard('重载')
+  expect(api.screenerRunAll).toHaveBeenNthCalledWith(1, day, ['daily'], 'stock', '1d', false)
+  expect(api.screenerRunAll).toHaveBeenNthCalledWith(2, day, ['minute'], 'stock', '1m', false, true)
+
+  await clickCard('日线策略')
+  await clickTab('龙头战法')
+  expect(output()).toContain('600000.SH')
+  expect(output()).not.toContain('600519.SH')
+  expect(matches().get('000001.SZ')).toEqual(['other'])
+  expect(host.textContent).not.toContain('多策略命中')
+
+  const minuteButton = [...host.querySelectorAll('button')].find(el => el.textContent === '分钟')!
+  await act(async () => minuteButton.click())
+  await tick()
+  expect(tab('龙头战法').getAttribute('aria-selected')).toBe('true')
+  expect(host.textContent).toContain('当前策略组没有此周期的策略')
+  expect(output()).toBe('')
+  await clickTab('全部')
+  expect(output()).toContain('000001.SZ')
+  expect(matches().get('000001.SZ')).toEqual(['minute'])
 })
 
 it.each(['single', 'all'] as const)('refreshes %s strategy prices on ordinary quote events', async (view) => {
