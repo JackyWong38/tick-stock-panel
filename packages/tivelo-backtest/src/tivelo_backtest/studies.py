@@ -27,6 +27,7 @@ from tivelo_contracts.execution import RunLock
 
 from .archives import (
     MAX_MANIFEST_BYTES,
+    _archive_path,
     _cancel,
     _durable_mkdir,
     _publish,
@@ -365,8 +366,8 @@ def _evaluate_prepared(
     _expected_archive_id=None,
 ):
     request = plan.request
-    requested = Path(destination).expanduser().absolute()
-    target = requested.parent.resolve() / requested.name
+    requested = _archive_path(destination)
+    target = _archive_path(requested.parent.resolve() / requested.name)
     from .study_archives import inspect_study, read_study
 
     if target.exists() or target.is_symlink():

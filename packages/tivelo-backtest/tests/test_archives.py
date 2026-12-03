@@ -2,6 +2,7 @@ import errno
 import hashlib
 import os
 import stat
+import tempfile
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -15,6 +16,7 @@ from tivelo_contracts.errors import ErrorCode, TiveloError
 from tivelo_contracts.execution import RunLock, RunLockContents
 
 from tivelo_backtest.archives import (
+    _archive_path,
     publish_result,
     publish_run,
     read_result,
@@ -76,6 +78,17 @@ def test_archive_preserves_definitions_and_exact_result_without_original_source(
     assert {order.order_type for order in actual_result.orders} == {"market"}
 
 
+def test_result_archive_round_trips_nested_paths_beyond_legacy_windows_limit(tmp_path):
+    lock, definitions, result = inputs(tmp_path)
+    with tempfile.TemporaryDirectory(dir=_archive_path(tmp_path)) as scratch:
+        output = tmp_path / Path(scratch).name / ("x" * 75) / ("y" * 75) / "trial"
+        definition = output / "definitions" / definitions.root.sha256 / "definition.json"
+        assert len(str(definition)) > 260
+        manifest = publish_result(lock, definitions, result, output)
+        assert read_result_inputs(output) == (manifest, lock, definitions)
+        assert canonical_bytes(read_result(output)[1]) == canonical_bytes(result)
+
+
 def test_result_archive_accepts_different_path_and_handle_ctime(tmp_path, monkeypatch):
     lock, definitions, result = inputs(tmp_path)
     output = tmp_path / "result"
@@ -84,7 +97,7 @@ def test_result_archive_accepts_different_path_and_handle_ctime(tmp_path, monkey
 
     def stat_with_creation_time(path, *args, **kwargs):
         info = original_stat(path, *args, **kwargs)
-        if path != output / "orders.parquet":
+        if path != _archive_path(output / "orders.parquet"):
             return info
         # Windows Python 3.12 can return creation time for stat(path)
         # and metadata change time for fstat(fd).

@@ -8,7 +8,7 @@ from test_daily import Rules, bar, case, opening
 from tivelo_contracts.base import canonical_bytes
 from tivelo_contracts.errors import ErrorCode, TiveloError
 
-from tivelo_backtest.archives import read_result
+from tivelo_backtest.archives import _archive_path, read_result
 from tivelo_backtest.studies import evaluate_study, prepare_study, select_winner, trial_lock
 from tivelo_backtest.study_archives import read_study
 from tivelo_backtest.study_models import (
@@ -515,7 +515,7 @@ def test_study_commit_boundary_preserves_success_only_after_marker(
     destination = tmp_path / "study"
 
     def link(source, target, *args, **kwargs):
-        if target == destination / "manifest.json":
+        if target == _archive_path(destination / "manifest.json"):
             if after_commit:
                 original(source, target, *args, **kwargs)
             raise KeyboardInterrupt()
