@@ -102,6 +102,9 @@ export const QK = {
   extSeries:           (colsKey: string, date?: string | null, symbolsKey?: string) => ['ext-series', colsKey, date ?? '', symbolsKey ?? ''] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
+  strategyObservationStrategies: ['strategy-observation', 'strategies'] as const,
+  strategyObservationScan: (asOf?: string | null, strategyId?: string | null) =>
+    ['strategy-observation', 'scan', asOf ?? '', strategyId ?? 'all'] as const,
 
   // Backtest
   backtestStatus:       ['backtest-status'] as const,

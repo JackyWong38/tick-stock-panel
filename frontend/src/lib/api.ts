@@ -1068,6 +1068,30 @@ export interface StrategyDetail {
 
 export type ScoringDirection = 'high' | 'low'
 
+export interface StrategyObservationStrategy {
+  strategy_id: string
+  name: string
+}
+
+export interface StrategyObservationRow {
+  symbol: string
+  name: string
+  strategy_id: string
+  strategy_name: string
+  condition: string
+  actual: number
+  threshold: number
+  unit: 'percent' | 'price' | 'ratio'
+  comparison: 'gte' | 'gt' | 'lte'
+  close?: number | null
+}
+
+export interface StrategyObservationScan {
+  as_of: string
+  strategies: { strategy_id: string; name: string; count: number; issue?: string | null }[]
+  rows: StrategyObservationRow[]
+}
+
 // ===== Strategy Pool v2 (池成员 + 策略库分组/归档) =====
 
 export interface StrategyPoolGroup {
@@ -5386,6 +5410,16 @@ export const api = {
   /** 删除分组定义; 组内策略保留转未分组 */
   strategyPoolDeleteGroup: (groupId: string) =>
     request<StrategyPoolSnapshot>(`/api/strategy-pool/groups/${encodeURIComponent(groupId)}`, { method: 'DELETE' }),
+
+  // ===== Strategy Observation (策略条件观察) =====
+  strategyObservationStrategies: () =>
+    request<{ strategies: StrategyObservationStrategy[] }>('/api/custom/strategy-observation/strategies'),
+  strategyObservationScan: (asOf: string | null, strategyId?: string | null) =>
+    request<StrategyObservationScan>('/api/custom/strategy-observation/scan', {
+      method: 'POST',
+      timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
+      body: JSON.stringify({ as_of: asOf, strategy_id: strategyId ?? null }),
+    }),
 
   // ===== Custom Signals (自定义信号) =====
   customSignalsList: () =>

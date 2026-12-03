@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
-import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal } from 'lucide-react'
+import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal, Eye } from 'lucide-react'
 import { api, genRuleId, type ScreenerStrategy, type ScreenerResult } from '@/lib/api'
 import { useMinuteBatchQuery } from '@/lib/useMinuteBatchQuery'
 import { fetchDailyBatchChunked } from '@/lib/klineBatchChunked'
@@ -32,6 +32,7 @@ import { StrategyPoolDialog } from '@/components/screener/StrategyPoolDialog'
 import { cn } from '@/lib/cn'
 import { StrategyBuilderDialog } from '@/components/screener/StrategyBuilderDialog'
 import { StrategyStoreDialog } from '@/components/screener/StrategyStoreDialog'
+import { StrategyObservationDialog } from '@/components/screener/StrategyObservationDialog'
 import { CompositeStrategyDialog } from '@/components/screener/CompositeStrategyDialog'
 import { ListColumnCustomizer } from '@/components/ListColumnCustomizer'
 import { useTableSort } from '@/components/stock-table/useTableSort'
@@ -73,6 +74,7 @@ export function Screener() {
   const [showStore, setShowStore] = useState(false)
   const [showDefaultParams, setShowDefaultParams] = useState(false)
   const [showComposite, setShowComposite] = useState(false)
+  const [showStrategyObservation, setShowStrategyObservation] = useState(false)
   const strategyPool = useStrategyPool()
   const { pool, addToPool, removeFromPool, prune, metaMap, groups, handleStrategyDeleted } = strategyPool
   const [cardSize, setCardSize] = useState<CardSize>(loadCardSize)
@@ -1099,6 +1101,16 @@ export function Screener() {
                 {visiblePool.length}/{strategyPresets.length}
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => setShowStrategyObservation(true)}
+              className="inline-flex items-center gap-1.5 h-7 px-3 rounded-btn
+                border border-border bg-surface text-xs font-medium text-secondary
+                hover:text-accent hover:border-accent/50 transition-colors cursor-pointer"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              条件观察
+            </button>
             {/* 创建叠加策略 */}
             <button
               onClick={() => setShowComposite(true)}
@@ -1440,6 +1452,17 @@ export function Screener() {
           set: cols => storage.screenerResultColumnsBaseline.set(cols),
         }}
       />
+
+      {showStrategyObservation && (
+        <StrategyObservationDialog
+          onClose={() => setShowStrategyObservation(false)}
+          onPreview={(symbol, name) => {
+            setPreviewNavList([])
+            setPreviewSymbol(symbol)
+            setPreviewName(name)
+          }}
+        />
+      )}
 
       <StockPreviewDialog
         symbol={previewSymbol}
