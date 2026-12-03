@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
+
 from app.data_providers.base import ProviderRequestError
 from app.data_providers.custom import loader
 from app.market_time import CN_TZ
@@ -104,6 +105,31 @@ def test_failed_minute_request_is_not_treated_as_empty_data(status, body):
         provider = SinaPublicProvider(client)
         with pytest.raises(ProviderRequestError):
             provider.get_minute(["600519.SH"], None, None)
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_public_minute_retries_a_transport_disconnect_once(recovers):
+    calls = 0
+
+    def handle(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1 or not recovers:
+            raise httpx.RemoteProtocolError("Server disconnected", request=request)
+        rows = [{
+            "day": "2026-11-27 15:00:00", "open": "9.59", "high": "9.59",
+            "low": "9.59", "close": "9.59", "volume": "1000",
+        }]
+        return httpx.Response(200, text=f"=({json.dumps(rows)});")
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        provider = SinaPublicProvider(client)
+        if recovers:
+            assert provider.get_minute(["600519.SH"], None, None).height == 1
+        else:
+            with pytest.raises(ProviderRequestError, match="RemoteProtocolError"):
+                provider.get_minute(["600519.SH"], None, None)
+    assert calls == 2
 
 
 def test_loader_declares_only_sampled_public_capabilities(monkeypatch):

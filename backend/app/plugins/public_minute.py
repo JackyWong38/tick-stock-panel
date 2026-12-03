@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import httpx
 import polars as pl
+
 from app.data_providers.base import ProviderRequestError
 from app.data_providers.minute_normalizer import CANONICAL_MINUTE_COLS
 from app.market_time import CN_TZ, cn_now
@@ -64,23 +65,26 @@ class PublicMinuteProvider:
         self._client.close()
 
     def _get(self, url: str, *, params: dict | None = None, referer: str) -> httpx.Response:
-        with self._request_lock:
-            delay = self._next_request - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-            self._next_request = time.monotonic() + 0.25
-        try:
-            response = self._client.get(url, params=params, headers={"Referer": referer})
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise ProviderRequestError(
-                f"{self.display_name} 请求失败（HTTP {exc.response.status_code}）"
-            ) from exc
-        except httpx.RequestError as exc:
-            raise ProviderRequestError(
-                f"{self.display_name} 连接失败（{type(exc).__name__}）"
-            ) from exc
-        return response
+        for can_retry in (True, False):
+            with self._request_lock:
+                delay = self._next_request - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                self._next_request = time.monotonic() + 0.25
+            try:
+                response = self._client.get(url, params=params, headers={"Referer": referer})
+                response.raise_for_status()
+                return response
+            except httpx.HTTPStatusError as exc:
+                raise ProviderRequestError(
+                    f"{self.display_name} 请求失败（HTTP {exc.response.status_code}）"
+                ) from exc
+            except httpx.RequestError as exc:
+                if can_retry and isinstance(exc, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)):
+                    continue
+                raise ProviderRequestError(
+                    f"{self.display_name} 连接失败（{type(exc).__name__}）"
+                ) from exc
 
     def _minute_rows(self, code: str) -> list[MinuteRow]:
         raise NotImplementedError

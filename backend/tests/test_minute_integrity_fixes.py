@@ -62,7 +62,7 @@ def test_service_write_holds_repo_write_lock(tmp_path, monkeypatch):
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), _write_lock=lock)
     svc = MinuteRefreshService(repo)
     monkeypatch.setattr(svc, "_resolve_custom", lambda: (None, "tickflow"))
-    monkeypatch.setattr(svc, "_select_mode", lambda: "increment")
+    monkeypatch.setattr(svc, "_select_mode", lambda _delay_minutes: "increment")
 
     df = _round_df()
     monkeypatch.setattr(
@@ -88,7 +88,7 @@ def test_service_records_minute_basis_state(tmp_path, monkeypatch):
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), _write_lock=lock)
     svc = MinuteRefreshService(repo)
     monkeypatch.setattr(svc, "_resolve_custom", lambda: (None, "tickflow"))
-    monkeypatch.setattr(svc, "_select_mode", lambda: "increment")
+    monkeypatch.setattr(svc, "_select_mode", lambda _delay_minutes: "increment")
     monkeypatch.setattr(
         kline_sync, "fetch_intraday_universe_increment", lambda: (_round_df(), 1)
     )

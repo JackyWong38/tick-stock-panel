@@ -21,6 +21,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import settings
+from app.data_providers.base import ProviderRequestError
 from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import cn_today
 from app.parquet import parquet_glob
@@ -688,15 +689,22 @@ def run_now(
             emit("sync_minute", 90 + int(3 * cur / tot),
                  f"分钟K 批次 {cur}/{tot}" + (f" [{seg_label}]" if seg_label else ""),
                  stage_pct=int(100 * cur / tot), skip_log=True)
-        written_minute = kline_sync.sync_and_persist_minute(
-            minute_symbols, repo, capset, days=minute_days,
-            on_chunk_done=_minute_chunk_progress,
-        )
-        minute_dir = repo.store.data_dir / "kline_minute"
-        minute_cover_days = len(list(minute_dir.glob("date=*"))) if minute_dir.exists() else 0
-        emit("sync_minute", 93, f"分钟K完成,覆盖 {minute_cover_days} 天")
-        logger.info("sync_minute: [%s ~ %s] done, %d days", minute_start, today, minute_cover_days)
-        _invalidate("minute")
+        try:
+            written_minute = kline_sync.sync_and_persist_minute(
+                minute_symbols, repo, capset, days=minute_days,
+                on_chunk_done=_minute_chunk_progress,
+            )
+        except ProviderRequestError as exc:
+            logger.warning("sync_minute provider failed: %s", exc)
+            emit("sync_minute", 93, f"分钟K同步失败：{exc}")
+            stage_errors.append(f"sync_minute: {exc}")
+        else:
+            minute_dir = repo.store.data_dir / "kline_minute"
+            minute_cover_days = len(list(minute_dir.glob("date=*"))) if minute_dir.exists() else 0
+            emit("sync_minute", 93, f"分钟K完成,覆盖 {minute_cover_days} 天")
+            logger.info("sync_minute: [%s ~ %s] done, %d days", minute_start, today, minute_cover_days)
+        finally:
+            _invalidate("minute")
     else:
         skipped.append("sync_minute")
         if minute_on:

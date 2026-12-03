@@ -11,12 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.data_providers.base import ProviderRequestError
 from app.jobs import daily_pipeline
 from app.services import data_integrity, preferences
 from app.tickflow.capabilities import CapabilitySet
 
 
-def _run_pipeline(tmp_path: Path, monkeypatch, minute_provider: str) -> tuple[dict, list[dict]]:
+def _run_pipeline(tmp_path: Path, monkeypatch, minute_provider: str, *,
+                  minute_error: Exception | None = None, on_progress=None) -> tuple[dict, list[dict]]:
     """跑 run_now 到分钟阶段, 返回 (result, sync_and_persist_minute 调用记录)。"""
     monkeypatch.setattr(daily_pipeline.settings, "data_dir", tmp_path)
     monkeypatch.setattr(preferences, "load", lambda: {
@@ -55,6 +57,8 @@ def _run_pipeline(tmp_path: Path, monkeypatch, minute_provider: str) -> tuple[di
 
     def fake_sync_minute(symbols, *args, **kwargs):
         calls.append({"symbols": symbols, **kwargs})
+        if minute_error is not None:
+            raise minute_error
         return 1
 
     monkeypatch.setattr(
@@ -64,7 +68,7 @@ def _run_pipeline(tmp_path: Path, monkeypatch, minute_provider: str) -> tuple[di
         store=SimpleNamespace(data_dir=tmp_path),
         latest_daily_date=lambda: date(2026, 9, 28),
     )
-    return daily_pipeline.run_now(repo, CapabilitySet(set())), calls
+    return daily_pipeline.run_now(repo, CapabilitySet(set()), on_progress=on_progress), calls
 
 
 @pytest.mark.parametrize("provider,expect_called", [
@@ -79,3 +83,15 @@ def test_minute_stage_gate_routes_by_provider(tmp_path, monkeypatch, provider, e
         assert "sync_minute" not in result["skipped_stages"]
     else:
         assert "sync_minute" in result["skipped_stages"]
+
+
+def test_minute_provider_failure_keeps_independent_close_stages_running(tmp_path, monkeypatch):
+    progress = []
+    with pytest.raises(daily_pipeline.PipelineStageError, match=r"sync_minute.*新浪财经连接中断"):
+        _run_pipeline(tmp_path, monkeypatch, "customsrc",
+                      minute_error=ProviderRequestError("新浪财经连接中断"),
+                      on_progress=lambda stage, _pct, message, **_: progress.append((stage, message)))
+
+    assert any(stage == "sync_minute" and "新浪财经连接中断" in message for stage, message in progress)
+    stages = [stage for stage, _ in progress]
+    assert stages.index("paper_settle") < stages.index("refresh_views") < stages.index("done")
