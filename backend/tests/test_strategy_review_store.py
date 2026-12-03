@@ -44,6 +44,85 @@ def test_run_retry_success_immutability_and_public_pick_projection(tmp_path):
     assert store.active_before(date(2026, 3, 6))[0]["revision"] == "rev-1"
 
 
+def test_default_pick_order_remains_signal_date_then_id_desc(tmp_path):
+    store = ReviewStore(tmp_path, date(2026, 1, 2))
+    first_day = date(2026, 3, 5)
+    second_day = date(2026, 3, 6)
+    store.save_run(
+        first_day,
+        "alpha",
+        "Alpha",
+        "rev-1",
+        [{"symbol": "FIRST"}, {"symbol": "SECOND"}],
+    )
+    store.save_run(second_day, "beta", "Beta", "rev-1", [{"symbol": "LATEST"}])
+
+    items = store.picks(None, None, None, 10, 0)["items"]
+
+    assert [(item["signal_date"], item["symbol"]) for item in items] == [
+        (second_day.isoformat(), "LATEST"),
+        (first_day.isoformat(), "SECOND"),
+        (first_day.isoformat(), "FIRST"),
+    ]
+
+
+def test_pick_sort_is_applied_before_pagination(tmp_path):
+    store = ReviewStore(tmp_path, date(2026, 1, 2))
+    store.save_run(
+        date(2026, 3, 5),
+        "alpha",
+        "Alpha",
+        "rev-1",
+        [
+            {"symbol": "600000.SH", "return_pct": 0.2},
+            {"symbol": "000001.SZ", "return_pct": -0.1},
+            {"symbol": "300001.SZ", "return_pct": 0.05},
+            {"symbol": "600001.SH", "return_pct": 0.4},
+            {"symbol": "000002.SZ", "return_pct": 0.0},
+        ],
+    )
+
+    page = store.picks(None, None, None, 2, 1, "return_pct", "asc")
+
+    assert page["total"] == 5
+    assert [item["symbol"] for item in page["items"]] == ["000002.SZ", "300001.SZ"]
+
+
+@pytest.mark.parametrize(
+    ("sort_dir", "expected_symbols"),
+    [
+        ("asc", ["600001.SH", "600000.SH", "000001.SZ"]),
+        ("desc", ["600000.SH", "600001.SH", "000001.SZ"]),
+    ],
+)
+def test_pick_sort_keeps_nulls_last_in_both_directions(tmp_path, sort_dir, expected_symbols):
+    store = ReviewStore(tmp_path, date(2026, 1, 2))
+    store.save_run(
+        date(2026, 3, 5),
+        "alpha",
+        "Alpha",
+        "rev-1",
+        [
+            {"symbol": "600000.SH", "return_pct": 0.1},
+            {"symbol": "000001.SZ"},
+            {"symbol": "600001.SH", "return_pct": -0.1},
+        ],
+    )
+
+    result = store.picks(None, None, None, 10, 0, "return_pct", sort_dir)
+
+    assert [item["symbol"] for item in result["items"]] == expected_symbols
+
+
+def test_pick_sort_rejects_unlisted_fields_and_directions(tmp_path):
+    store = ReviewStore(tmp_path, date(2026, 1, 2))
+
+    with pytest.raises(ValueError, match="sort field"):
+        store.picks(None, None, None, 10, 0, "payload_json")
+    with pytest.raises(ValueError, match="sort direction"):
+        store.picks(None, None, None, 10, 0, "signal_date", "sideways")
+
+
 def test_save_day_compares_cursor_and_commits_states_observations_atomically(tmp_path):
     store = ReviewStore(tmp_path, date(2026, 1, 2))
     store.save_run(

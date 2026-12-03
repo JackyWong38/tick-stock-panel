@@ -83,25 +83,25 @@ const observation: StrategyReviewObservation = {
   event: 'max_hold',
 }
 
-function setup() {
+function setup({ strategies = [strategy], total = 1 }: { strategies?: StrategyReviewStrategy[]; total?: number } = {}) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const host = document.createElement('div')
   document.body.append(host)
   const root = createRoot(host)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })
   const filters = { strategy_id: undefined, signal_date: undefined, status: undefined, limit: 50, offset: 0 }
-  client.setQueryData(QK.strategyReviewStrategies, { as_of: '2026-11-30', strategies: [strategy] })
-  client.setQueryData(QK.strategyReviewPicks(filters), { items: [pick], total: 1 })
+  client.setQueryData(QK.strategyReviewStrategies, { as_of: '2026-11-30', strategies })
+  client.setQueryData(QK.strategyReviewPicks(filters), { items: [pick], total })
   return {
     host,
     render: async () => act(async () => {
       root.render(<QueryClientProvider client={client}><StrategyReviewPage /></QueryClientProvider>)
       await new Promise(resolve => setTimeout(resolve, 20))
     }),
-    click: async (button: HTMLButtonElement) => act(async () => {
-      button.click()
-      await new Promise(resolve => setTimeout(resolve, 20))
-    }),
+    click: async (button: HTMLButtonElement) => {
+      await act(async () => button.click())
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+    },
     dispose: async () => {
       await act(async () => root.unmount())
       client.clear()
@@ -111,9 +111,58 @@ function setup() {
 }
 
 beforeEach(() => {
+  vi.clearAllMocks()
   vi.mocked(api.strategyReviewStrategies).mockResolvedValue({ as_of: '2026-11-30', strategies: [strategy] })
   vi.mocked(api.strategyReviewPicks).mockResolvedValue({ items: [pick], total: 1 })
   vi.mocked(api.strategyReviewObservations).mockResolvedValue({ items: [observation] })
+})
+
+it('sorts the strategy list numerically in both directions and keeps missing win rates last', async () => {
+  const lower = { ...strategy, strategy_id: 'low', name: '低位观察', win_rate: 0.1 }
+  const missing = { ...strategy, strategy_id: 'waiting', name: '等待结算', win_rate: null, last_run_date: null }
+  const ui = setup({ strategies: [lower, missing, strategy] })
+  try {
+    await ui.render()
+    const table = ui.host.querySelector<HTMLTableElement>('table[aria-labelledby="strategy-performance-title"]')!
+    const names = () => Array.from(table.querySelectorAll('tbody th button'), button => button.textContent?.trim())
+    const winRate = Array.from(table.querySelectorAll('thead button')).find(button => button.textContent === '胜率') as HTMLButtonElement
+    await ui.click(winRate)
+    expect(names()).toEqual(['日线突破', '低位观察', '等待结算'])
+    expect(winRate.closest('th')?.getAttribute('aria-sort')).toBe('descending')
+    await ui.click(winRate)
+    expect(names()).toEqual(['低位观察', '日线突破', '等待结算'])
+    expect(winRate.closest('th')?.getAttribute('aria-sort')).toBe('ascending')
+    await ui.click(table.querySelector<HTMLButtonElement>('tbody th button')!)
+    expect(api.strategyReviewPicks).toHaveBeenLastCalledWith(expect.objectContaining({ strategy_id: 'low', offset: 0 }))
+  } finally {
+    await ui.dispose()
+  }
+})
+
+it('runs daily sorting against all filtered records, resets pagination, and opens the sorted record', async () => {
+  const secondPagePick = { ...pick, id: 15, symbol: '000001.SZ', name: '平安银行', return_pct: 0.3 }
+  vi.mocked(api.strategyReviewPicks).mockImplementation(async filters => ({
+    items: filters?.offset || filters?.sort_by === 'return_pct' ? [secondPagePick] : [pick], total: 51,
+  }))
+  const ui = setup({ total: 51 })
+  try {
+    await ui.render()
+    const byText = (text: string) => Array.from(ui.host.querySelectorAll('button')).find(button => button.textContent?.trim() === text)!
+    await ui.click(byText('下一页'))
+    expect(api.strategyReviewPicks).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 50, sort_by: 'signal_date' }))
+    const header = byText('收益 / 价格')
+    await ui.click(header)
+    expect(api.strategyReviewPicks).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0, sort_by: 'return_pct', sort_dir: 'desc' }))
+    expect(header.closest('th')?.getAttribute('aria-sort')).toBe('descending')
+    expect(ui.host.textContent).toContain('第 1 / 2 页')
+    await ui.click(header)
+    expect(api.strategyReviewPicks).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0, sort_by: 'return_pct', sort_dir: 'asc' }))
+    const expand = ui.host.querySelector<HTMLButtonElement>('button[aria-label="查看 平安银行 的跟踪详情"]')!
+    await ui.click(expand)
+    expect(api.strategyReviewObservations).toHaveBeenLastCalledWith(secondPagePick.id)
+  } finally {
+    await ui.dispose()
+  }
 })
 
 afterEach(() => vi.unstubAllGlobals())

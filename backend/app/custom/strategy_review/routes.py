@@ -89,8 +89,28 @@ def build_router() -> APIRouter:
         status: Literal["pending", "observing", "closed", "unfilled"] | None = None,
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0, le=10_000_000),
+        sort_by: Literal[
+            "signal_date",
+            "strategy_name",
+            "stock",
+            "status",
+            "entry_date",
+            "return_pct",
+            "stop_price",
+            "target_price",
+            "hold_days",
+        ] = "signal_date",
+        sort_dir: Literal["asc", "desc"] = "desc",
     ) -> dict:
-        return get_service().store.picks(strategy_id, signal_date, status, limit, offset)
+        return get_service().store.picks(
+            strategy_id,
+            signal_date,
+            status,
+            limit,
+            offset,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
+        )
 
     @router.get("/picks/{pick_id}/observations")
     def observations(pick_id: int) -> dict:

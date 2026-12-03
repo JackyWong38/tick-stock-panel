@@ -29,6 +29,18 @@ _PUBLIC_FIELDS = (
     "stop_price",
     "target_price",
 )
+_PICK_SORT_EXPRESSIONS = {
+    "signal_date": "p.signal_date",
+    "strategy_name": "r.strategy_name",
+    "stock": "json_extract(p.payload_json, '$.symbol')",
+    "status": "p.status",
+    "entry_date": "json_extract(p.payload_json, '$.entry_date')",
+    "return_pct": "json_extract(p.payload_json, '$.return_pct')",
+    "stop_price": "json_extract(p.payload_json, '$.stop_price')",
+    "target_price": "json_extract(p.payload_json, '$.target_price')",
+    "hold_days": "json_extract(p.payload_json, '$.hold_days')",
+}
+_PICK_SORT_DIRECTIONS = {"asc": "ASC", "desc": "DESC"}
 
 
 def _day(value: date, field: str) -> str:
@@ -432,11 +444,19 @@ class ReviewStore:
         status: str | None,
         limit: int,
         offset: int,
+        sort_by: str = "signal_date",
+        sort_dir: str = "desc",
     ) -> dict:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("limit must be a non-negative integer")
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
+        sort_expression = _PICK_SORT_EXPRESSIONS.get(sort_by)
+        if sort_expression is None:
+            raise ValueError("unsupported pick sort field")
+        direction = _PICK_SORT_DIRECTIONS.get(sort_dir)
+        if direction is None:
+            raise ValueError("unsupported pick sort direction")
         clauses: list[str] = []
         params: list[str | int] = []
         if strategy_id is not None:
@@ -454,10 +474,17 @@ class ReviewStore:
             "FROM picks p JOIN runs r ON r.strategy_id = p.strategy_id "
             "AND r.run_date = p.signal_date"
         )
+        if sort_by == "signal_date" and sort_dir == "desc":
+            order_by = "p.signal_date DESC, p.id DESC"
+        else:
+            order_by = (
+                f"({sort_expression} IS NULL) ASC, {sort_expression} {direction}, "
+                "p.signal_date DESC, p.id DESC"
+            )
         with closing(self._connect()) as db:
             total = db.execute("SELECT COUNT(*) FROM picks p" + where, params).fetchone()[0]
             rows = db.execute(
-                query + where + " ORDER BY p.signal_date DESC, p.id DESC LIMIT ? OFFSET ?",
+                query + where + " ORDER BY " + order_by + " LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
         items = []

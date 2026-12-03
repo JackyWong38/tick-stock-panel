@@ -1,10 +1,10 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
-  Activity, AlertTriangle, CalendarDays, Check, ChevronDown, Clock3, Layers3,
-  RefreshCw, Target, TrendingUp,
+  Activity, AlertTriangle, ArrowDown, ArrowUp, CalendarDays, Check, ChevronDown,
+  ChevronsUpDown, Layers3, RefreshCw,
 } from 'lucide-react'
-import { api, type StrategyReviewObservation, type StrategyReviewPick, type StrategyReviewPickStatus, type StrategyReviewStrategy } from '@/lib/api'
+import { api, type StrategyReviewObservation, type StrategyReviewPick, type StrategyReviewPickSort, type StrategyReviewPickStatus, type StrategyReviewStrategy } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { cn } from '@/lib/cn'
 import { fmtPct, priceColorClass } from '@/lib/format'
@@ -14,6 +14,20 @@ import { ErrorState } from '@/components/ErrorState'
 import { openStockPreview } from '@/extensions/stockPreview'
 
 const PAGE_SIZE = 50
+type SortDirection = 'asc' | 'desc'
+type Sort<K> = { key: K; direction: SortDirection }
+const DEFAULT_PICK_SORT: Sort<StrategyReviewPickSort> = { key: 'signal_date', direction: 'desc' }
+const PICK_COLUMNS: { key: StrategyReviewPickSort; label: string; numeric?: boolean; first?: SortDirection }[] = [
+  { key: 'signal_date', label: '信号日' },
+  { key: 'strategy_name', label: '策略', first: 'asc' },
+  { key: 'stock', label: '标的代码', first: 'asc' },
+  { key: 'status', label: '状态', first: 'asc' },
+  { key: 'entry_date', label: '入场日' },
+  { key: 'return_pct', label: '收益 / 价格', numeric: true },
+  { key: 'stop_price', label: '止损价', numeric: true },
+  { key: 'target_price', label: '目标价', numeric: true },
+  { key: 'hold_days', label: '持有', numeric: true },
+]
 
 const STATUS_LABEL: Record<StrategyReviewPickStatus, string> = {
   pending: '待入场',
@@ -47,92 +61,105 @@ function fmtPrice(value: number | null | undefined) {
   return value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
 
-function StatCard({ label, value, caption, icon: Icon, valueClass }: {
+function SummaryMetric({ label, value, caption, valueClass }: {
   label: string
   value: string
   caption: string
-  icon: typeof Layers3
   valueClass?: string
 }) {
   return (
-    <div className="rounded-card border border-border bg-surface px-4 py-3">
-      <div className="flex items-center gap-2 text-[11px] text-muted">
-        <Icon className="h-3.5 w-3.5" />{label}
-      </div>
-      <div className={cn('mt-1 font-mono text-xl font-semibold tabular-nums text-foreground', valueClass)}>{value}</div>
-      <div className="mt-0.5 text-[10px] text-muted">{caption}</div>
+    <div className="px-3 py-2.5">
+      <dt className="text-[11px] text-muted">{label}</dt>
+      <dd className={cn('mt-0.5 font-mono text-sm font-semibold tabular-nums', valueClass ?? 'text-foreground')}>{value}</dd>
+      <dd className="text-[10px] text-muted">{caption}</dd>
     </div>
   )
 }
 
-function AvailabilityBadge({ strategy }: { strategy: StrategyReviewStrategy }) {
-  if (strategy.availability === 'unsupported') {
-    return <span className="rounded-full border border-warning/30 bg-warning/10 px-2 py-0.5 text-[10px] text-warning">暂不支持</span>
-  }
-  if (strategy.availability === 'archived') {
-    return <span className="rounded-full border border-border bg-elevated px-2 py-0.5 text-[10px] text-muted">已归档</span>
-  }
-  return <span className="rounded-full border border-accent/25 bg-accent/10 px-2 py-0.5 text-[10px] text-accent">{strategy.timeframe === '1m' ? '分钟策略' : '日线策略'}</span>
+function availabilityLabel(strategy: StrategyReviewStrategy) {
+  if (strategy.availability === 'unsupported') return '暂不支持'
+  if (strategy.availability === 'archived') return '已归档'
+  return strategy.timeframe === '1m' ? '分钟策略' : '日线策略'
 }
 
-function StrategyPerformance({ strategy, selected, onSelect }: {
+function AvailabilityBadge({ strategy }: { strategy: StrategyReviewStrategy }) {
+  const tone = strategy.availability === 'unsupported' ? 'text-warning'
+    : strategy.availability === 'archived' ? 'text-muted' : 'text-secondary'
+  return <span className={tone}>{availabilityLabel(strategy)}</span>
+}
+
+const settledCount = (strategy: StrategyReviewStrategy) => strategy.wins + strategy.losses + strategy.flat
+const STRATEGY_SORT = {
+  name: (row: StrategyReviewStrategy) => row.name || row.strategy_id,
+  availability: availabilityLabel,
+  win_rate: (row: StrategyReviewStrategy) => row.win_rate,
+  settled: settledCount,
+  avg_return: (row: StrategyReviewStrategy) => row.avg_return,
+  tracking: (row: StrategyReviewStrategy) => row.pending + row.observing,
+  last_run_date: (row: StrategyReviewStrategy) => row.last_run_date,
+}
+type StrategySortKey = keyof typeof STRATEGY_SORT
+const STRATEGY_COLUMNS: { key: StrategySortKey; label: string; numeric?: boolean; first?: SortDirection }[] = [
+  { key: 'name', label: '策略', first: 'asc' },
+  { key: 'availability', label: '周期 / 状态', first: 'asc' },
+  { key: 'win_rate', label: '胜率', numeric: true },
+  { key: 'settled', label: '有效结算', numeric: true },
+  { key: 'avg_return', label: '平均收益', numeric: true },
+  { key: 'tracking', label: '跟踪中', numeric: true },
+  { key: 'last_run_date', label: '最近计算' },
+]
+const NAME_ORDER = new Intl.Collator('zh-CN', { numeric: true })
+
+function nextSort<K>(current: Sort<K>, key: K, first: SortDirection): Sort<K> {
+  return { key, direction: current.key === key ? current.direction === 'asc' ? 'desc' : 'asc' : first }
+}
+
+function SortHeader<K extends string>({ column, sort, onSort }: {
+  column: { key: K; label: string; numeric?: boolean; first?: SortDirection }
+  sort: Sort<K>
+  onSort: (key: K, first: SortDirection) => void
+}) {
+  const active = column.key === sort.key
+  const Icon = !active ? ChevronsUpDown : sort.direction === 'asc' ? ArrowUp : ArrowDown
+  return <th scope="col" aria-sort={active ? sort.direction === 'asc' ? 'ascending' : 'descending' : 'none'}
+    className={cn('whitespace-nowrap px-3 py-2.5 font-medium', column.numeric && 'text-right')}>
+    <button type="button" onClick={() => onSort(column.key, column.first ?? 'desc')}
+      className={cn('inline-flex items-center gap-1 rounded-btn hover:text-foreground focus-visible:outline focus-visible:outline-accent', active && 'text-foreground')}>
+      {column.label}<Icon aria-hidden className={cn('h-3 w-3', active ? 'text-accent' : 'text-muted/60')} />
+    </button>
+  </th>
+}
+
+function StrategyPerformanceRow({ strategy, selected, onSelect }: {
   strategy: StrategyReviewStrategy
   selected: boolean
   onSelect: () => void
 }) {
   return (
-    <button
-      type="button"
-      onClick={onSelect}
-      aria-pressed={selected}
-      className={cn(
-        'min-w-0 rounded-card border bg-surface p-3 text-left transition-colors hover:border-accent/40',
-        selected ? 'border-accent/50 ring-1 ring-accent/20' : 'border-border',
-      )}
-    >
-      <div className="flex min-w-0 items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="truncate text-[13px] font-medium text-foreground">{strategy.name || strategy.strategy_id}</div>
-          <div className="mt-1 truncate text-[10px] text-muted" title={strategy.strategy_id}>{strategy.strategy_id}</div>
-        </div>
-        <AvailabilityBadge strategy={strategy} />
-      </div>
-      <div className="mt-3 grid grid-cols-3 gap-2 border-t border-border/70 pt-2.5">
-        <div>
-          <div className="text-[10px] text-muted">胜率</div>
-          <div className={cn('mt-0.5 font-mono text-sm font-semibold tabular-nums', strategy.win_rate == null ? 'text-muted' : priceColorClass(strategy.win_rate))}>
-            {fmtPct(strategy.win_rate)}
-          </div>
-          <div className="text-[9px] text-muted">{strategy.wins} 胜 / {strategy.wins + strategy.losses + strategy.flat} 有效</div>
-        </div>
-        <div>
-          <div className="text-[10px] text-muted">平均收益</div>
-          <div className={cn('mt-0.5 font-mono text-sm font-semibold tabular-nums', priceColorClass(strategy.avg_return))}>
-            {fmtPct(strategy.avg_return)}
-          </div>
-          <div className="text-[9px] text-muted">按有效结算样本</div>
-        </div>
-        <div>
-          <div className="text-[10px] text-muted">跟踪中</div>
-          <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-foreground">{strategy.pending + strategy.observing}</div>
-          <div className="text-[9px] text-muted">待入场 {strategy.pending} · 持有 {strategy.observing}</div>
-        </div>
-      </div>
-      {(strategy.message || strategy.last_run_status === 'error') && (
-        <div className="mt-2 flex items-start gap-1.5 rounded-md bg-warning/8 px-2 py-1.5 text-[10px] leading-4 text-warning">
-          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
-          <span>{strategy.message || '最近一次策略计算未成功'}</span>
-        </div>
-      )}
-      {strategy.incomplete > 0 && (
-        <div className="mt-2 text-[10px] text-warning">{strategy.incomplete} 条已结束记录数据不足，未计入胜率</div>
-      )}
-      {strategy.last_run_date && (
-        <div className="mt-2 flex items-center gap-1 text-[9px] text-muted">
-          <CalendarDays className="h-3 w-3" />最近计算 {strategy.last_run_date}
-        </div>
-      )}
-    </button>
+    <tr className={cn('border-b border-border/60 last:border-0 hover:bg-elevated/30', selected && 'bg-accent/10')}>
+      <th scope="row" className="max-w-[240px] px-3 py-2.5 text-left font-normal">
+        <button type="button" aria-pressed={selected} onClick={onSelect}
+          className={cn('block max-w-full truncate text-left font-medium hover:text-accent', selected ? 'text-accent' : 'text-foreground')}
+          title={strategy.name || strategy.strategy_id}>
+          {strategy.name || strategy.strategy_id}
+        </button>
+        <span className="block truncate font-mono text-[9px] text-muted" title={strategy.strategy_id}>{strategy.strategy_id}</span>
+      </th>
+      <td className="whitespace-nowrap px-3 py-2.5"><AvailabilityBadge strategy={strategy} /></td>
+      <td className={cn('px-3 py-2.5 text-right font-mono tabular-nums', priceColorClass(strategy.win_rate))}>{fmtPct(strategy.win_rate)}</td>
+      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">{settledCount(strategy)} 条 · {strategy.wins} 胜</td>
+      <td className={cn('px-3 py-2.5 text-right font-mono tabular-nums', priceColorClass(strategy.avg_return))}>{fmtPct(strategy.avg_return)}</td>
+      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
+        {strategy.pending + strategy.observing}
+        <div className="text-[9px] text-muted">待入场 {strategy.pending} · 持有 {strategy.observing}</div>
+      </td>
+      <td className="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums">{strategy.last_run_date ?? '—'}</td>
+      <td className="min-w-[130px] max-w-[260px] space-y-0.5 px-3 py-2.5 text-[10px] text-warning">
+        {(strategy.message || strategy.last_run_status === 'error') && <div>{strategy.message || '最近一次策略计算未成功'}</div>}
+        {strategy.incomplete > 0 && <div>{strategy.incomplete} 条已结束记录数据不足，未计入胜率</div>}
+        {!strategy.message && strategy.last_run_status !== 'error' && strategy.incomplete === 0 && <span className="text-muted">—</span>}
+      </td>
+    </tr>
   )
 }
 
@@ -261,7 +288,7 @@ function PickRow({ pick, expanded, onToggle }: {
   expanded: boolean
   onToggle: () => void
 }) {
-  const entryLabel = pick.entry_price == null ? '待次日入場' : `${pick.entry_date ?? '—'} · ${fmtPrice(pick.entry_price)}`
+  const entryLabel = pick.entry_price == null ? pick.status === 'pending' ? '待次日入场' : '—' : `${pick.entry_date ?? '—'} · ${fmtPrice(pick.entry_price)}`
   const latestLabel = pick.status === 'closed' ? fmtPrice(pick.exit_price) : fmtPrice(pick.last_price)
   return (
     <>
@@ -288,9 +315,8 @@ function PickRow({ pick, expanded, onToggle }: {
           <div className={cn('font-mono text-[11px] font-medium tabular-nums', priceColorClass(pick.return_pct))}>{fmtPct(pick.return_pct)}</div>
           <div className="mt-0.5 text-[9px] text-muted">{latestLabel}{pick.status === 'closed' ? ' 退出' : ' 最新'}</div>
         </td>
-        <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[10px] tabular-nums text-secondary">
-          <span className="text-muted">{fmtPrice(pick.stop_price)}</span><span className="mx-1 text-muted/60">/</span>{fmtPrice(pick.target_price)}
-        </td>
+        <td className="px-3 py-2.5 text-right font-mono text-[10px] tabular-nums text-secondary">{fmtPrice(pick.stop_price)}</td>
+        <td className="px-3 py-2.5 text-right font-mono text-[10px] tabular-nums text-secondary">{fmtPrice(pick.target_price)}</td>
         <td className="whitespace-nowrap px-3 py-2.5 text-right">
           <div className="font-mono text-[11px] tabular-nums text-foreground">{pick.hold_days}</div>
           <div className="text-[9px] text-muted">交易日</div>
@@ -307,7 +333,7 @@ function PickRow({ pick, expanded, onToggle }: {
           </button>
         </td>
       </tr>
-      {expanded && <tr className="border-b border-border bg-base/60"><td colSpan={9} className="p-0"><PickDetails pick={pick} /></td></tr>}
+      {expanded && <tr className="border-b border-border bg-base/60"><td colSpan={PICK_COLUMNS.length + 1} className="p-0"><PickDetails pick={pick} /></td></tr>}
     </>
   )
 }
@@ -318,6 +344,8 @@ export function StrategyReviewPage() {
   const [status, setStatus] = useState<'' | StrategyReviewPickStatus>('')
   const [offset, setOffset] = useState(0)
   const [expandedPickId, setExpandedPickId] = useState<number | null>(null)
+  const [strategySort, setStrategySort] = useState<Sort<StrategySortKey>>({ key: 'last_run_date', direction: 'desc' })
+  const [pickSort, setPickSort] = useState(DEFAULT_PICK_SORT)
 
   const strategiesQuery = useQuery({
     queryKey: QK.strategyReviewStrategies,
@@ -329,6 +357,8 @@ export function StrategyReviewPage() {
     strategy_id: strategyId || undefined,
     signal_date: signalDate || undefined,
     status: status || undefined,
+    sort_by: pickSort.key,
+    sort_dir: pickSort.direction,
     limit: PAGE_SIZE,
     offset,
   }
@@ -340,6 +370,17 @@ export function StrategyReviewPage() {
   })
 
   const strategies = strategiesQuery.data?.strategies ?? []
+  const orderedStrategies = useMemo(() => {
+    const read = STRATEGY_SORT[strategySort.key]
+    return [...strategies].sort((left, right) => {
+      const a = read(left)
+      const b = read(right)
+      if (a == null) return b == null ? 0 : 1
+      if (b == null) return -1
+      const order = typeof a === 'number' && typeof b === 'number' ? a - b : NAME_ORDER.compare(String(a), String(b))
+      return strategySort.direction === 'asc' ? order : -order
+    })
+  }, [strategies, strategySort])
   const picks = picksQuery.data?.items ?? []
   const total = picksQuery.data?.total ?? 0
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -362,6 +403,11 @@ export function StrategyReviewPage() {
   const changeStrategy = (value: string) => { setStrategyId(value); setOffset(0); setExpandedPickId(null) }
   const changeDate = (value: string) => { setSignalDate(value); setOffset(0); setExpandedPickId(null) }
   const changeStatus = (value: '' | StrategyReviewPickStatus) => { setStatus(value); setOffset(0); setExpandedPickId(null) }
+  const changePickSort = (key: StrategyReviewPickSort, first: SortDirection) => {
+    setPickSort(value => nextSort(value, key, first))
+    setOffset(0)
+    setExpandedPickId(null)
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
@@ -389,37 +435,41 @@ export function StrategyReviewPage() {
           </div>
           {strategiesQuery.data?.message && <p className="text-xs text-warning">{strategiesQuery.data.message}</p>}
 
-          <section aria-label="策略复盘汇总" className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
-            <StatCard label="纳入复盘的策略" value={strategiesQuery.isPending ? '—' : String(strategies.filter(item => item.availability !== 'unsupported').length)} caption="包含已归档策略的历史记录" icon={Layers3} />
-            <StatCard label="待入场 / 跟踪中" value={strategiesQuery.isPending ? '—' : String(summary.pending + summary.observing)} caption={`待入场 ${summary.pending} · 跟踪中 ${summary.observing}`} icon={Clock3} />
-            <StatCard label="已结束记录" value={strategiesQuery.isPending ? '—' : String(summary.closed)} caption={`平均收益 ${fmtPct(overallAvgReturn)}`} icon={Target} valueClass={priceColorClass(overallAvgReturn)} />
-            <StatCard label="整体胜率" value={strategiesQuery.isPending ? '—' : fmtPct(overallWinRate)} caption={`盈利 ${summary.wins} / 有效结算 ${summary.settled}`} icon={TrendingUp} valueClass={overallWinRate == null ? 'text-muted' : priceColorClass(overallWinRate)} />
-          </section>
+          <dl aria-label="策略复盘汇总" className="grid grid-cols-2 gap-px overflow-hidden rounded-btn border border-border bg-surface sm:grid-cols-4">
+            <SummaryMetric label="纳入复盘的策略" value={strategiesQuery.isPending ? '—' : String(strategies.filter(item => item.availability !== 'unsupported').length)} caption="包含已归档策略的历史记录" />
+            <SummaryMetric label="待入场 / 跟踪中" value={strategiesQuery.isPending ? '—' : String(summary.pending + summary.observing)} caption={`待入场 ${summary.pending} · 跟踪中 ${summary.observing}`} />
+            <SummaryMetric label="已结束记录" value={strategiesQuery.isPending ? '—' : String(summary.closed)} caption={`平均收益 ${fmtPct(overallAvgReturn)}`} />
+            <SummaryMetric label="整体胜率" value={strategiesQuery.isPending ? '—' : fmtPct(overallWinRate)} caption={`盈利 ${summary.wins} / 有效结算 ${summary.settled}`} valueClass={priceColorClass(overallWinRate)} />
+          </dl>
 
           <section className="rounded-card border border-border bg-surface p-3 sm:p-4" aria-labelledby="strategy-performance-title">
             <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
               <div>
                 <h2 id="strategy-performance-title" className="text-sm font-semibold text-foreground">策略表现</h2>
-                <p className="mt-0.5 text-[10px] text-muted">点选策略可筛选下方信号；已结束的持平样本计入胜率分母。</p>
+                <p className="mt-0.5 text-[10px] text-muted">点击表头排序，点击策略名筛选下方信号。</p>
               </div>
               {strategyId && <button type="button" className="text-[10px] text-accent hover:underline" onClick={() => changeStrategy('')}>清除策略筛选</button>}
             </div>
             {strategiesQuery.isPending ? (
-              <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3"><div className="h-28 animate-pulse rounded-card bg-elevated/60" /><div className="h-28 animate-pulse rounded-card bg-elevated/40" /><div className="h-28 animate-pulse rounded-card bg-elevated/30" /></div>
+              <div className="h-20 animate-pulse rounded-btn bg-elevated/50" role="status" aria-label="正在读取策略统计" />
             ) : strategiesQuery.isError ? (
               <ErrorState title="策略统计暂不可用" hint={strategiesQuery.error.message} retrying={strategiesQuery.isFetching} onRetry={() => void strategiesQuery.refetch()} />
             ) : strategies.length === 0 ? (
               <EmptyState icon={Layers3} title="暂无可复盘的策略" hint="导入 A 股策略后，收盘确认的选股信号会自动进入跟踪。" />
             ) : (
-              <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
-                {strategies.map(strategy => (
-                  <StrategyPerformance
-                    key={strategy.strategy_id}
-                    strategy={strategy}
-                    selected={strategyId === strategy.strategy_id}
-                    onSelect={() => changeStrategy(strategyId === strategy.strategy_id ? '' : strategy.strategy_id)}
-                  />
-                ))}
+              <div className="max-h-[410px] overflow-auto rounded-btn border border-border/70">
+                <table aria-labelledby="strategy-performance-title" className="w-full min-w-[890px] text-left text-[11px] text-secondary">
+                  <thead className="sticky top-0 z-10 bg-elevated text-[10px] text-muted"><tr>
+                    {STRATEGY_COLUMNS.map(column => <SortHeader key={column.key} column={column} sort={strategySort}
+                      onSort={(key, first) => setStrategySort(value => nextSort(value, key, first))} />)}
+                    <th scope="col" className="px-3 py-2.5 font-medium">说明</th>
+                  </tr></thead>
+                  <tbody>
+                    {orderedStrategies.map(strategy => <StrategyPerformanceRow key={strategy.strategy_id} strategy={strategy}
+                      selected={strategyId === strategy.strategy_id}
+                      onSelect={() => changeStrategy(strategyId === strategy.strategy_id ? '' : strategy.strategy_id)} />)}
+                  </tbody>
+                </table>
               </div>
             )}
           </section>
@@ -468,49 +518,33 @@ export function StrategyReviewPage() {
               </div>
             </div>
 
+            <div className="max-h-[60vh] overflow-auto">
+              <table aria-labelledby="daily-picks-title" aria-busy={picksQuery.isPending} className="w-full min-w-[1000px] text-left">
+                <thead className="sticky top-0 z-10 bg-elevated text-[10px] text-muted"><tr>
+                  {PICK_COLUMNS.map(column => <SortHeader key={column.key} column={column} sort={pickSort} onSort={changePickSort} />)}
+                  <th scope="col" className="px-2 py-2.5"><span className="sr-only">跟踪详情</span></th>
+                </tr></thead>
+                <tbody>
+                  {picksQuery.isSuccess && picks.map(pick => <PickRow key={pick.id} pick={pick}
+                    expanded={expandedPickId === pick.id}
+                    onToggle={() => setExpandedPickId(expandedPickId === pick.id ? null : pick.id)} />)}
+                </tbody>
+              </table>
+            </div>
             {picksQuery.isPending ? (
-              <div className="space-y-2 p-4"><div className="h-10 animate-pulse rounded bg-elevated/60" /><div className="h-10 animate-pulse rounded bg-elevated/40" /><div className="h-10 animate-pulse rounded bg-elevated/30" /></div>
+              <div role="status" className="py-5 text-center text-xs text-muted">正在读取每日信号…</div>
             ) : picksQuery.isError ? (
               <ErrorState title="策略信号加载失败" hint={picksQuery.error.message} retrying={picksQuery.isFetching} onRetry={() => void picksQuery.refetch()} />
             ) : picks.length === 0 ? (
               <EmptyState icon={Check} title="当前筛选下没有信号记录" hint="历史跟踪从功能启用后开始积累。可清除日期或状态筛选查看其他记录。" />
             ) : (
-              <>
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[1000px] text-left">
-                    <thead className="bg-elevated/50 text-[10px] text-muted">
-                      <tr>
-                        <th className="px-3 py-2.5 font-medium">信号日</th>
-                        <th className="px-3 py-2.5 font-medium">策略</th>
-                        <th className="px-3 py-2.5 font-medium">标的</th>
-                        <th className="px-3 py-2.5 font-medium">状态</th>
-                        <th className="px-3 py-2.5 font-medium">入场</th>
-                        <th className="px-3 py-2.5 text-right font-medium">收益 / 价格</th>
-                        <th className="px-3 py-2.5 text-right font-medium">止损 / 目标</th>
-                        <th className="px-3 py-2.5 text-right font-medium">持有</th>
-                        <th className="px-2 py-2.5" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {picks.map(pick => (
-                        <PickRow
-                          key={pick.id}
-                          pick={pick}
-                          expanded={expandedPickId === pick.id}
-                          onToggle={() => setExpandedPickId(expandedPickId === pick.id ? null : pick.id)}
-                        />
-                      ))}
-                    </tbody>
-                  </table>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-3 py-2.5 text-[10px] text-muted sm:px-4">
+                <span>共 {total.toLocaleString('zh-CN')} 条 · 第 {pageNumber} / {pageCount} 页</span>
+                <div className="flex items-center gap-1.5">
+                  <button type="button" disabled={offset === 0 || picksQuery.isFetching} onClick={() => { setOffset(Math.max(0, offset - PAGE_SIZE)); setExpandedPickId(null) }} className="rounded-md border border-border px-2.5 py-1 text-secondary hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-40">上一页</button>
+                  <button type="button" disabled={pageNumber >= pageCount || picksQuery.isFetching} onClick={() => { setOffset(offset + PAGE_SIZE); setExpandedPickId(null) }} className="rounded-md border border-border px-2.5 py-1 text-secondary hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-40">下一页</button>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-3 py-2.5 text-[10px] text-muted sm:px-4">
-                  <span>共 {total.toLocaleString('zh-CN')} 条 · 第 {pageNumber} / {pageCount} 页</span>
-                  <div className="flex items-center gap-1.5">
-                    <button type="button" disabled={offset === 0 || picksQuery.isFetching} onClick={() => { setOffset(Math.max(0, offset - PAGE_SIZE)); setExpandedPickId(null) }} className="rounded-md border border-border px-2.5 py-1 text-secondary hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-40">上一页</button>
-                    <button type="button" disabled={pageNumber >= pageCount || picksQuery.isFetching} onClick={() => { setOffset(offset + PAGE_SIZE); setExpandedPickId(null) }} className="rounded-md border border-border px-2.5 py-1 text-secondary hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-40">下一页</button>
-                  </div>
-                </div>
-              </>
+              </div>
             )}
           </section>
         </div>

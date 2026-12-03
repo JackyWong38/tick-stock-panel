@@ -260,5 +260,10 @@ def test_review_router_initializes_and_exposes_read_only_endpoints(tmp_path, mon
             "items": [],
             "total": 0,
         }
+        assert client.get(
+            f"{prefix}/picks", params={"sort_by": "return_pct", "sort_dir": "asc"}
+        ).status_code == 200
+        assert client.get(f"{prefix}/picks", params={"sort_by": "payload_json"}).status_code == 422
+        assert client.get(f"{prefix}/picks", params={"sort_dir": "sideways"}).status_code == 422
         assert client.get(f"{prefix}/picks/50/observations").status_code == 404
         assert client.get(f"{prefix}/picks", params={"status": "invalid"}).status_code == 422

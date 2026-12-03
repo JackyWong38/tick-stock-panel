@@ -209,10 +209,13 @@ export const QK = {
     strategy_id?: string
     signal_date?: string
     status?: string
+    sort_by?: string
+    sort_dir?: string
     limit?: number
     offset?: number
   } = {}) => ['strategy-review', 'picks', filters.strategy_id ?? '', filters.signal_date ?? '',
-    filters.status ?? '', filters.limit ?? 50, filters.offset ?? 0] as const,
+    filters.status ?? '', filters.limit ?? 50, filters.offset ?? 0,
+    filters.sort_by ?? 'signal_date', filters.sort_dir ?? 'desc'] as const,
   strategyReviewObservations: (pickId: number) => ['strategy-review', 'observations', pickId] as const,
 
   // 概念涨幅轮动矩阵

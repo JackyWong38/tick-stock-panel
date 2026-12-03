@@ -523,6 +523,8 @@ export interface ScreenerCachedResult {
 
 // ===== 策略复盘 =====
 export type StrategyReviewPickStatus = 'pending' | 'observing' | 'closed' | 'unfilled'
+export type StrategyReviewPickSort = 'signal_date' | 'strategy_name' | 'stock' | 'status' | 'entry_date'
+  | 'return_pct' | 'stop_price' | 'target_price' | 'hold_days'
 
 export interface StrategyReviewStrategy {
   strategy_id: string
@@ -5111,6 +5113,8 @@ export const api = {
     strategy_id?: string
     signal_date?: string
     status?: StrategyReviewPickStatus
+    sort_by?: StrategyReviewPickSort
+    sort_dir?: 'asc' | 'desc'
     limit?: number
     offset?: number
   } = {}) => {
@@ -5118,6 +5122,8 @@ export const api = {
     if (filters.strategy_id) params.set('strategy_id', filters.strategy_id)
     if (filters.signal_date) params.set('signal_date', filters.signal_date)
     if (filters.status) params.set('status', filters.status)
+    if (filters.sort_by) params.set('sort_by', filters.sort_by)
+    if (filters.sort_dir) params.set('sort_dir', filters.sort_dir)
     params.set('limit', String(filters.limit ?? 50))
     params.set('offset', String(filters.offset ?? 0))
     return request<{ items: StrategyReviewPick[]; total: number }>(
