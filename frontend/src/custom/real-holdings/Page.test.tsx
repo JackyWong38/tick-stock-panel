@@ -1,0 +1,97 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { api, ApiError } from '@/lib/api'
+import { RealHoldingsPage } from './Page'
+import type { HoldingsDetail } from './types'
+
+vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), api: {
+  realHoldingsStatus: vi.fn(), realHoldingsSnapshots: vi.fn(), realHoldingsDetail: vi.fn(),
+  saveRealHoldings: vi.fn(), realHoldingsOcr: vi.fn(),
+} }))
+
+let host: HTMLElement
+let root: Root
+let qc: QueryClient
+
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  vi.mocked(api.realHoldingsStatus).mockResolvedValue({ ocr: { available: true, provider: 'windows_ocr' }, accounts: [], feishu_configured: false })
+  vi.mocked(api.realHoldingsSnapshots).mockResolvedValue({ snapshots: [] })
+  vi.mocked(api.realHoldingsDetail).mockRejectedValue(new ApiError('暂无快照', 404))
+})
+
+afterEach(async () => {
+  await act(async () => root.unmount())
+  qc.clear()
+  host.remove()
+  vi.resetAllMocks()
+})
+
+async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) }) }
+
+async function render() {
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={qc}><RealHoldingsPage /></QueryClientProvider></MemoryRouter>))
+  await flush()
+}
+
+function button(name: string) {
+  return Array.from(host.querySelectorAll('button')).find(item => item.textContent === name)!
+}
+
+async function selectImage() {
+  const input = host.querySelector('input[type="file"]')!
+  Object.defineProperty(input, 'files', { configurable: true, value: [new File(['bytes'], '持仓.png', { type: 'image/png' })] })
+  await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
+  await flush()
+}
+
+const position = { symbol: '600000.SH', name: '浦发银行', quantity: 100, cost_price: null, market_price: 12.25 }
+
+it('keeps OCR results as a draft until the user confirms the complete snapshot', async () => {
+  vi.mocked(api.realHoldingsOcr).mockResolvedValue({ text: '600000 100', rows: [position] })
+  vi.mocked(api.saveRealHoldings).mockImplementation(async (account, day) => ({
+    snapshot: { account_id: account, snapshot_date: day, positions: [position], confirmed_at: day, updated_at: day },
+    comparison: { is_baseline: true, prior_date: null, changes: [] },
+    review: { strengths: ['已核对记录'], weaknesses: ['缺少上次持仓'], notes: ['净变动不代表实际成交'] },
+    notification: { status: 'not_configured' },
+  }))
+  await render()
+  await selectImage()
+  expect(host.textContent).toContain('逐行核对')
+  expect(button('确认持仓并生成复盘').disabled).toBe(true)
+  expect(api.saveRealHoldings).not.toHaveBeenCalled()
+
+  await act(async () => host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click())
+  await act(async () => button('确认持仓并生成复盘').click())
+  await flush()
+  expect(api.saveRealHoldings).toHaveBeenCalledWith('main', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), { positions: [position], confirmation_note: '' })
+  expect(host.textContent).toContain('首份持仓基线')
+  expect(host.textContent).toContain('飞书机器人未配置')
+})
+
+it('shows inferred net share differences and offers explicit same-date editing', async () => {
+  const detail: HoldingsDetail = {
+    snapshot: { account_id: 'main', snapshot_date: '2026-12-03', positions: [position], confirmed_at: '', updated_at: '' },
+    comparison: { is_baseline: false, prior_date: '2026-12-02', changes: [
+      { symbol: position.symbol, prior_quantity: 300, current_quantity: 100, quantity_delta: -200 },
+    ] },
+    review: { strengths: ['已核对记录'], weaknesses: ['需核对减持是否符合计划'], notes: [] },
+    notification: { status: 'sent' },
+  }
+  vi.mocked(api.realHoldingsDetail).mockResolvedValue(detail)
+  await render()
+  expect(host.textContent).toContain('净减持')
+  expect(host.textContent).toContain('-200')
+  expect(host.textContent).toContain('飞书已发送')
+  await act(async () => button('修正已确认快照').click())
+  expect(host.textContent).toContain('修正仅保存在本地')
+  expect(button('确认持仓并生成复盘').disabled).toBe(true)
+})

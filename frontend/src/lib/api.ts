@@ -9,6 +9,7 @@ import type { StockInfoBarLayout } from './stock-info-fields'
 import type { ChartIndicatorDefinition, ChartIndicatorLibrary, IndicatorEvaluation, IndicatorEvaluationRequest, IndicatorImportPreview, IndicatorLibraryResponse, IndicatorPackage } from './custom-chart-indicators'
 import type { EngineCalendarPreset, EngineInputCatalog, EngineJobPlan, EngineJobPreview, EngineJobRecord, EngineJobRequest, EngineResearchReport, EngineScheduleCalendar, EngineScheduleDelivery, EngineScheduleRecord, EngineScheduleRequest, EngineSnapshotSummary } from './engineJobTypes'
 import type { EnginePriceChoice, EnginePriceVariant } from './engineJobTypes'
+import type { HoldingsDetail, HoldingsHistoryItem, HoldingsInput, HoldingsOcr, HoldingsStatus } from '@/custom/real-holdings/types'
 export type { EngineJobPlan, EngineJobRecord, EngineJobRequest, EngineResearchReport } from './engineJobTypes'
 
 const BASE = ''
@@ -3079,6 +3080,22 @@ export interface AiSettingsPayload {
 }
 
 export const api = {
+  realHoldingsStatus: () => request<HoldingsStatus>('/api/custom/real-holdings/status', { quiet: true }),
+  realHoldingsSnapshots: (account: string) => request<{ snapshots: HoldingsHistoryItem[] }>(
+    `/api/custom/real-holdings/snapshots?account_id=${encodeURIComponent(account)}`, { quiet: true },
+  ),
+  realHoldingsDetail: (account: string, day: string) => request<HoldingsDetail>(
+    `/api/custom/real-holdings/snapshots/${encodeURIComponent(account)}/${encodeURIComponent(day)}`, { quiet: true },
+  ),
+  saveRealHoldings: (account: string, day: string, body: HoldingsInput) => request<HoldingsDetail>(
+    `/api/custom/real-holdings/snapshots/${encodeURIComponent(account)}/${encodeURIComponent(day)}`,
+    { method: 'PUT', body: JSON.stringify(body), quiet: true },
+  ),
+  realHoldingsOcr: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return request<HoldingsOcr>('/api/custom/real-holdings/ocr', { method: 'POST', body: form, quiet: true, timeoutMs: 45_000 })
+  },
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
   engineJobSchema: () => request<Record<string, unknown>>('/api/engine-jobs/schema'),
