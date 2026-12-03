@@ -3875,6 +3875,7 @@ export const api = {
       source?: string
     }>(
       `/api/index/minute?symbol=${encodeURIComponent(symbol)}&asset_type=${assetType}${date ? `&date=${date}` : ''}`,
+      { quiet: true },
     ),
   syncIndexInstruments: () =>
     request<{ status: string; count: number }>('/api/index/sync_instruments', { method: 'POST' }),

@@ -98,9 +98,13 @@ def test_tencent_five_levels_use_lots_and_real_quote_timestamp(caplog):
     assert "sz000001" in caplog.text
 
 
-@pytest.mark.parametrize(("status", "body"), [(429, ""), (200, "not JSONP")])
+@pytest.mark.parametrize(("status", "body"), [(403, ""), (429, ""), (200, "not JSONP")])
 def test_failed_minute_request_is_not_treated_as_empty_data(status, body):
-    transport = httpx.MockTransport(lambda request: httpx.Response(status, text=body))
+    def handle(request):
+        assert request.url.host == "quotes.sina.cn"
+        return httpx.Response(status, text=body)
+
+    transport = httpx.MockTransport(handle)
     with httpx.Client(transport=transport) as client:
         provider = SinaPublicProvider(client)
         with pytest.raises(ProviderRequestError):
@@ -108,13 +112,15 @@ def test_failed_minute_request_is_not_treated_as_empty_data(status, body):
 
 
 @pytest.mark.parametrize("recovers", [True, False])
-def test_public_minute_retries_a_transport_disconnect_once(recovers):
-    calls = 0
+@pytest.mark.parametrize("first_failure", ["disconnect", "gateway"])
+def test_sina_minute_retries_on_same_service_under_alternate_host(recovers, first_failure):
+    calls = []
 
     def handle(request):
-        nonlocal calls
-        calls += 1
-        if calls == 1 or not recovers:
+        calls.append(request)
+        if len(calls) == 1 and first_failure == "gateway":
+            return httpx.Response(502)
+        if len(calls) == 1 or not recovers:
             raise httpx.RemoteProtocolError("Server disconnected", request=request)
         rows = [{
             "day": "2026-11-27 15:00:00", "open": "9.59", "high": "9.59",
@@ -125,11 +131,15 @@ def test_public_minute_retries_a_transport_disconnect_once(recovers):
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         provider = SinaPublicProvider(client)
         if recovers:
-            assert provider.get_minute(["600519.SH"], None, None).height == 1
+            bars = provider.get_minute(["000001.SH"], None, None, asset_type="index")
+            assert bars.select("symbol", "close", "volume").rows() == [("000001.SH", 9.59, 10.0)]
         else:
             with pytest.raises(ProviderRequestError, match="RemoteProtocolError"):
-                provider.get_minute(["600519.SH"], None, None)
-    assert calls == 2
+                provider.get_minute(["000001.SH"], None, None, asset_type="index")
+    primary, retry = calls
+    assert (primary.url.host, retry.url.host) == ("quotes.sina.cn", "quotes.sina.com.cn")
+    assert primary.url.raw_path == retry.url.raw_path
+    assert primary.headers["referer"] == retry.headers["referer"]
 
 
 def test_loader_declares_only_sampled_public_capabilities(monkeypatch):

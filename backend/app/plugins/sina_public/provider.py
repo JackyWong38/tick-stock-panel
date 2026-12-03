@@ -8,7 +8,9 @@ from datetime import datetime
 
 from app.plugins.public_minute import MinuteRow, PublicMinuteProvider, finite_number
 
-_QUOTE_URL = "https://quotes.sina.cn/cn/api/jsonp_v2.php/=/CN_MarketDataService.getKLineData"
+_QUOTE_PATH = "/cn/api/jsonp_v2.php/=/CN_MarketDataService.getKLineData"
+_QUOTE_URL = "https://quotes.sina.cn" + _QUOTE_PATH
+_RETRY_URL = "https://quotes.sina.com.cn" + _QUOTE_PATH
 _JSONP = re.compile(r"=\(\s*(.*)\s*\);\s*$", re.DOTALL)
 
 
@@ -22,6 +24,7 @@ class SinaPublicProvider(PublicMinuteProvider):
             _QUOTE_URL,
             params={"symbol": code, "scale": 1, "ma": "no", "datalen": 1023},
             referer="https://finance.sina.com.cn/",
+            retry_url=_RETRY_URL,
         )
         match = _JSONP.search(response.text)
         if not match:

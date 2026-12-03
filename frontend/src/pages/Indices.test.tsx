@@ -12,7 +12,7 @@ type MinuteResponse = {
   rows: { datetime: string; close: number }[]
 }
 const fixtures = vi.hoisted(() => ({
-  pending: [] as { symbol: string; day: string; resolve: (value: MinuteResponse) => void }[],
+  pending: [] as { symbol: string; day: string; resolve: (value: MinuteResponse) => void; reject: (error: Error) => void }[],
   quotes: [] as string[][],
   mounts: 0,
 }))
@@ -41,8 +41,8 @@ vi.mock('@/lib/api', () => ({
         date, open: 10, high: 12, low: 9, close: 11, volume: 1,
       })),
     }),
-    indexMinute: (symbol: string, day: string) => new Promise<MinuteResponse>(resolve => {
-      fixtures.pending.push({ symbol, day, resolve })
+    indexMinute: (symbol: string, day: string) => new Promise<MinuteResponse>((resolve, reject) => {
+      fixtures.pending.push({ symbol, day, resolve, reject })
     }),
   },
 }))
@@ -162,6 +162,36 @@ it('filters the ETF directory without filtering the current chart', async () => 
   await act(async () => target!.click())
   await settle()
   expect(host.querySelector('section h2')?.textContent).toBe('创业板ETF')
+})
+
+it('shows a minute-source error inline and retries the selected chart without clearing daily data', async () => {
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={client}><Indices /></QueryClientProvider></MemoryRouter>,
+  ))
+  await settle()
+  const fail = async () => {
+    const call = fixtures.pending.shift()!
+    await act(async () => call.reject(new Error('新浪财经 连接失败（RemoteProtocolError）')))
+    await settle()
+  }
+  const alert = () => host.querySelector<HTMLElement>('[role="alert"]')
+  const chart = () => host.querySelector<HTMLElement>('[data-chart]')
+
+  await fail()
+  expect(alert()?.textContent).toContain('新浪财经 连接失败')
+  expect(host.textContent).not.toContain('暂无分时数据')
+  expect(host.querySelector('[data-day="2026-09-11"]')).not.toBeNull()
+  await act(async () => alert()!.querySelector('button')!.click())
+  await settle()
+  await resolveDay('2026-09-11', 11)
+  expect(alert()).toBeNull()
+  expect(chart()?.textContent).toBe('2026-09-11|2026-09-11T09:35:00|11')
+
+  await act(async () => { void client.invalidateQueries({ queryKey: ['index-minute'] }) })
+  await settle()
+  await fail()
+  expect(alert()?.textContent).toContain('当前显示上次加载的数据')
+  expect(chart()?.textContent).toBe('2026-09-11|2026-09-11T09:35:00|11')
 })
 
 it('requests visible index quotes again when paging and filtering the catalog', async () => {

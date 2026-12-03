@@ -64,23 +64,28 @@ class PublicMinuteProvider:
     def close(self) -> None:
         self._client.close()
 
-    def _get(self, url: str, *, params: dict | None = None, referer: str) -> httpx.Response:
-        for can_retry in (True, False):
+    def _get(
+        self, url: str, *, params: dict | None = None, referer: str,
+        retry_url: str | None = None,
+    ) -> httpx.Response:
+        for attempt, target in enumerate((url, retry_url or url)):
             with self._request_lock:
                 delay = self._next_request - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
                 self._next_request = time.monotonic() + 0.25
             try:
-                response = self._client.get(url, params=params, headers={"Referer": referer})
+                response = self._client.get(target, params=params, headers={"Referer": referer})
                 response.raise_for_status()
                 return response
             except httpx.HTTPStatusError as exc:
+                if attempt == 0 and retry_url and exc.response.status_code in (502, 503, 504):
+                    continue
                 raise ProviderRequestError(
                     f"{self.display_name} 请求失败（HTTP {exc.response.status_code}）"
                 ) from exc
             except httpx.RequestError as exc:
-                if can_retry and isinstance(exc, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)):
+                if attempt == 0 and isinstance(exc, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)):
                     continue
                 raise ProviderRequestError(
                     f"{self.display_name} 连接失败（{type(exc).__name__}）"

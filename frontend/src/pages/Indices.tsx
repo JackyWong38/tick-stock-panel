@@ -155,6 +155,7 @@ function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
     queryKey: QK.indexMinute(selectedSymbol, selectedDate ?? '', assetType),
     queryFn: () => api.indexMinute(selectedSymbol, selectedDate ?? undefined, assetType),
     enabled: !!selectedSymbol && !!selectedDate && hasMinuteCap,
+    retry: false,
   })
 
   const syncDaily = useMutation({
@@ -355,9 +356,9 @@ function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
                   activeIndicators={['vol', 'macd']}
                 />
               </div>
-              <div className="min-w-0 lg:flex-1 lg:border-l lg:border-border lg:pl-3" style={{ height: 620 }}>
+              <div className="flex min-h-[620px] min-w-0 flex-col lg:flex-1 lg:border-l lg:border-border lg:pl-3">
                 {!hasMinuteCap ? (
-                  <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center">
                     <Lock className="h-5 w-5 text-muted" />
                     <div className="text-xs text-secondary">
                       {minuteSupported ? '分钟K数据源不可用' : '当前分钟源未覆盖该指数'}
@@ -366,8 +367,18 @@ function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
                 ) : (
                   <>
                     {minute.isLoading && <div className="py-2 text-xs text-muted">分时加载中…</div>}
-                    {!minute.isLoading && minuteRows.length === 0 && (
-                      <div className="flex h-full items-center justify-center text-xs text-muted">
+                    {minute.isError && (
+                      <div role="alert" className={`flex flex-col items-center justify-center gap-2 rounded-btn text-center text-xs ${minuteRows.length ? 'bg-elevated py-2' : 'flex-1'}`}>
+                        <div className="text-warning">分时加载失败。{minuteRows.length > 0 && '当前显示上次加载的数据。'}</div>
+                        <div className="text-muted">{minute.error.message}</div>
+                        <button type="button" onClick={() => void minute.refetch()} disabled={minute.isFetching}
+                          className="rounded-btn border border-border px-2.5 py-1 text-secondary hover:text-foreground disabled:opacity-50">
+                          {minute.isFetching ? '重试中…' : '重试分时'}
+                        </button>
+                      </div>
+                    )}
+                    {!minute.isLoading && !minute.isError && minuteRows.length === 0 && (
+                      <div className="flex flex-1 items-center justify-center text-xs text-muted">
                         暂无分时数据
                       </div>
                     )}
