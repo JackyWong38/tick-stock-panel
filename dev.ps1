@@ -272,7 +272,8 @@ if (-not (Test-Path (Join-Path $BackendDir '.venv')) -or $BackendExtraArgs.Count
 if (-not (Test-Path (Join-Path $FrontendDir 'node_modules'))) {
     Log-Info 'first run - installing Node deps...'
     Push-Location $FrontendDir
-    try { & pnpm install } finally { Pop-Location }
+    # The frontend is a standalone package. An incidental workspace file must not affect startup.
+    try { & pnpm --ignore-workspace install } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { Log-Err 'pnpm install failed'; exit 1 }
     Log-Ok 'frontend deps installed'
 }
@@ -444,7 +445,7 @@ try {
     # .cmd 不是可执行文件: 关闭 shell 执行 (重定向输出时必须) 后要走 cmd.exe /c。
     # 整条命令作为一个参数交给 cmd 解析, 避免 Start-Process 自行拼接时加错引号。
     $cmdExe = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
-    $frontendCmd = '"{0}" dev --host {1} --port {2}' -f $pnpmExe, $BindAddress, $FrontendPort
+    $frontendCmd = '"{0}" --ignore-workspace run dev --host {1} --port {2}' -f $pnpmExe, $BindAddress, $FrontendPort
     if ($Local) { $frontendCmd += ' --strictPort' }
     $frontendProc = Start-Process `
         -FilePath $cmdExe `
