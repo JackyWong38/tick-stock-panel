@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import sqlite3
 from contextlib import closing
@@ -46,15 +47,37 @@ class HoldingsStore:
                 updated_at TEXT NOT NULL,
                 confirmation_note TEXT,
                 positions_json TEXT NOT NULL,
+                closed_positions_json TEXT NOT NULL DEFAULT '[]',
+                account_summary_json TEXT,
                 notification_state TEXT NOT NULL,
                 notification_payload TEXT,
                 PRIMARY KEY (account_id, snapshot_date)
             )"""
         )
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(snapshots)")}
+        if {"closed_positions_json", "account_summary_json"} - columns:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(snapshots)")}
+                if "closed_positions_json" not in columns:
+                    db.execute(
+                        "ALTER TABLE snapshots ADD COLUMN closed_positions_json TEXT NOT NULL DEFAULT '[]'"
+                    )
+                if "account_summary_json" not in columns:
+                    db.execute("ALTER TABLE snapshots ADD COLUMN account_summary_json TEXT")
+                db.commit()
+            except BaseException:
+                db.rollback()
+                db.close()
+                raise
         return db
 
     @staticmethod
     def _decode_row(row: sqlite3.Row) -> dict[str, Any]:
+        summary_json = row["account_summary_json"]
+        account_summary = json.loads(summary_json) if summary_json else None
+        if account_summary is not None:
+            account_summary = HoldingsStore._summary_with_return_source(account_summary)
         return {
             "account_id": row["account_id"],
             "snapshot_date": row["snapshot_date"],
@@ -62,6 +85,8 @@ class HoldingsStore:
             "updated_at": row["updated_at"],
             "confirmation_note": row["confirmation_note"],
             "positions": json.loads(row["positions_json"]),
+            "closed_positions": json.loads(row["closed_positions_json"] or "[]"),
+            "account_summary": account_summary,
         }
 
     def accounts(self) -> list[str]:
@@ -115,6 +140,10 @@ class HoldingsStore:
         positions: list[dict[str, Any]],
         confirmation_note: str | None,
         *,
+        closed_positions: list[dict[str, Any]] | None = None,
+        account_summary: dict[str, Any] | None = None,
+        closed_positions_provided: bool = True,
+        account_summary_provided: bool = True,
         feishu_configured: bool,
     ) -> dict[str, Any]:
         account_id = validate_account_id(account_id)
@@ -135,6 +164,32 @@ class HoldingsStore:
                     (account_id, date_text),
                 ).fetchone()
                 created = existing is None
+                if existing is not None and not closed_positions_provided:
+                    normalized_closed = json.loads(existing["closed_positions_json"] or "[]")
+                else:
+                    normalized_closed = self._normalize_closed_positions(closed_positions or [])
+                if existing is not None and not account_summary_provided:
+                    normalized_summary = (
+                        json.loads(existing["account_summary_json"])
+                        if existing["account_summary_json"] else None
+                    )
+                else:
+                    normalized_summary = self._normalize_account_summary(account_summary)
+                active_symbols = {item["symbol"] for item in normalized}
+                closed_symbols = {item["symbol"] for item in normalized_closed}
+                if active_symbols & closed_symbols:
+                    symbol = sorted(active_symbols & closed_symbols)[0]
+                    raise ValueError(f"证券不能同时是持仓和已确认清仓：{symbol}")
+                closed_positions_json = json.dumps(
+                    normalized_closed, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+                )
+                account_summary_json = (
+                    json.dumps(
+                        normalized_summary, ensure_ascii=False, sort_keys=True,
+                        separators=(",", ":"), allow_nan=False,
+                    )
+                    if normalized_summary is not None else None
+                )
                 corrected = False
                 idempotent = False
                 if created:
@@ -142,15 +197,18 @@ class HoldingsStore:
                     db.execute(
                         """INSERT INTO snapshots
                            (account_id, snapshot_date, confirmed_at, updated_at,
-                            confirmation_note, positions_json, notification_state)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            confirmation_note, positions_json, closed_positions_json,
+                            account_summary_json, notification_state)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             account_id, date_text, now, now, confirmation_note,
-                            positions_json, state,
+                            positions_json, closed_positions_json, account_summary_json, state,
                         ),
                     )
                 elif (
                     existing["positions_json"] == positions_json
+                    and existing["closed_positions_json"] == closed_positions_json
+                    and existing["account_summary_json"] == account_summary_json
                     and existing["confirmation_note"]
                     == (confirmation_note if confirmation_note is not None else existing["confirmation_note"])
                 ):
@@ -165,11 +223,13 @@ class HoldingsStore:
                     )
                     db.execute(
                         """UPDATE snapshots SET updated_at=?,
-                           confirmation_note=?, positions_json=?
+                           confirmation_note=?, positions_json=?, closed_positions_json=?,
+                           account_summary_json=?
                            WHERE account_id=? AND snapshot_date=?""",
                         (
                             now, updated_note,
-                            positions_json, account_id, date_text,
+                            positions_json, closed_positions_json, account_summary_json,
+                            account_id, date_text,
                         ),
                     )
 
@@ -285,6 +345,122 @@ class HoldingsStore:
         return [by_symbol[symbol] for symbol in sorted(by_symbol)]
 
     @staticmethod
+    def _finite_number(value: Any, label: str, symbol: str | None = None) -> float | None:
+        if value is None:
+            return None
+        prefix = f"{symbol} 的" if symbol else ""
+        if isinstance(value, bool):
+            raise ValueError(f"{prefix}{label}须为有限数字")
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{prefix}{label}格式无效") from exc
+        if not math.isfinite(number):
+            raise ValueError(f"{prefix}{label}须为有限数字")
+        return number
+
+    @classmethod
+    def _normalize_closed_positions(cls, positions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not isinstance(positions, list):
+            raise ValueError("已确认清仓列表格式无效")
+        by_symbol: dict[str, dict[str, Any]] = {}
+        for source in positions:
+            if not isinstance(source, dict):
+                raise ValueError("已确认清仓列表格式无效")
+            symbol = str(source.get("symbol") or "").strip().upper()
+            if not _SYMBOL.fullmatch(symbol):
+                raise ValueError("确认清仓时证券代码须包含市场后缀，例如 600000.SH")
+            if symbol in by_symbol:
+                raise ValueError(f"同一快照不能重复包含已确认清仓证券：{symbol}")
+            by_symbol[symbol] = {
+                "symbol": symbol,
+                "name": str(source.get("name") or "").strip()[:80] or None,
+                "daily_pnl": cls._finite_number(source.get("daily_pnl"), "当日盈亏", symbol),
+                "daily_return_pct": cls._finite_number(
+                    source.get("daily_return_pct"), "当日收益率", symbol
+                ),
+            }
+        return [by_symbol[symbol] for symbol in sorted(by_symbol)]
+
+    @classmethod
+    def _normalize_account_summary(cls, summary: dict[str, Any] | None) -> dict[str, float | None] | None:
+        if summary is None:
+            return None
+        if not isinstance(summary, dict):
+            raise ValueError("账户盈亏摘要格式无效")
+        equity = cls._finite_number(summary.get("equity"), "总资产")
+        if equity is not None and equity < 0:
+            raise ValueError("总资产不能为负数")
+        return {
+            "equity": equity,
+            "daily_pnl": cls._finite_number(summary.get("daily_pnl"), "账户当日总盈亏"),
+            "daily_return_pct": cls._finite_number(
+                summary.get("daily_return_pct"), "账户当日收益率"
+            ),
+        }
+
+    @staticmethod
+    def _summary_with_return_source(summary: dict[str, Any]) -> dict[str, Any]:
+        result = {
+            "equity": summary.get("equity"),
+            "daily_pnl": summary.get("daily_pnl"),
+            "daily_return_pct": summary.get("daily_return_pct"),
+            "return_source": None,
+        }
+        if result["daily_return_pct"] is not None:
+            result["return_source"] = "broker"
+        elif result["equity"] is not None and result["daily_pnl"] is not None:
+            previous_equity = result["equity"] - result["daily_pnl"]
+            if previous_equity > 0:
+                estimated = 100 * result["daily_pnl"] / previous_equity
+                if math.isfinite(estimated):
+                    result["daily_return_pct"] = estimated
+                    result["return_source"] = "estimated"
+        return result
+
+    @classmethod
+    def sanitize_ocr_closed_candidates(cls, candidates: Any) -> list[dict[str, Any]] | None:
+        if not isinstance(candidates, list):
+            return None
+        result = []
+        for source in candidates:
+            if not isinstance(source, dict):
+                continue
+            symbol = str(source.get("symbol") or "").strip().upper()
+            item: dict[str, Any] = {
+                "symbol": symbol if _SYMBOL.fullmatch(symbol) else "",
+                "name": str(source.get("name") or "").strip()[:80] or None,
+            }
+            for key, label in (("daily_pnl", "当日盈亏"), ("daily_return_pct", "当日收益率")):
+                try:
+                    item[key] = cls._finite_number(source.get(key), label)
+                except ValueError:
+                    item[key] = None
+            result.append(item)
+        return result
+
+    @classmethod
+    def sanitize_ocr_account_summary(cls, summary: Any) -> dict[str, float | None] | None:
+        if not isinstance(summary, dict):
+            return None
+        result = {}
+        for key, label in (
+            ("equity", "总资产"),
+            ("daily_pnl", "账户当日总盈亏"),
+            ("daily_return_pct", "账户当日收益率"),
+        ):
+            if key not in summary:
+                continue
+            try:
+                value = cls._finite_number(summary[key], label)
+            except ValueError:
+                continue
+            if key == "equity" and value is not None and value < 0:
+                continue
+            result[key] = value
+        return result or None
+
+    @staticmethod
     def _public_notification_state(state: str) -> str:
         return "queued" if state == "pending" else state
 
@@ -299,7 +475,8 @@ class HoldingsStore:
         prior = cls._decode_row(prior_row) if prior_row else None
         changes = cls._changes(prior, snapshot)
         review = cls._review(
-            snapshot["positions"], prior, changes, snapshot["snapshot_date"]
+            snapshot["positions"], prior, changes, snapshot["snapshot_date"],
+            snapshot["account_summary"], snapshot["closed_positions"],
         )
         return {
             "snapshot": snapshot,
@@ -340,10 +517,13 @@ class HoldingsStore:
     def _review(
         positions: list[dict[str, Any]], prior: dict[str, Any] | None,
         changes: list[dict[str, Any]], current_date: str,
+        account_summary: dict[str, Any] | None = None,
+        closed_positions: list[dict[str, Any]] | None = None,
     ) -> dict[str, list[str]]:
         strengths: list[str] = []
         weaknesses: list[str] = []
         notes: list[str] = []
+        closed_positions = closed_positions or []
         valued = [item for item in positions if item.get("market_price") is not None]
         compared = [
             item for item in positions
@@ -351,6 +531,32 @@ class HoldingsStore:
         ]
 
         strengths.append(f"已确认 {len(positions)} 个持仓标的。")
+        if account_summary:
+            if account_summary.get("daily_pnl") is not None:
+                notes.append(f"账户当日总盈亏：{account_summary['daily_pnl']:+.2f} 元。")
+            if account_summary.get("daily_return_pct") is not None:
+                source = "估算" if account_summary.get("return_source") == "estimated" else "券商显示"
+                notes.append(
+                    f"账户当日收益率：{account_summary['daily_return_pct']:+.2f}%（{source}）。"
+                )
+                if source == "估算":
+                    notes.append("账户当日收益率为净盈亏推算，未计入外部资金流。")
+        if closed_positions:
+            closed_summary = "，".join(
+                f"{item.get('name') or item['symbol']} ({item['symbol']})"
+                for item in closed_positions[:5]
+            )
+            if len(closed_positions) > 5:
+                closed_summary += f"，另有 {len(closed_positions) - 5} 只"
+            notes.append(f"已人工确认当日清仓 {len(closed_positions)} 只：{closed_summary}。")
+            for item in closed_positions[:5]:
+                facts = []
+                if item.get("daily_pnl") is not None:
+                    facts.append(f"当日盈亏 {item['daily_pnl']:+.2f} 元")
+                if item.get("daily_return_pct") is not None:
+                    facts.append(f"当日收益率 {item['daily_return_pct']:+.2f}%")
+                if facts:
+                    notes.append(f"{item.get('name') or item['symbol']}：{'，'.join(facts)}。")
         if compared:
             above = sum(item["market_price"] >= item["cost_price"] for item in compared)
             below = len(compared) - above
@@ -397,8 +603,34 @@ class HoldingsStore:
         lines = [
             f"账户：{snapshot['account_id']}",
             f"持仓日期：{snapshot['snapshot_date']}",
-            f"确认标的：{len(snapshot['positions'])} 只",
         ]
+        summary = snapshot.get("account_summary")
+        if summary:
+            if summary.get("daily_pnl") is not None:
+                lines.append(f"账户当日总盈亏：{summary['daily_pnl']:+.2f} 元")
+            if summary.get("daily_return_pct") is not None:
+                source = "估算" if summary.get("return_source") == "estimated" else "券商显示"
+                lines.append(f"账户当日收益率：{summary['daily_return_pct']:+.2f}%（{source}）")
+                if source == "估算":
+                    lines.append("收益率为净盈亏推算，未计入外部资金流。")
+        closed_positions = snapshot.get("closed_positions", [])
+        if closed_positions:
+            closed_summary = []
+            for item in closed_positions[:5]:
+                name = item.get("name") or item["symbol"]
+                facts = []
+                if item.get("daily_pnl") is not None:
+                    facts.append(f"当日盈亏 {item['daily_pnl']:+.2f} 元")
+                if item.get("daily_return_pct") is not None:
+                    facts.append(f"当日收益率 {item['daily_return_pct']:+.2f}%")
+                suffix = f"（{'，'.join(facts)}）" if facts else ""
+                closed_summary.append(f"{name} ({item['symbol']}){suffix}")
+            if len(closed_positions) > 5:
+                closed_summary.append(f"另有 {len(closed_positions) - 5} 只")
+            lines.append(
+                f"已人工确认当日清仓 {len(closed_positions)} 只：" + "，".join(closed_summary)
+            )
+        lines.append(f"确认标的：{len(snapshot['positions'])} 只")
         if comparison["is_baseline"]:
             lines.append("首个基准快照，尚无更早快照可供比较。")
         else:

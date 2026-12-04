@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -119,6 +120,110 @@ def test_confirmation_note_edits_update_metadata_without_resetting_confirmed_at(
     assert retry_without_note["snapshot"]["confirmation_note"] == "已复核"
 
 
+def test_daily_account_summary_and_confirmed_closures_persist_and_correct_once(tmp_path: Path):
+    store = HoldingsStore(tmp_path)
+    snapshot_date = date(2026, 5, 3)
+    first = store.confirm_snapshot(
+        "main", snapshot_date, [position()], None, feishu_configured=True,
+        account_summary={"equity": 10000, "daily_pnl": 0, "daily_return_pct": 0},
+    )
+    assert first["snapshot"]["closed_positions"] == []
+    assert first["snapshot"]["account_summary"] == {
+        "equity": 10000.0,
+        "daily_pnl": 0.0,
+        "daily_return_pct": 0.0,
+        "return_source": "broker",
+    }
+
+    corrected = store.confirm_snapshot(
+        "main", snapshot_date, [position()], None, feishu_configured=True,
+        closed_positions=[{
+            "symbol": "000001.SZ", "name": "平安银行", "daily_pnl": -12.5,
+            "daily_return_pct": -0.42,
+        }],
+        account_summary={"equity": 10100, "daily_pnl": 100, "daily_return_pct": None},
+    )
+    assert corrected["corrected"] is True
+    assert corrected["idempotent"] is False
+    summary = corrected["snapshot"]["account_summary"]
+    assert summary["daily_return_pct"] == 100 * 100 / 10000
+    assert summary["return_source"] == "estimated"
+    assert corrected["snapshot"]["closed_positions"] == [{
+        "symbol": "000001.SZ", "name": "平安银行", "daily_pnl": -12.5,
+        "daily_return_pct": -0.42,
+    }]
+    review_text = " ".join(corrected["review"]["notes"])
+    assert "账户当日总盈亏" in review_text and "账户当日收益率" in review_text
+    assert "平安银行" in review_text and "人工确认" in review_text
+
+    payload = store.claim_notification("main", snapshot_date)
+    assert payload is not None
+    assert "账户当日总盈亏：+100.00 元" in payload["body"]
+    assert "账户当日收益率：+1.00%（估算）" in payload["body"]
+    assert "已人工确认当日清仓 1 只：平安银行 (000001.SZ)" in payload["body"]
+    assert store.claim_notification("main", snapshot_date) is None
+    store.set_notification_state("main", snapshot_date, "sent")
+
+    retry = store.confirm_snapshot(
+        "main", snapshot_date, [position()], None, feishu_configured=True,
+        closed_positions=[{
+            "symbol": "000001.SZ", "name": "平安银行", "daily_pnl": -12.5,
+            "daily_return_pct": -0.42,
+        }],
+        account_summary={"equity": 10100, "daily_pnl": 100, "daily_return_pct": None},
+    )
+    assert retry["idempotent"] is True
+    assert retry["corrected"] is False
+    assert retry["should_dispatch"] is False
+    assert retry["notification"]["status"] == "sent"
+
+    later_correction = store.confirm_snapshot(
+        "main", snapshot_date, [position()], None, feishu_configured=True,
+        closed_positions=[],
+        account_summary={"equity": 10100, "daily_pnl": 0, "daily_return_pct": 0},
+    )
+    assert later_correction["corrected"] is True
+    assert later_correction["notification"]["status"] == "suppressed_replacement"
+    assert later_correction["should_dispatch"] is False
+    assert store.claim_notification("main", snapshot_date) is None
+
+
+def test_estimated_return_is_omitted_without_positive_previous_equity(tmp_path: Path):
+    store = HoldingsStore(tmp_path)
+    for day, equity, daily_pnl in [
+        (1, 100, 100),
+        (2, 100, 101),
+    ]:
+        result = store.confirm_snapshot(
+            "main", date(2026, 6, day), [], None, feishu_configured=False,
+            account_summary={"equity": equity, "daily_pnl": daily_pnl},
+        )
+        assert result["snapshot"]["account_summary"]["daily_return_pct"] is None
+        assert result["snapshot"]["account_summary"]["return_source"] is None
+
+
+def test_legacy_snapshot_database_gets_new_fields_with_defaults(tmp_path: Path):
+    root = tmp_path / "user_data" / "extensions" / "real_holdings"
+    root.mkdir(parents=True)
+    db_path = root / "holdings.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute("""CREATE TABLE snapshots (
+            account_id TEXT NOT NULL, snapshot_date TEXT NOT NULL, confirmed_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL, confirmation_note TEXT, positions_json TEXT NOT NULL,
+            notification_state TEXT NOT NULL, notification_payload TEXT,
+            PRIMARY KEY (account_id, snapshot_date)
+        )""")
+        db.execute(
+            "INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("main", "2026-05-01", "confirmed", "updated", None, "[]", "sent", None),
+        )
+
+    detail = HoldingsStore(tmp_path).get_snapshot("main", date(2026, 5, 1))
+    assert detail is not None
+    assert detail["snapshot"]["closed_positions"] == []
+    assert detail["snapshot"]["account_summary"] is None
+
+
 def test_pending_date_correction_updates_the_single_queued_message(tmp_path: Path):
     store = HoldingsStore(tmp_path)
     store.confirm_snapshot(
@@ -182,6 +287,17 @@ def test_validation_rejects_ambiguous_symbols_duplicate_rows_and_bad_prices(tmp_
     )
     assert signed_cost["snapshot"]["positions"][0]["cost_price"] == -1.25
 
+    try:
+        store.confirm_snapshot(
+            "main", date(2026, 1, 2), [position()], None,
+            closed_positions=[{"symbol": "600000.SH", "name": "浦发银行"}],
+            feishu_configured=False,
+        )
+    except ValueError as exc:
+        assert "不能同时是持仓和已确认清仓" in str(exc)
+    else:
+        raise AssertionError("a symbol was accepted as both held and closed")
+
     from app.market_time import cn_today
 
     try:
@@ -228,6 +344,7 @@ def test_management_api_round_trip_and_ocr_uses_local_data_dir(tmp_path, monkeyp
         "/api/custom/real-holdings/ocr", files={"file": ("holding.png", b"pixels", "image/png")}
     )
     assert recognized.status_code == 200
+    assert set(recognized.json()) == {"text", "rows"}
     assert recognized.json()["rows"][0]["symbol"] == "600000"
     assert recognized_dirs == [tmp_path]
 
@@ -240,6 +357,59 @@ def test_management_api_round_trip_and_ocr_uses_local_data_dir(tmp_path, monkeyp
     assert "人工核对" not in str(confirmed.json()["review"])
     assert "人工核对" not in HoldingsStore._notification_payload(confirmed.json())["body"]
     assert client.get("/api/custom/real-holdings/snapshots/main/2026-04-02").status_code == 404
+
+
+def test_ocr_optional_fields_are_sanitized_and_confirmed_snapshot_accepts_reviewed_closures(tmp_path, monkeypatch):
+    from app.custom.real_holdings import routes
+
+    monkeypatch.setattr(routes, "ocr_status", lambda: {"available": True, "provider": "test-local"})
+    monkeypatch.setattr(routes.preferences, "get_feishu_webhook_url", lambda: "")
+    monkeypatch.setattr(routes, "recognize_image", lambda *_: {
+        "text": "screen",
+        "rows": [],
+        "closed_candidates": [{
+            "symbol": "000001.sz", "name": " 平安银行 ", "daily_pnl": -12.5,
+            "daily_return_pct": -0.42, "quantity": 100, "untrusted": True,
+        }, {"symbol": "", "name": "无法匹配", "daily_pnl": float("nan")}],
+        "account_summary": {
+            "equity": 10100, "daily_pnl": 100, "daily_return_pct": 0,
+            "secret": "drop me",
+        },
+    })
+    client = make_client(tmp_path)
+    recognized = client.post(
+        "/api/custom/real-holdings/ocr", files={"file": ("holding.png", b"pixels", "image/png")}
+    )
+    assert recognized.status_code == 200
+    assert recognized.json()["closed_candidates"] == [
+        {"symbol": "000001.SZ", "name": "平安银行", "daily_pnl": -12.5, "daily_return_pct": -0.42},
+        {"symbol": "", "name": "无法匹配", "daily_pnl": None, "daily_return_pct": None},
+    ]
+    assert recognized.json()["account_summary"] == {
+        "equity": 10100.0, "daily_pnl": 100.0, "daily_return_pct": 0.0,
+    }
+
+    confirmed = client.put(
+        "/api/custom/real-holdings/snapshots/main/2026-04-01",
+        json={
+            "positions": [position()],
+            "closed_positions": [{"symbol": "000001.SZ", "name": "平安银行", "daily_pnl": -12.5}],
+            "account_summary": {"equity": 10100, "daily_pnl": 100, "daily_return_pct": 0},
+        },
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["snapshot"]["closed_positions"][0]["symbol"] == "000001.SZ"
+    assert confirmed.json()["snapshot"]["account_summary"]["daily_return_pct"] == 0
+    assert confirmed.json()["snapshot"]["account_summary"]["return_source"] == "broker"
+
+    # Legacy PUT callers that omit the new optional fields keep the manually confirmed values.
+    retried = client.put(
+        "/api/custom/real-holdings/snapshots/main/2026-04-01",
+        json={"positions": [position(quantity=101)]},
+    )
+    assert retried.status_code == 200
+    assert retried.json()["snapshot"]["closed_positions"][0]["symbol"] == "000001.SZ"
+    assert retried.json()["snapshot"]["account_summary"]["daily_return_pct"] == 0
 
 
 def test_confirm_queues_feishu_after_local_save_without_sending(tmp_path, monkeypatch):

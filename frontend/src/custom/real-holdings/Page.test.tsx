@@ -53,10 +53,10 @@ async function selectImage() {
   await flush()
 }
 
-const position = { symbol: '600000.SH', name: '浦发银行', quantity: 100, cost_price: null, market_price: 12.25 }
+const position = { symbol: '999999.SH', name: '合成持仓', quantity: 100, cost_price: null, market_price: 12.25 }
 
 it('keeps OCR results as a draft until the user confirms the complete snapshot', async () => {
-  vi.mocked(api.realHoldingsOcr).mockResolvedValue({ text: '600000 100', rows: [position] })
+  vi.mocked(api.realHoldingsOcr).mockResolvedValue({ text: '999999 100', rows: [position] })
   vi.mocked(api.saveRealHoldings).mockImplementation(async (account, day) => ({
     snapshot: { account_id: account, snapshot_date: day, positions: [position], confirmed_at: day, updated_at: day },
     comparison: { is_baseline: true, prior_date: null, changes: [] },
@@ -72,8 +72,12 @@ it('keeps OCR results as a draft until the user confirms the complete snapshot',
   await act(async () => host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click())
   await act(async () => button('确认持仓并生成复盘').click())
   await flush()
-  expect(api.saveRealHoldings).toHaveBeenCalledWith('main', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), { positions: [position], confirmation_note: '' })
+  expect(api.saveRealHoldings).toHaveBeenCalledWith('main', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), {
+    positions: [position], confirmation_note: '', closed_positions: [], account_summary: null,
+  })
   expect(host.textContent).toContain('首份持仓基线')
+  expect(host.textContent).toContain('当日总盈亏')
+  expect(host.textContent).toContain('未提供')
   expect(host.textContent).toContain('飞书机器人未配置')
 })
 
@@ -91,7 +95,7 @@ it('shows inferred net share differences and offers explicit same-date editing',
   expect(host.textContent).toContain('净减持')
   expect(host.textContent).toContain('-200')
   expect(host.textContent).toContain('飞书已发送')
-  expect(host.querySelector('a[aria-label="点评 浦发银行"]')?.getAttribute('href')).toBe('/investment-review?symbol=600000.SH')
+  expect(host.querySelector('a[aria-label="点评 合成持仓"]')?.getAttribute('href')).toBe('/investment-review?symbol=999999.SH')
   await act(async () => button('修正已确认快照').click())
   expect(host.textContent).toContain('修正仅保存在本地')
   expect(button('确认持仓并生成复盘').disabled).toBe(true)
@@ -111,4 +115,64 @@ it('keeps unmatched mobile holdings separate and explains inferred quantities', 
   await act(async () => button('确认持仓并生成复盘').click())
   expect(api.saveRealHoldings).not.toHaveBeenCalled()
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('证券代码需含')
+})
+
+it('keeps zero-share clues unconfirmed and saves only selected daily closes with account P/L', async () => {
+  vi.mocked(api.realHoldingsOcr).mockResolvedValue({
+    layout: 'ths_mobile', text: '零持仓 123456 654321', rows: [position],
+    closed_candidates: [
+      { symbol: '123456.SH', name: '合成样例甲' },
+      { symbol: '654321.SZ', name: '合成样例乙' },
+    ],
+    account_summary: { equity: 111111.11, daily_pnl: -321.45, daily_return_pct: -0.28 },
+  })
+  vi.mocked(api.saveRealHoldings).mockImplementation(async (account, day, body) => ({
+    snapshot: {
+      account_id: account, snapshot_date: day, positions: body.positions,
+      closed_positions: body.closed_positions, account_summary: { ...body.account_summary!, return_source: 'broker' },
+      confirmed_at: day, updated_at: day,
+    },
+    comparison: { is_baseline: true, prior_date: null, changes: [] },
+    review: { strengths: ['已核对记录'], weaknesses: [], notes: [] },
+    notification: { status: 'not_configured' },
+  }))
+  await render()
+  await selectImage()
+  expect(host.textContent).toContain('零持仓只作当日卖出线索，不会自动确认')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="确认第 1 条为当日已卖出"]')?.checked).toBe(false)
+  expect(host.querySelector<HTMLInputElement>('[aria-label="确认第 2 条为当日已卖出"]')?.checked).toBe(false)
+  expect(host.querySelector<HTMLInputElement>('[aria-label="当日盈亏比例（%，如 -0.3）"]')?.value).toBe('-0.28')
+  expect(api.saveRealHoldings).not.toHaveBeenCalled()
+
+  await act(async () => host.querySelector<HTMLInputElement>('[aria-label="确认第 1 条为当日已卖出"]')!.click())
+  await act(async () => Array.from(host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).at(-1)!.click())
+  await act(async () => button('确认持仓并生成复盘').click())
+  await flush()
+
+  expect(api.saveRealHoldings).toHaveBeenCalledWith('main', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), {
+    positions: [position], confirmation_note: '',
+    closed_positions: [{ symbol: '123456.SH', name: '合成样例甲', daily_pnl: null, daily_return_pct: null }],
+    account_summary: { equity: 111111.11, daily_pnl: -321.45, daily_return_pct: -0.28 },
+  })
+  expect(host.textContent).toContain('−¥321.45')
+  expect(host.textContent).toContain('−0.28%')
+  expect(host.textContent).toContain('券商显示')
+  expect(host.textContent).toContain('当日已确认卖出')
+  expect(host.textContent).toContain('不含准确卖出股数、成交价或成交时间')
+})
+
+it('leaves an estimated return editable so a saved daily ratio is recalculated', async () => {
+  vi.mocked(api.realHoldingsDetail).mockResolvedValue({
+    snapshot: {
+      account_id: 'main', snapshot_date: '2026-12-03', positions: [position],
+      account_summary: { equity: 1000, daily_pnl: 10, daily_return_pct: 0.99, return_source: 'estimated' },
+      confirmed_at: '', updated_at: '',
+    },
+    comparison: { is_baseline: true, prior_date: null, changes: [] },
+    review: { strengths: [], weaknesses: [], notes: [] }, notification: { status: 'not_configured' },
+  })
+  await render()
+  await act(async () => button('修正已确认快照').click())
+  expect(host.querySelector<HTMLInputElement>('[aria-label="当日盈亏比例（%，如 -0.3）"]')?.value).toBe('')
+  expect(host.textContent).toContain('编辑总资产或当日盈亏后会重新计算')
 })

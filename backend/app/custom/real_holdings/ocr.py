@@ -9,7 +9,7 @@ import subprocess
 import unicodedata
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from functools import lru_cache
 from io import BytesIO
@@ -24,6 +24,8 @@ _MAX_PIXELS = 12_000_000
 _FORMATS = {"PNG", "JPEG", "WEBP", "BMP"}
 _CODE = re.compile(r"(?<![\d.,])([0-9]{6})(?:\s*[.．]\s*(SH|SZ|BJ))?(?![\d.,])", re.IGNORECASE)
 _NUMBER = re.compile(r"-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?")
+_MONEY = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}"
+_DISPLAYED_RATE = r"[+-]?\d+\.\d{1,3}%"
 _HEADINGS = {
     "symbol": {"证券代码", "股票代码", "代码", "证券名称/代码", "名称代码"},
     "quantity": {"持仓数量", "持有数量", "股票余额", "股份余额", "证券余额", "证券数量", "持仓股数", "当前持仓", "总数量", "持仓"},
@@ -161,7 +163,7 @@ def _words(image: Image.Image, engine: str) -> list[Word]:
 
 def _read_lines(words: list[Word]) -> list[list[Word]]:
     lines: list[list[Word]] = []
-    punctuation = {".", "·", ",", "．", "，", "-", "−"}
+    punctuation = {".", "·", ",", "．", "，", "-", "−", "—", "–"}
     for word in sorted((item for item in words if item.text not in punctuation), key=lambda item: item.center_y):
         if not lines or abs(word.center_y - lines[-1][0].center_y) > max(3.0, min(word.h, lines[-1][0].h) * 0.55):
             lines.append([])
@@ -203,6 +205,57 @@ def _compact(line: list[Word]) -> str:
     return unicodedata.normalize("NFKC", "".join(word.text for word in line)).replace(" ", "")
 
 
+def _mobile_numeric(words: list[Word]) -> str:
+    return _compact(sorted(words, key=lambda word: word.x)).translate(str.maketrans("一−—–·", "----."))
+
+
+def _mobile_daily_rate(words: list[Word]) -> float | None:
+    text = _mobile_numeric(words)
+    return _value(text[:-1].removeprefix("+")) if re.fullmatch(_DISPLAYED_RATE, text) else None
+
+
+def _label_x(line: list[Word], label: str) -> float | None:
+    start = _compact(line).find(label)
+    if start < 0:
+        return None
+    for word in line:
+        start -= len(_compact([word]))
+        if start < 0:
+            return word.x
+    return None
+
+
+def _read_account_totals(words: list[Word]) -> dict[str, float]:
+    for line in _read_lines(words):
+        daily_x = _label_x(line, "当日参考盈亏")
+        if daily_x is None:
+            continue
+        floating_x = _label_x(line, "浮动盈亏")
+        equity_x = _label_x(line, "总资产")
+        height = max(word.h for word in line)
+        bottom = max(word.y + word.h for word in line)
+        # Amount and percentage have different font sizes and baselines in the app.
+        # Read around their common row without discarding decimal points or minus signs.
+        amount_words = [word for word in words if bottom < word.center_y < bottom + height * 2.4]
+        right = _mobile_numeric([word for word in amount_words if word.center_x >= daily_x - height / 4])
+        daily = re.fullmatch(rf"(?P<amount>{_MONEY})(?P<rate>{_DISPLAYED_RATE})?", right)
+        totals: dict[str, float] = {}
+        if daily:
+            totals["daily_pnl"] = float(daily["amount"].replace(",", ""))
+            if daily["rate"]:
+                totals["daily_return_pct"] = float(daily["rate"][:-1])
+        elif re.fullmatch(_DISPLAYED_RATE, right):
+            totals["daily_return_pct"] = float(right[:-1])
+        if floating_x is not None and floating_x < daily_x and (equity_x is not None or line[0].x < floating_x):
+            left = _mobile_numeric([word for word in amount_words if word.center_x < floating_x - height / 4])
+            if re.fullmatch(_MONEY, left):
+                equity = float(left.replace(",", ""))
+                if equity >= 0:
+                    totals["equity"] = equity
+        return totals
+    return {}
+
+
 def _mobile_columns(lines: list[list[Word]]) -> tuple[int, float, float] | None:
     for index, line in enumerate(lines):
         text = _compact(line)
@@ -236,6 +289,12 @@ def _mobile_symbol(name: str, names: dict[str, str]) -> str:
     pattern = re.compile(".*".join(map(re.escape, name)))
     funds = {symbol for symbol, candidate in names.items() if "ETF" in candidate.upper()
              and candidate.startswith(name[:2]) and pattern.match(candidate.upper().split("ETF", 1)[0])}
+    if not funds:
+        # Mobile sometimes places the fund company before the abbreviated benchmark.
+        sponsor, product = name[:2], re.compile(".*".join(map(re.escape, name[2:])))
+        funds = {symbol for symbol, candidate in names.items() if "ETF" in candidate.upper()
+                 and candidate.upper().split("ETF", 1)[1] == sponsor
+                 and product.match(candidate.upper().split("ETF", 1)[0])}
     return funds.pop() if len(funds) == 1 else ""
 
 
@@ -250,12 +309,25 @@ def _quantity_from_value(value: float | None, price: float | None) -> int | None
     return int(lower) if lower == upper and 0 < lower <= 1_000_000_000 else None
 
 
+@dataclass(frozen=True)
+class _MobileRow:
+    name: str
+    top: float
+    cost: float | None
+    daily_pnl: float | None
+    bottom: float | None = None
+    price: float | None = None
+    value: float | None = None
+    daily_return_pct: float | None = None
+
+
 def _mobile_holdings(
     lines: list[list[Word]], header: tuple[int, float, float], names: dict[str, str],
-    read_prices: Callable[[float, float, float], list[Word]] | None,
+    read_band: Callable[[float, float, float], list[Word]] | None,
 ) -> dict:
     index, left, right = header
-    pairs = []
+    middle = (left + right) / 2
+    pairs: list[_MobileRow] = []
     table_lines = [lines[index]]
     previous = None
     for line in lines[index + 1:]:
@@ -265,26 +337,26 @@ def _mobile_holdings(
         table_lines.append(line)
         left_cell = _compact([word for word in line if word.center_x < left])
         price = _value(_compact([word for word in line if word.center_x > right]))
+        daily_cell = [word for word in line if left < word.center_x < middle]
         if re.fullmatch(r"[A-Za-z0-9*\u3400-\u9fff]{2,30}", left_cell) and re.search(r"[\u3400-\u9fff]", left_cell):
             if previous:
-                name, top, cost = previous
-                pairs.append((name, top, cost, top, None, None))
-            previous = (left_cell, line[0].center_y, price)
+                pairs.append(previous)
+            daily_pnl = _value(_mobile_numeric(daily_cell).removeprefix("+"))
+            previous = _MobileRow(left_cell, line[0].center_y, price, daily_pnl)
         elif previous and left_cell:
-            name, top, cost = previous
-            if 0 < line[0].center_y - top <= 2.8 * max(word.h for word in line):
-                pairs.append((name, top, cost, line[0].center_y, price, _value(left_cell)))
-            else:
-                pairs.append((name, top, cost, top, None, None))
+            if 0 < line[0].center_y - previous.top <= 2.8 * max(word.h for word in line):
+                previous = replace(previous, bottom=line[0].center_y, price=price, value=_value(left_cell),
+                                   daily_return_pct=_mobile_daily_rate(daily_cell))
+            pairs.append(previous)
             previous = None
     if previous:
-        name, top, cost = previous
-        pairs.append((name, top, cost, top, None, None))
+        pairs.append(previous)
 
     extra_prices: list[tuple[float, float]] = []
-    if read_prices and any(value not in (0, None) and (cost is None or price is None) for _, _, cost, _, price, value in pairs):
+    if read_band and any(row.value not in (0, None) and (row.cost is None or row.price is None) for row in pairs):
         band_height = max(word.h for word in lines[index])
-        for line in _read_lines(read_prices(right + band_height, pairs[0][1] - band_height, pairs[-1][3] + band_height)):
+        band = read_band(right + band_height, pairs[0].top - band_height, (pairs[-1].bottom or pairs[-1].top) + band_height)
+        for line in _read_lines(band):
             price = _value(_compact(line))
             if price is not None:
                 extra_prices.append((line[0].center_y, price))
@@ -294,38 +366,53 @@ def _mobile_holdings(
         return closest[1] if closest and abs(closest[0] - y) <= max(word.h for word in lines[index]) / 2 else None
 
     rows = []
-    zero_rows = 0
-    for name, top, cost, bottom, price, value in pairs:
-        if value == 0:
-            zero_rows += 1
+    closed_candidates = []
+    for row in pairs:
+        symbol = _mobile_symbol(row.name, names)
+        if row.value == 0:
+            closed_candidates.append({"symbol": symbol, "name": row.name, "daily_pnl": row.daily_pnl,
+                                      "daily_return_pct": row.daily_return_pct})
             continue
-        if cost is None:
-            cost = price_at(top)
-        if price is None and bottom > top:
-            price = price_at(bottom)
-        rows.append({"symbol": _mobile_symbol(name, names), "name": name,
-                     "quantity": _quantity_from_value(value, price), "cost_price": cost, "market_price": price})
+        cost = row.cost if row.cost is not None else price_at(row.top)
+        price = price_at(row.bottom) if row.price is None and row.bottom is not None else row.price
+        rows.append({"symbol": symbol, "name": row.name, "quantity": _quantity_from_value(row.value, price),
+                     "cost_price": cost, "market_price": price})
     warnings = []
-    if zero_rows:
-        warnings.append(f"已略过 {zero_rows} 行市值为零的条目。")
-    if any(not row["symbol"] for row in rows):
+    if closed_candidates:
+        warnings.append(f"发现 {len(closed_candidates)} 行零市值，请核对是否为当日清仓。")
+    if any(not row["symbol"] for row in rows + closed_candidates):
         warnings.append("本地证券目录未能唯一匹配部分简称，请补填证券代码。")
     if any(row["quantity"] is None for row in rows):
         warnings.append("部分股数无法从市值与现价唯一推算，请按券商显示补填。")
-    return {"rows": rows, "layout": "ths_mobile", "warnings": warnings,
+    return {"rows": rows, "closed_candidates": closed_candidates, "layout": "ths_mobile", "warnings": warnings,
             "text": "\n".join(" ".join(word.text for word in line) for line in table_lines)}
 
 
 def parse_holdings(
     words: list[Word], data_dir: Path | None = None,
-    *, read_prices: Callable[[float, float, float], list[Word]] | None = None,
+    *, read_band: Callable[[float, float, float], list[Word]] | None = None,
 ) -> dict:
     lines = _read_lines(words)
     text = "\n".join(" ".join(word.text for word in line) for line in lines)
     codes, names = build_instrument_lookups(data_dir) if data_dir else ({}, {})
     mobile_header = _mobile_columns(lines)
     if mobile_header:
-        return _mobile_holdings(lines, mobile_header, names, read_prices)
+        result = _mobile_holdings(lines, mobile_header, names, read_band)
+        overview_limit = lines[mobile_header[0]][0].y
+        overview_words = [word for word in words if word.y < overview_limit]
+        account_summary = _read_account_totals(overview_words)
+        if read_band and len(account_summary) < 3:
+            for line in lines[:mobile_header[0]]:
+                if "当日参考盈亏" not in _compact(line):
+                    continue
+                height = max(word.h for word in line)
+                top = min(word.y for word in line)
+                recovered = read_band(0, max(0, top - height), min(overview_limit, top + height * 3.8))
+                account_summary = {**_read_account_totals(recovered), **account_summary}
+                break
+        if account_summary:
+            result["account_summary"] = account_summary
+        return result
     columns: dict[float, str] = {}
     candidates = []
     for line in lines:
@@ -372,7 +459,7 @@ def recognize_image(data: bytes, data_dir: Path | None = None) -> dict:
         raise RuntimeError("本机 OCR 不可用，请启用 Windows OCR 语言包或安装 Tesseract 后重启面板")
     image = _prepare(data)
 
-    def read_prices(left: float, top: float, bottom: float) -> list[Word]:
+    def read_band(left: float, top: float, bottom: float) -> list[Word]:
         full = _prepare(data, max_edge=None)
         scale = full.height / image.height
         x0, y0, y1 = round(left * scale), max(0, round(top * scale)), min(full.height, round(bottom * scale))
@@ -388,6 +475,6 @@ def recognize_image(data: bytes, data_dir: Path | None = None) -> dict:
             return []
 
     try:
-        return parse_holdings(_words(image, engine), data_dir, read_prices=read_prices)
+        return parse_holdings(_words(image, engine), data_dir, read_band=read_band)
     except (RuntimeError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError("本机 OCR 识别失败，请裁剪持仓区域后重试或手动录入") from exc

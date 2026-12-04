@@ -6,7 +6,7 @@ import { PageHeader } from '@/components/PageHeader'
 import { api, ApiError } from '@/lib/api'
 import { cnDateFromUtc } from '@/lib/format'
 import { QK } from '@/lib/queryKeys'
-import type { HoldingsDetail, HoldingPosition, HoldingsOcr } from './types'
+import type { AccountSummary, AccountSummaryInput, ClosedPosition, HoldingsDetail, HoldingsInput, HoldingPosition, HoldingsOcr } from './types'
 
 const input = 'min-w-0 rounded-btn border border-border bg-base px-2.5 py-1.5 text-sm text-foreground focus:border-accent focus:outline-none'
 const button = 'inline-flex items-center justify-center gap-1.5 rounded-btn border border-border px-3 py-1.5 text-xs text-secondary hover:text-foreground disabled:opacity-50'
@@ -19,6 +19,8 @@ const statusLabels: Record<string, string> = {
 const accountPattern = /^[a-zA-Z0-9_-]{1,40}$/
 const symbolPattern = /^\d{6}\.(SH|SZ|BJ)$/
 type DraftRow = { id: number; symbol: string; name: string; quantity: string; cost_price: string; market_price: string }
+type ClosedDraft = { id: number; selected: boolean; symbol: string; name: string; daily_pnl: string; daily_return_pct: string }
+type SummaryDraft = { equity: string; daily_pnl: string; daily_return_pct: string }
 
 function draftPosition(row: HoldingsOcr['rows'][number], id: number): DraftRow {
   return {
@@ -27,8 +29,52 @@ function draftPosition(row: HoldingsOcr['rows'][number], id: number): DraftRow {
   }
 }
 
+function draftClosedPosition(row: ClosedPosition, id: number, selected = false): ClosedDraft {
+  return {
+    id, selected, symbol: row.symbol ?? '', name: row.name ?? '',
+    daily_pnl: row.daily_pnl == null ? '' : String(row.daily_pnl),
+    daily_return_pct: row.daily_return_pct == null ? '' : String(row.daily_return_pct),
+  }
+}
+
+function draftSummary(summary?: AccountSummaryInput | AccountSummary | null): SummaryDraft {
+  const returnIsEstimated = summary != null && 'return_source' in summary && summary.return_source === 'estimated'
+  return {
+    equity: summary?.equity == null ? '' : String(summary.equity),
+    daily_pnl: summary?.daily_pnl == null ? '' : String(summary.daily_pnl),
+    daily_return_pct: summary?.daily_return_pct == null || returnIsEstimated ? '' : String(summary.daily_return_pct),
+  }
+}
+
 function formatShares(value: number) {
   return value.toLocaleString('zh-CN')
+}
+
+function formatAmount(value?: number | null) {
+  if (value == null) return '未提供'
+  const amount = Math.abs(value).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  return `${value > 0 ? '+' : value < 0 ? '−' : ''}¥${amount}`
+}
+
+function formatReturn(value?: number | null) {
+  if (value == null) return '未提供'
+  return `${value > 0 ? '+' : value < 0 ? '−' : ''}${Math.abs(value).toLocaleString('zh-CN', { maximumFractionDigits: 4 })}%`
+}
+
+function returnSourceLabel(summary?: AccountSummary | null) {
+  if (summary?.return_source === 'broker') return '券商显示'
+  if (summary?.return_source === 'estimated') return '按总资产估算'
+  return ''
+}
+
+function hasSummaryValue(summary: SummaryDraft) {
+  return summary.equity !== '' || summary.daily_pnl !== '' || summary.daily_return_pct !== ''
+}
+
+function parseOptionalNumber(value: string): number | null | undefined {
+  if (!value.trim()) return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : undefined
 }
 
 function reviewAction(prior: number, current: number) {
@@ -38,7 +84,9 @@ function reviewAction(prior: number, current: number) {
 }
 
 function Review({ detail }: { detail: HoldingsDetail }) {
-  const { comparison, review, notification } = detail
+  const { snapshot, comparison, review, notification } = detail
+  const accountSummary = snapshot.account_summary
+  const closedPositions = snapshot.closed_positions ?? []
   return (
     <section className={section} aria-labelledby="holdings-review">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -48,6 +96,21 @@ function Review({ detail }: { detail: HoldingsDetail }) {
         </span>
       </div>
       {notification.status === 'not_configured' && <Link to="/settings?tab=monitoring&highlight=webhooks" className="mt-2 inline-block text-xs text-accent hover:underline">配置飞书机器人</Link>}
+      <div className="mt-3 grid gap-2 rounded-btn border border-border bg-elevated p-3 sm:grid-cols-3" aria-label="当日账户盈亏">
+        <div><p className="text-xs text-muted">当日总盈亏</p><p className={`mt-1 text-lg font-semibold font-mono ${accountSummary?.daily_pnl == null ? 'text-muted' : accountSummary.daily_pnl > 0 ? 'text-bull' : accountSummary.daily_pnl < 0 ? 'text-bear' : 'text-foreground'}`}>{formatAmount(accountSummary?.daily_pnl)}</p></div>
+        <div><p className="text-xs text-muted">当日盈亏比例</p><p className="mt-1 text-lg font-semibold font-mono text-foreground">{formatReturn(accountSummary?.daily_return_pct)}</p><p className="text-[11px] text-muted">{returnSourceLabel(accountSummary)}</p></div>
+        <div><p className="text-xs text-muted">账户总资产</p><p className="mt-1 text-lg font-semibold font-mono text-foreground">{accountSummary?.equity == null ? '未提供' : `¥${accountSummary.equity.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}</p></div>
+      </div>
+      {accountSummary?.return_source === 'estimated' && <p className="mt-1 text-[11px] leading-relaxed text-muted">盈亏比例由当日盈亏和总资产估算，现金转入转出可能造成差异。</p>}
+      {closedPositions.length > 0 && <div className="mt-3 rounded-btn border border-border p-3">
+        <h3 className="text-xs font-medium text-foreground">当日已确认卖出 <span className="ml-1 font-mono text-muted">{closedPositions.length} 只</span></h3>
+        <ul className="mt-2 flex flex-wrap gap-2 text-xs">{closedPositions.map((closed, index) => <li key={`${closed.symbol}-${index}`} className="rounded-btn bg-elevated px-2 py-1 text-secondary">
+          {closed.name && <span className="mr-1">{closed.name}</span>}<span className="font-mono">{closed.symbol}</span>
+          {closed.daily_pnl != null && <span className="ml-2 font-mono">{formatAmount(closed.daily_pnl)}</span>}
+          {closed.daily_return_pct != null && <span className="ml-1 font-mono">{formatReturn(closed.daily_return_pct)}</span>}
+        </li>)}</ul>
+        <p className="mt-2 text-[11px] leading-relaxed text-muted">确认记录表示当日卖出线索，不含准确卖出股数、成交价或成交时间。</p>
+      </div>}
       <p className="mt-2 text-xs leading-relaxed text-muted">
         {comparison.is_baseline ? '这是该账户的首份持仓基线。下一次确认后可对比净变动。' : `对比 ${comparison.prior_date} 的已确认持仓。净变动只说明数量变化。`}
       </p>
@@ -88,6 +151,8 @@ export function RealHoldingsPage() {
   const [accountInput, setAccountInput] = useState('main')
   const [day, setDay] = useState(today)
   const [rows, setRows] = useState<DraftRow[] | null>(null)
+  const [closedRows, setClosedRows] = useState<ClosedDraft[] | null>(null)
+  const [summary, setSummary] = useState<SummaryDraft | null>(null)
   const [confirmed, setConfirmed] = useState(false)
   const [note, setNote] = useState('')
   const [ocrText, setOcrText] = useState('')
@@ -108,7 +173,7 @@ export function RealHoldingsPage() {
     refetchInterval: query => ['queued', 'sending'].includes(query.state.data?.notification.status ?? '') ? 2000 : false,
   })
   const save = useMutation({
-    mutationFn: (positions: HoldingPosition[]) => api.saveRealHoldings(account, day, { positions, confirmation_note: note.trim() }),
+    mutationFn: (body: HoldingsInput) => api.saveRealHoldings(account, day, { ...body, confirmation_note: note.trim() }),
     onSuccess: result => {
       qc.setQueryData(QK.realHoldingsDetail(account, day), result)
       void qc.invalidateQueries({ queryKey: QK.realHoldingsList(account) })
@@ -124,6 +189,8 @@ export function RealHoldingsPage() {
 
   function clearEditor() {
     setRows(null)
+    setClosedRows(null)
+    setSummary(null)
     setConfirmed(false)
     setNote('')
     setOcrText('')
@@ -139,6 +206,8 @@ export function RealHoldingsPage() {
 
   function beginEdit() {
     setRows((saved?.positions ?? []).map(row => draftPosition(row, ++nextRow.current)))
+    setClosedRows((saved?.closed_positions ?? []).map(row => draftClosedPosition(row, ++nextRow.current, true)))
+    setSummary(draftSummary(saved?.account_summary))
     setNote(saved?.confirmation_note ?? '')
     setConfirmed(false)
   }
@@ -176,15 +245,51 @@ export function RealHoldingsPage() {
         draft.set(key, { ...merged, name: merged.name || detected.name })
       }
       setRows([...draft.values()])
+      const priorCloses = closedRows ?? (saved?.closed_positions ?? []).map(row => draftClosedPosition(row, ++nextRow.current, true))
+      const closeKey = (row: ClosedDraft) => row.symbol.trim().toUpperCase() || (row.name.trim() ? `name:${row.name.trim()}` : `draft-${row.id}`)
+      const closeDraft = new Map<string, ClosedDraft>()
+      priorCloses.forEach(row => closeDraft.set(closeKey(row), row))
+      const detectedCloses = results.flatMap(result => result.closed_candidates ?? [])
+      for (const candidate of detectedCloses) {
+        const detected = draftClosedPosition(candidate, ++nextRow.current)
+        const key = closeKey(detected)
+        const existing = closeDraft.get(key)
+        if (!existing) { closeDraft.set(key, detected); continue }
+        closeDraft.set(key, {
+          ...existing,
+          symbol: existing.symbol || detected.symbol,
+          name: existing.name || detected.name,
+          daily_pnl: existing.daily_pnl !== '' ? existing.daily_pnl : detected.daily_pnl,
+          daily_return_pct: existing.daily_return_pct !== '' ? existing.daily_return_pct : detected.daily_return_pct,
+        })
+      }
+      setClosedRows([...closeDraft.values()])
+      const currentSummary = summary ?? draftSummary(saved?.account_summary)
+      const recognizedSummaries = results.filter(result => result.account_summary).map(result => draftSummary(result.account_summary))
+      const recognizedValue = (field: keyof SummaryDraft) => {
+        const values = [...new Set(recognizedSummaries.map(item => item[field]).filter(Boolean))]
+        return { value: values.length === 1 ? values[0] : '', conflict: values.length > 1 }
+      }
+      const recognizedEquity = recognizedValue('equity')
+      const recognizedPnl = recognizedValue('daily_pnl')
+      const recognizedReturn = recognizedValue('daily_return_pct')
+      const summaryConflict = recognizedEquity.conflict || recognizedPnl.conflict || recognizedReturn.conflict
+      setSummary({
+        equity: currentSummary.equity || recognizedEquity.value,
+        daily_pnl: currentSummary.daily_pnl || recognizedPnl.value,
+        daily_return_pct: currentSummary.daily_return_pct || recognizedReturn.value,
+      })
       if (!rows) setNote(saved?.confirmation_note ?? '')
       setOcrText(results.map(result => result.text).filter(Boolean).join('\n\n'))
       const found = results.reduce((total, result) => total + result.rows.length, 0)
+      const closeCount = detectedCloses.length
       const mobile = results.some(result => result.layout === 'ths_mobile')
       const warnings = [...new Set(results.flatMap(result => result.warnings ?? []))]
+      if (summaryConflict) warnings.push('多张截图的账户汇总数值不一致，冲突项目已留空；请核对后填写。')
       const statusText = !found ? '没有识别到持仓行。可裁剪持仓区域后重试，或手动录入。'
         : conflicting.size ? '部分截图数据不一致，冲突字段已留空，请对照券商截图补齐。'
           : '识别完成。请逐行核对代码、股数和价格，补齐空白字段或删除误识别行。'
-      setNotice([mobile ? '识别为同花顺手机持仓。股数按截图市值除以现价推算。' : '', ...warnings, statusText].filter(Boolean).join(' '))
+      setNotice([mobile ? '识别为同花顺手机持仓。股数按截图市值除以现价推算；零持仓只作当日卖出线索，不会自动确认。' : '', closeCount ? `发现 ${closeCount} 条当日卖出候选，请逐条核对并勾选。` : '', ...warnings, statusText].filter(Boolean).join(' '))
     } finally { setOcrBusy(false) }
   }
 
@@ -208,8 +313,37 @@ export function RealHoldingsPage() {
       seen.add(symbol)
       positions.push({ symbol, quantity, name: row.name.trim(), cost_price: cost, market_price: market })
     }
+    const closedPositions: ClosedPosition[] = []
+    const closedSeen = new Set<string>()
+    for (const [index, row] of (closedRows ?? []).filter(item => item.selected).entries()) {
+      const symbol = row.symbol.trim().toUpperCase()
+      const dailyPnl = parseOptionalNumber(row.daily_pnl)
+      const dailyReturn = parseOptionalNumber(row.daily_return_pct)
+      if (!symbolPattern.test(symbol) || closedSeen.has(symbol)) {
+        setError(`请核对第 ${index + 1} 条当日卖出候选。证券代码需含 .SH、.SZ 或 .BJ，且不能重复。`)
+        return
+      }
+      if (dailyPnl === undefined || dailyReturn === undefined) {
+        setError(`请核对 ${symbol} 的当日盈亏或盈亏比例。`)
+        return
+      }
+      closedSeen.add(symbol)
+      closedPositions.push({ symbol, name: row.name.trim(), daily_pnl: dailyPnl, daily_return_pct: dailyReturn })
+    }
+    const summaryDraft = summary ?? draftSummary()
+    const equity = parseOptionalNumber(summaryDraft.equity)
+    const dailyPnl = parseOptionalNumber(summaryDraft.daily_pnl)
+    const dailyReturn = parseOptionalNumber(summaryDraft.daily_return_pct)
+    if (equity === undefined || (equity !== null && equity < 0) || dailyPnl === undefined || dailyReturn === undefined) {
+      setError('请核对账户总资产、当日总盈亏和盈亏比例。总资产不能小于 0，其他数值须为有效数字。')
+      return
+    }
     setError('')
-    save.mutate(positions)
+    save.mutate({
+      positions,
+      closed_positions: closedPositions,
+      account_summary: hasSummaryValue(summaryDraft) ? { equity, daily_pnl: dailyPnl, daily_return_pct: dailyReturn } : null,
+    })
   }
 
   return (
@@ -262,6 +396,19 @@ export function RealHoldingsPage() {
                 }}><Plus className="h-3.5 w-3.5" />添加一行</button>
               </div>
               {notice && <p className="mt-2 text-xs text-warning" role="status">{notice}</p>}
+              <div className="mt-3 rounded-btn border border-border p-3" aria-labelledby="account-summary-editor">
+                <h3 id="account-summary-editor" className="text-sm font-medium text-foreground">当日账户总盈亏</h3>
+                <p className="mt-1 text-xs leading-relaxed text-muted">可核对并修改券商截图中的金额和比例；未识别或未填写的项目保持“未提供”，不会按 0 保存。</p>
+                <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                  {([
+                    ['equity', '账户总资产（元）'], ['daily_pnl', '当日总盈亏（元）'], ['daily_return_pct', '当日盈亏比例（%，如 -0.3）'],
+                  ] as const).map(([field, label]) => <label key={field} className="grid gap-1 text-xs text-muted">{label}
+                    <input aria-label={label} type="number" step="any" min={field === 'equity' ? '0' : undefined} className={input} value={summary?.[field] ?? ''} disabled={busy}
+                      onChange={event => { setConfirmed(false); setSummary({ ...(summary ?? draftSummary()), [field]: event.target.value }) }} />
+                  </label>)}
+                </div>
+                {saved?.account_summary?.return_source === 'estimated' && <p className="mt-2 text-[11px] leading-relaxed text-muted">上次比例为估算值，编辑总资产或当日盈亏后会重新计算；券商现金流可能使估算与实际比例不同。</p>}
+              </div>
               {rows.length ? <div className="mt-3 overflow-x-auto rounded-btn border border-border">
                 <table className="w-full min-w-[35rem] text-left text-xs">
                   <thead className="bg-elevated text-muted"><tr><th className="px-2 py-2">证券代码</th><th className="px-2 py-2">名称</th><th className="px-2 py-2">持仓股数</th><th className="px-2 py-2">成本价（选填）</th><th className="px-2 py-2">截图现价（选填）</th><th aria-label="移除" /></tr></thead>
@@ -280,6 +427,35 @@ export function RealHoldingsPage() {
                   </tr>)}</tbody>
                 </table>
               </div> : <p className="mt-3 rounded-btn bg-elevated p-3 text-xs text-muted">当前无持仓行。账户空仓时可直接确认，仍有持仓时请添加或上传截图。</p>}
+              <div className="mt-3 rounded-btn border border-border p-3" aria-labelledby="closed-candidates-heading">
+                <h3 id="closed-candidates-heading" className="text-sm font-medium text-foreground">当日卖出候选（可选）</h3>
+                <p className="mt-1 text-xs leading-relaxed text-warning">截图中的零持仓只提供线索。请逐条勾选确实在当日卖出的证券，并核对代码；该记录不包含准确卖出股数、成交价格或时间。</p>
+                {closedRows?.length ? <ul className="mt-3 space-y-3">{closedRows.map((row, index) => <li key={row.id} className="rounded-btn bg-elevated p-3">
+                  <label className="flex items-start gap-2 text-xs text-secondary">
+                    <input type="checkbox" aria-label={`确认第 ${index + 1} 条为当日已卖出`} className="mt-0.5 accent-accent" checked={row.selected} disabled={busy}
+                      onChange={event => { setConfirmed(false); setClosedRows(closedRows.map(item => item.id === row.id ? { ...item, selected: event.target.checked } : item)) }} />
+                    <span>确认这是该账户当日已卖出的证券</span>
+                  </label>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                    <label className="grid gap-1 text-xs text-muted">第 {index + 1} 条卖出候选证券代码
+                      <input aria-label={`第 ${index + 1} 条卖出候选证券代码`} type="text" maxLength={10} placeholder="600000.SH" className={`${input} font-mono`} value={row.symbol} disabled={busy}
+                        onChange={event => { setConfirmed(false); setClosedRows(closedRows.map(item => item.id === row.id ? { ...item, symbol: event.target.value } : item)) }} />
+                    </label>
+                    <label className="grid gap-1 text-xs text-muted">第 {index + 1} 条卖出候选名称
+                      <input aria-label={`第 ${index + 1} 条卖出候选名称`} type="text" maxLength={80} className={input} value={row.name} disabled={busy}
+                        onChange={event => { setConfirmed(false); setClosedRows(closedRows.map(item => item.id === row.id ? { ...item, name: event.target.value } : item)) }} />
+                    </label>
+                    <label className="grid gap-1 text-xs text-muted">当日盈亏（元，选填）
+                      <input aria-label={`第 ${index + 1} 条卖出候选当日盈亏`} type="number" step="any" className={input} value={row.daily_pnl} disabled={busy}
+                        onChange={event => { setConfirmed(false); setClosedRows(closedRows.map(item => item.id === row.id ? { ...item, daily_pnl: event.target.value } : item)) }} />
+                    </label>
+                    <label className="grid gap-1 text-xs text-muted">当日盈亏比例（%，选填）
+                      <input aria-label={`第 ${index + 1} 条卖出候选盈亏比例`} type="number" step="any" className={input} value={row.daily_return_pct} disabled={busy}
+                        onChange={event => { setConfirmed(false); setClosedRows(closedRows.map(item => item.id === row.id ? { ...item, daily_return_pct: event.target.value } : item)) }} />
+                    </label>
+                  </div>
+                </li>)}</ul> : <p className="mt-2 text-xs text-muted">暂无识别到的零持仓卖出候选。可以只确认持仓和账户盈亏。</p>}
+              </div>
               {ocrText && <details className="mt-3 text-xs text-muted"><summary className="cursor-pointer">对照 OCR 原文</summary><pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded-btn bg-base p-2 text-xs">{ocrText}</pre></details>}
               <label className="mt-3 grid gap-1 text-xs text-muted">交易计划与操作原因（选填，仅本地显示）
                 <textarea className={`${input} min-h-16 text-xs`} value={note} onChange={event => setNote(event.target.value)} maxLength={500} disabled={busy} placeholder="记录操作是否符合计划，以及截图中看不到的买卖原因。" />

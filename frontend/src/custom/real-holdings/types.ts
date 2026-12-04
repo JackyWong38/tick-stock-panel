@@ -6,12 +6,32 @@ export interface HoldingPosition {
   market_price?: number | null
 }
 
+export interface ClosedPosition {
+  symbol: string
+  name?: string | null
+  daily_pnl?: number | null
+  daily_return_pct?: number | null
+}
+
+export interface AccountSummaryInput {
+  equity?: number | null
+  daily_pnl?: number | null
+  daily_return_pct?: number | null
+}
+
+export interface AccountSummary extends AccountSummaryInput {
+  return_source?: 'broker' | 'estimated' | null
+}
+
 export interface HoldingsInput {
   positions: HoldingPosition[]
   confirmation_note?: string
+  closed_positions?: ClosedPosition[]
+  account_summary?: AccountSummaryInput | null
 }
 
-export interface HoldingsSnapshot extends HoldingsInput {
+export interface HoldingsSnapshot extends Omit<HoldingsInput, 'account_summary'> {
+  account_summary?: AccountSummary | null
   account_id: string
   snapshot_date: string
   confirmed_at: string
@@ -50,4 +70,6 @@ export interface HoldingsOcr {
   text: string
   layout?: 'ths_mobile'
   warnings?: string[]
+  closed_candidates?: ClosedPosition[]
+  account_summary?: AccountSummaryInput | null
 }

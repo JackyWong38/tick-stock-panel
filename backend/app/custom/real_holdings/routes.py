@@ -54,10 +54,43 @@ class PositionInput(BaseModel):
         return value
 
 
+class ClosedPositionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(min_length=6, max_length=10)
+    name: str | None = Field(default=None, max_length=80)
+    daily_pnl: float | None = None
+    daily_return_pct: float | None = None
+
+    @field_validator("daily_pnl", "daily_return_pct", mode="before")
+    @classmethod
+    def finite_daily_value(cls, value):
+        if value is not None and (isinstance(value, bool) or not math.isfinite(float(value))):
+            raise ValueError("盈亏和收益率须为有限数字")
+        return value
+
+
+class AccountSummaryInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    equity: float | None = Field(default=None, ge=0)
+    daily_pnl: float | None = None
+    daily_return_pct: float | None = None
+
+    @field_validator("equity", "daily_pnl", "daily_return_pct", mode="before")
+    @classmethod
+    def finite_summary_value(cls, value):
+        if value is not None and (isinstance(value, bool) or not math.isfinite(float(value))):
+            raise ValueError("账户资产、盈亏和收益率须为有限数字")
+        return value
+
+
 class ConfirmSnapshotInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     positions: list[PositionInput] = Field(max_length=500)
+    closed_positions: list[ClosedPositionInput] = Field(default_factory=list, max_length=500)
+    account_summary: AccountSummaryInput | None = None
     confirmation_note: str | None = Field(default=None, max_length=500)
 
 
@@ -120,6 +153,14 @@ def build_router() -> APIRouter:
             if not isinstance(result, dict) or not isinstance(result.get("rows"), list):
                 raise ValueError("OCR 返回格式无效")
             response = {"text": str(result.get("text") or ""), "rows": result["rows"]}
+            if "closed_candidates" in result:
+                candidates = HoldingsStore.sanitize_ocr_closed_candidates(result["closed_candidates"])
+                if candidates is not None:
+                    response["closed_candidates"] = candidates
+            if "account_summary" in result:
+                summary = HoldingsStore.sanitize_ocr_account_summary(result["account_summary"])
+                if summary is not None:
+                    response["account_summary"] = summary
             if result.get("layout") == "ths_mobile":
                 response.update(layout="ths_mobile", warnings=result.get("warnings", []))
             return response
@@ -179,6 +220,10 @@ def build_router() -> APIRouter:
                 snapshot_date,
                 [position.model_dump() for position in body.positions],
                 body.confirmation_note,
+                closed_positions=[position.model_dump() for position in body.closed_positions],
+                account_summary=body.account_summary.model_dump() if body.account_summary else None,
+                closed_positions_provided="closed_positions" in body.model_fields_set,
+                account_summary_provided="account_summary" in body.model_fields_set,
                 feishu_configured=feishu_is_configured(),
             )
         except ValueError as exc:
