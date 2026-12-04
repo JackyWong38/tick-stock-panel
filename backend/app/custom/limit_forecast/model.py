@@ -7,22 +7,26 @@ from datetime import date
 
 import polars as pl
 
+from . import context
+
 THRESHOLD = 0.20
 LEGACY_THRESHOLD = 0.40
 MIN_SAMPLES = 30
-VARIANTS = ("cohort", "streak", "streak-shrunk", "breadth", "playbook")
-CONTEXT_COLUMNS = ("market", "turnover_band", "prior_cohort")
+VARIANTS = ("cohort", "streak", "streak-shrunk", "breadth", "playbook", "context", "context-sector")
+CONTEXT_COLUMNS = ("market", "turnover_band", "prior_cohort", *context.FACTORS)
 FEATURE_COLUMNS = [
     "symbol",
     "date",
     "raw_close",
     "raw_high",
+    "raw_low",
     "limit_up_price",
     "volume",
     "consecutive_limit_ups",
     "change_pct",
     "quote_ts",
     "turnover_rate",
+    "vol_ratio_5d",
 ]
 _REQUIRED = {"symbol", "date", "raw_close", "raw_high", "limit_up_price", "volume"}
 _BASE_REASONS = {
@@ -45,7 +49,14 @@ def features(frame: pl.DataFrame) -> pl.DataFrame:
         if "consecutive_limit_ups" in frame.columns
         else pl.lit(0)
     )
-    gain = pl.col("change_pct").fill_null(0) if "change_pct" in frame.columns else pl.lit(0.0)
+    def finite_column(name: str) -> pl.Expr:
+        if name not in frame.columns:
+            return pl.lit(None, dtype=pl.Float64)
+        col = pl.col(name).cast(pl.Float64, strict=False)
+        return pl.when(col.is_finite()).then(col)
+
+    gain = finite_column("change_pct")
+    low, ratio = finite_column("raw_low"), finite_column("vol_ratio_5d")
     turnover = (
         pl.col("turnover_rate").cast(pl.Float64)
         if "turnover_rate" in frame.columns
@@ -98,6 +109,10 @@ def features(frame: pl.DataFrame) -> pl.DataFrame:
             .alias("streak"),
             band.alias("turnover_band"),
             turnover.alias("turnover"),
+            gain.alias("gain"),
+            pl.when((high > low) & (raw >= low) & (raw <= high))
+            .then((raw - low) / (high - low)).alias("range_position"),
+            pl.when(ratio > 0).then(ratio).alias("volume_ratio"),
         )
         .unique(["symbol", "date"], keep="last")
     )
@@ -127,7 +142,7 @@ def features(frame: pl.DataFrame) -> pl.DataFrame:
     return observed.join(breadth, on="date")
 
 
-def examples(frame: pl.DataFrame, next_days: dict[date, date]) -> pl.DataFrame:
+def examples(frame: pl.DataFrame, next_days: dict[date, date], membership: pl.DataFrame | None = None) -> pl.DataFrame:
     observed = features(frame)
     if observed.is_empty() or not next_days:
         return pl.DataFrame()
@@ -142,7 +157,8 @@ def examples(frame: pl.DataFrame, next_days: dict[date, date]) -> pl.DataFrame:
         pl.col("target").alias("date"), pl.col("date").alias("prior_date")
     )
     return (
-        observed.join(mapping, on="date")
+        context.enrich(observed, {target: day for day, target in next_days.items()}, membership)
+        .join(mapping, on="date")
         .join(actual, on=["symbol", "target"])
         .join(previous_days, on="date", how="left")
         .join(prior, on=["symbol", "prior_date"], how="left")
@@ -158,6 +174,7 @@ class CohortModel:
     variant: str
     breadth: dict[tuple, tuple[int, int]] = field(default_factory=dict)
     playbook: dict[tuple, tuple[int, int]] = field(default_factory=dict)
+    contextual: dict[str, dict[tuple, tuple[int, int]]] = field(default_factory=dict)
 
     def estimate(
         self,
@@ -166,6 +183,10 @@ class CohortModel:
         market: str = "unknown",
         turnover: str = "unknown",
         prior: str = "unknown",
+        sentiment: str = "unknown",
+        rotation: str = "unknown",
+        strength: str = "unknown",
+        support: str = "unknown",
     ) -> tuple[float, int, tuple[str, ...]] | None:
         count, hits = self.broad.get(cohort, (0, 0))
         if count < MIN_SAMPLES:
@@ -179,13 +200,13 @@ class CohortModel:
                 probability = (fine_hits + shrinkage * probability) / (fine_count + shrinkage)
                 count = fine_count
                 used.append("streak")
-        if self.variant in ("breadth", "playbook") and market != "unknown":
+        if self.variant in ("breadth", "playbook", "context", "context-sector") and market != "unknown":
             refined_count, refined_hits = self.breadth.get((cohort, streak, market), (0, 0))
             if refined_count >= 60:
                 probability = (refined_hits + 120 * probability) / (refined_count + 120)
                 count = refined_count
                 used.append("breadth")
-        if self.variant == "playbook" and turnover != "unknown" and prior != "unknown":
+        if self.variant in ("playbook", "context", "context-sector") and turnover != "unknown" and prior != "unknown":
             refined_count, refined_hits = self.playbook.get(
                 (cohort, streak, turnover, prior), (0, 0)
             )
@@ -193,6 +214,19 @@ class CohortModel:
                 probability = (refined_hits + 120 * probability) / (refined_count + 120)
                 count = refined_count
                 used.append("playbook")
+        if self.variant in ("context", "context-sector"):
+            refined = []
+            for key, value in zip(context.FACTORS, (sentiment, rotation, strength, support), strict=True):
+                if key == "rotation" and self.variant != "context-sector":
+                    continue
+                n, h = self.contextual.get(key, {}).get((cohort, streak, value), (0, 0))
+                if value != "unknown" and n >= 100:
+                    refined.append(((h + 160 * probability) / (n + 160), n))
+                    used.append(key)
+            if refined:
+                # Blend rather than sum correlated effects from the same quote.
+                probability = (probability + sum(p for p, _ in refined) / len(refined)) / 2
+                count = min(count, *(n for _, n in refined))
         return probability, count, tuple(used)
 
     def predict(self, cohort: str, streak: int) -> tuple[float, int] | None:
@@ -217,6 +251,7 @@ def reasons(row: dict, used: tuple[str, ...], count: int) -> list[str]:
         result.append(f"{prior}，当前换手 {row['turnover']:.1f}%（参与概率）")
     elif row["prior_cohort"] == "opened" and cohort == "sealed":
         result.append("上一交易日触板未封，本交易日封板（观察）")
+    result.extend(context.reasons(row, used))
     result.append(f"估算使用 {count} 条已核验的历史同类样本")
     return result
 
@@ -227,10 +262,17 @@ def fit(data: pl.DataFrame, variant: str) -> CohortModel:
         pl.len().alias("n"), pl.col("actual").sum().alias("hits")
     )
 
-    def group_counts(keys: tuple[str, ...]) -> dict[tuple, tuple[int, int]]:
+    def group_counts(keys: tuple[str, ...], *, require_days: bool = False) -> dict[tuple, tuple[int, int]]:
         if not set(keys).issubset(data.columns):
             return {}
-        groups = data.group_by(*keys).agg(pl.len(), pl.col("actual").sum())
+        grouped = data.group_by(*keys)
+        metrics = [pl.len(), pl.col("actual").sum()]
+        if require_days:
+            if "date" not in data.columns:
+                return {}
+            groups = grouped.agg(*metrics, pl.col("date").n_unique().alias("days")).filter(pl.col("days") >= 10).drop("days")
+        else:
+            groups = grouped.agg(*metrics)
         return {tuple(row[:-2]): (row[-2], row[-1]) for row in groups.iter_rows()}
 
     return CohortModel(
@@ -240,6 +282,7 @@ def fit(data: pl.DataFrame, variant: str) -> CohortModel:
         variant,
         group_counts(("cohort", "streak", "market")),
         group_counts(("cohort", "streak", "turnover_band", "prior_cohort")),
+        {key: group_counts(("cohort", "streak", key), require_days=key == "rotation") for key in context.FACTORS},
     )
 
 

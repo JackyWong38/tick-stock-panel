@@ -17,15 +17,16 @@ from tivelo_contracts.errors import TiveloError
 from tivelo_market_cn.calendar import CNCalendar
 from tivelo_market_cn.presets import compile_calendar, installed_calendar_presets
 
-from app.custom.limit_forecast import model
+from app.custom.limit_forecast import context, model
 from app.market_time import CN_TZ, cn_now
 from app.services import ai_provider
+from app.services.rps_rotation import _load_concept_map_df
 
 logger = logging.getLogger(__name__)
 # The existing A-share pipeline waits for fixed-price after-hours trading.
 _CLOSE_READY = clock(15, 40)
 _FIELDS = ("as_of", "feature_date", "target_date", "model_version", "covered", "universe")
-_MODEL_FAMILY = "cohort-v2"
+_MODEL_FAMILY = "cohort-v3"
 
 
 def _pack(value) -> bytes:
@@ -132,7 +133,9 @@ class ForecastRuntime:
         self.model_version = ""
         self.daily_key: tuple | None = None
         self.prior_key: date | None = None
-        self.prior_states: dict[str, str] = {}
+        self.prior_features = pl.DataFrame()
+        self.membership_day: date | None = None
+        self.membership = pl.DataFrame()
         self.next_maintenance = 0.0
         self.next_train = 0.0
         with closing(self._db()) as db, db:
@@ -152,6 +155,9 @@ class ForecastRuntime:
                 );
                 CREATE TABLE IF NOT EXISTS weekly (
                     week TEXT PRIMARY KEY, metrics BLOB NOT NULL, report TEXT, last_attempt TEXT
+                );
+                CREATE TABLE IF NOT EXISTS sector_membership (
+                    feature TEXT PRIMARY KEY, members BLOB NOT NULL
                 );
             """)
             old = db.execute(
@@ -322,6 +328,7 @@ class ForecastRuntime:
             end = now if live else datetime.combine(today, clock(15), tzinfo=CN_TZ)
             if end - as_of > timedelta(minutes=5) or self.live_stamp == as_of.isoformat():
                 return
+            frame = frame.filter(pl.col("quote_ts") >= newest - 300_000)
         else:
             frame = self.repo.get_enriched_range(today, today, columns=model.FEATURE_COLUMNS)
             if frame is None:
@@ -345,7 +352,8 @@ class ForecastRuntime:
         pairs = {
             day: next_days[day] for day in sessions if day in next_days and next_days[day] <= cutoff
         }
-        training = model.examples(frame, pairs)
+        membership = self._historical_memberships(sessions[0], sessions[-1])
+        training = model.examples(frame, pairs, membership)
         if training.is_empty() or training.height < 500 or not training["actual"].any():
             return
         monday = today - timedelta(days=today.weekday())
@@ -356,6 +364,8 @@ class ForecastRuntime:
             ).fetchone()
             prior_metrics = _unpack(previous[1]) if previous else {}
             variant = prior_metrics.get("variant", "cohort")
+            if variant not in model.VARIANTS:
+                variant = "cohort"
             upgrade = (
                 previous
                 and previous[0] == week
@@ -398,22 +408,68 @@ class ForecastRuntime:
         self.model_day = today
         self.model_version = f"{_MODEL_FAMILY}/{variant}/{cutoff.isoformat()}"
 
-    def _previous_states(self, day: date) -> dict[str, str]:
+    @staticmethod
+    def _membership_frame(day: date, rows: list) -> pl.DataFrame:
+        return pl.DataFrame(rows, schema=["symbol", "sector"], orient="row").with_columns(
+            pl.lit(day).alias("date"),
+        )
+
+    def _historical_memberships(self, start: date, end: date) -> pl.DataFrame:
+        with closing(self._db()) as db:
+            records = db.execute(
+                "SELECT feature, members FROM sector_membership WHERE feature BETWEEN ? AND ?",
+                (start.isoformat(), end.isoformat()),
+            ).fetchall()
+        return pl.concat([
+            self._membership_frame(date.fromisoformat(day), _unpack(saved)) for day, saved in records
+        ]) if records else pl.DataFrame()
+
+    def _day_membership(self, day: date) -> pl.DataFrame:
+        if self.membership_day == day:
+            return self.membership
+        self.membership = self._historical_memberships(day, day)
+        if self.membership.is_empty() and getattr(self.repo, "store", None) is not None:
+            try:
+                industries, _ = _load_concept_map_df(self.repo, "industry")
+            except (OSError, pl.exceptions.PolarsError):
+                logger.warning("Forecast industry membership unavailable")
+                industries = pl.DataFrame()
+            if not industries.is_empty():
+                valid = (
+                    industries.filter(pl.col("_sym_up").str.contains(r"^\d{6}\.(SH|SZ|BJ)$"))
+                    .select(pl.col("_sym_up").alias("symbol"),
+                            pl.col("industry").str.split("-").list.first().str.strip_chars().alias("sector"))
+                    .filter(pl.col("sector").str.len_chars() > 0)
+                    .group_by("symbol").agg(pl.col("sector").unique())
+                    .filter(pl.col("sector").list.len() == 1)
+                    .with_columns(pl.col("sector").list.first())
+                )
+                if not valid.is_empty():
+                    with closing(self._db()) as db, db:
+                        db.execute("INSERT OR IGNORE INTO sector_membership VALUES (?, ?)",
+                                   (day.isoformat(), _pack(valid.rows())))
+                        db.execute("DELETE FROM sector_membership WHERE feature < ?",
+                                   ((day - timedelta(days=180)).isoformat(),))
+                    self.membership = self._historical_memberships(day, day)
+        self.membership_day = day
+        return self.membership
+
+    def _previous_features(self, day: date) -> pl.DataFrame:
         if self.prior_key == day:
-            return self.prior_states
+            return self.prior_features
         previous = max((session for session in self.sessions if session < day), default=None)
         if previous is None:
-            return {}
+            return pl.DataFrame()
         frame = self.repo.get_enriched_range(previous, previous, columns=model.FEATURE_COLUMNS)
         if frame is not None and not frame.is_empty():
             observed = model.features(frame)
             if not observed.is_empty():
-                rows = observed.filter(pl.col("date") == previous).select("symbol", "cohort")
+                rows = observed.filter(pl.col("date") == previous)
                 if not rows.is_empty():
-                    self.prior_states = dict(rows.iter_rows())
+                    self.prior_features = rows
                     self.prior_key = day
-                    return self.prior_states
-        return {}
+                    return rows
+        return pl.DataFrame()
 
     def _capture(
         self, frame: pl.DataFrame, day: date, target: date, as_of: datetime, *, final: bool
@@ -435,7 +491,17 @@ class ForecastRuntime:
         alternatives = (
             tuple(replace(model_, variant=variant) for variant in model.VARIANTS) if final else ()
         )
-        prior = self._previous_states(day)
+        previous = self._previous_features(day)
+        membership = self._day_membership(day)
+        if previous.is_empty():
+            feature_rows = context.enrich(feature_rows, {}, membership)
+            prior = {}
+        else:
+            feature_rows = context.enrich(
+                pl.concat([previous, feature_rows], how="vertical_relaxed"),
+                {day: previous["date"][0]}, membership,
+            ).filter(pl.col("date") == day)
+            prior = dict(previous.select("symbol", "cohort").iter_rows())
         shadow = {}
         rows = []
         for row in feature_rows.iter_rows(named=True):

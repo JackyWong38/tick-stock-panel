@@ -6,7 +6,7 @@ import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 
-from app.custom.limit_forecast import model, runtime
+from app.custom.limit_forecast import context, model, runtime
 from app.main import app
 from app.market_time import CN_TZ
 
@@ -134,6 +134,78 @@ def test_market_breadth_and_prior_state_never_read_target_day():
         "unknown",
     )
     assert fr["target"] == monday and fr["actual"] is True
+
+
+def test_context_uses_exact_previous_session_and_dated_industry_membership():
+    prior, day, target = date(2026, 11, 27), date(2026, 11, 30), date(2026, 12, 1)
+    symbols = [f"S{i}" for i in range(550)]
+    before = bars(prior, [(symbol, 10, 11, 100) for symbol in symbols]).with_columns(
+        pl.Series("change_pct", [-0.04] * 12 + [-0.01] * 538)
+    )
+    today = bars(day, [(symbol, 10.8, 11, 100) for symbol in symbols]).with_columns(
+        pl.Series("change_pct", [0.06] * 12 + [0.01] * 538),
+        pl.lit(9.5).alias("raw_low"), pl.lit(11.0).alias("raw_high"), pl.lit(1.4).alias("vol_ratio_5d"),
+    )
+    following = bars(target, [(symbol, 11, 11, 100) for symbol in symbols]).with_columns(
+        pl.lit(-0.9).alias("change_pct")
+    )
+    frame = pl.concat([before, today, following], how="diagonal_relaxed")
+    industries = pl.DataFrame({"date": [day] * 12, "symbol": symbols[:12], "sector": ["示例行业"] * 12})
+    example = model.examples(frame, {prior: day, day: target}, industries)
+    stock = example.filter((pl.col("date") == day) & (pl.col("symbol") == symbols[0])).row(0, named=True)
+    assert (stock["sentiment"], stock["rotation"], stock["strength"], stock["support"]) == (
+        "warming", "rotating_in", "leading", "absorbing",
+    )
+    assert stock["advance_delta"] == 1 and stock["relative_gain"] == pytest.approx(0.05)
+    assert stock["sector_delta"] == pytest.approx(0.08)
+    assert "量价承接代理（观察）" in " ".join(model.reasons(stock, ("cohort",), 100))
+    without_archive = model.examples(frame, {prior: day, day: target})
+    assert without_archive["rotation"].unique().to_list() == ["unknown"]
+    missing_prior = context.enrich(model.features(today), {day: prior}, industries)
+    assert missing_prior["sentiment"].unique().to_list() == ["unknown"]
+    assert missing_prior["rotation"].unique().to_list() == ["unknown"]
+
+
+def test_context_learns_independently_and_rotation_needs_multiple_dates():
+    rows = []
+    for i in range(30):
+        for j in range(160):
+            strong = j < 80
+            rows.append({
+                "date": date(2026, 10, 1) + timedelta(days=i),
+                "target": date(2026, 10, 2) + timedelta(days=i),
+                "cohort": "sealed", "streak": 1, "actual": strong and j % 2 == 0,
+                "strength": "leading" if strong else "lagging",
+                "rotation": "firm" if strong else "soft",
+            })
+    frame = pl.DataFrame(rows)
+    candidate = model.fit(frame, "context")
+    lead = candidate.estimate("sealed", 1, strength="leading", rotation="firm")
+    weak = candidate.estimate("sealed", 1, strength="lagging")
+    assert lead[0] > weak[0]
+    assert lead[2][-1] == "strength" and "rotation" not in lead[2]
+    sector = model.fit(frame, "context-sector")
+    assert "rotation" in sector.estimate("sealed", 1, rotation="firm")[2]
+    brief = model.fit(frame.head(160 * 9), "context-sector")
+    assert "rotation" not in brief.estimate("sealed", 1, rotation="firm")[2]
+    weekly = model.weekly_candidate(frame, "cohort")
+    assert weekly["adopted"] and weekly["candidate"] in {"context", "context-sector"}
+
+
+def test_forecast_freezes_sector_members_and_never_backfills_old_dates(tmp_path, monkeypatch):
+    first, later = date(2026, 11, 27), date(2026, 11, 30)
+    sector = "电子"
+    def industries(_repo, _kind):
+        return pl.DataFrame({"_sym_up": ["600000.SH"], "industry": [f"{sector}-细分"]}), 1
+
+    monkeypatch.setattr(runtime, "_load_concept_map_df", industries)
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    service = runtime.ForecastRuntime(repo, tmp_path)
+    assert service._day_membership(later)["sector"].to_list() == ["电子"]
+    sector = "医药"
+    restored = runtime.ForecastRuntime(repo, tmp_path)
+    assert restored._day_membership(later)["sector"].to_list() == ["电子"]
+    assert restored._historical_memberships(first, first).is_empty()
 
 
 def test_pins_close_snapshot_and_reviews_confirmed_market_outcomes(tmp_path, monkeypatch):
