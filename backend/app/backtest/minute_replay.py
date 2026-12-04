@@ -11,10 +11,12 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as wall_time
 
 import polars as pl
 from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
@@ -92,6 +94,95 @@ def _trigger_hhmm(value) -> str:
     return text[-5:] if text else ""
 
 
+def _next_trading_minute(value) -> datetime | None:
+    """Return the immediate next A-share minute timestamp on the same day."""
+    if isinstance(value, datetime):
+        trigger = value
+    elif isinstance(value, str):
+        try:
+            trigger = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    else:
+        return None
+
+    if trigger.tzinfo is not None:
+        from app.market_time import CN_TZ
+
+        trigger = trigger.astimezone(CN_TZ).replace(tzinfo=None)
+    if trigger.second or trigger.microsecond:
+        return None
+
+    current = trigger.time()
+    if current == wall_time(11, 30):
+        return trigger.replace(hour=13, minute=1)
+    if wall_time(9, 30) <= current < wall_time(11, 30):
+        return trigger + timedelta(minutes=1)
+    if wall_time(13, 0) <= current < wall_time(15, 0):
+        return trigger + timedelta(minutes=1)
+    return None
+
+
+def _next_open_prices(history: pl.DataFrame, rows: list[dict]) -> dict[tuple[str, datetime], float]:
+    """Resolve opt-in fills with one candidate-symbol minute projection/join.
+
+    An exact next-bar timestamp is required. Missing bars, duplicate bars, and
+    invalid opens fail closed; later bars are never searched as a substitute.
+    """
+    if history.is_empty() or not {"symbol", "datetime", "open"}.issubset(history.columns):
+        return {}
+
+    requested = list(
+        dict.fromkeys(
+            (str(row["symbol"]), fill_time)
+            for row in rows
+            if row.get("symbol")
+            and (fill_time := _next_trading_minute(row.get("last_datetime"))) is not None
+        )
+    )
+    if not requested:
+        return {}
+
+    expected = pl.DataFrame(
+        {
+            "symbol": [item[0] for item in requested],
+            "_fill_datetime": [item[1] for item in requested],
+        },
+        schema={"symbol": pl.Utf8, "_fill_datetime": pl.Datetime("us")},
+    )
+    symbols = expected.get_column("symbol").unique().to_list()
+    try:
+        candidate_bars = history.select(
+            pl.col("symbol").cast(pl.Utf8),
+            pl.col("datetime").cast(pl.Datetime("us")),
+            "open",
+        ).filter(pl.col("symbol").is_in(symbols)).with_columns(
+            pl.lit(1).alias("_bar_present")
+        )
+        joined = expected.join(
+            candidate_bars,
+            left_on=["symbol", "_fill_datetime"],
+            right_on=["symbol", "datetime"],
+            how="left",
+        )
+        matched = joined.group_by(
+            ["symbol", "_fill_datetime"], maintain_order=True
+        ).agg(
+            pl.col("_bar_present").sum().alias("_bar_count"),
+            pl.col("open").first().alias("_open"),
+        )
+    except pl.exceptions.PolarsError:
+        return {}
+    result: dict[tuple[str, datetime], float] = {}
+    for symbol, fill_datetime, bar_count, open_price in matched.iter_rows():
+        if bar_count != 1 or open_price is None:
+            continue
+        price = float(open_price)
+        if math.isfinite(price) and price > 0:
+            result[(str(symbol), fill_datetime)] = price
+    return result
+
+
 def _scalar_limit_up_price(prev_close: float, limit_pct: float) -> float:
     """与 polars_limit_price 同口径的标量涨停价 (整数分半进位)。"""
     cents = int(prev_close * 100 + 0.5)
@@ -101,13 +192,13 @@ def _scalar_limit_up_price(prev_close: float, limit_pct: float) -> float:
 
 @dataclass
 class MinuteReplayHit:
-    """一个盘中入场信号: 触发分钟收盘买入。"""
+    """一个盘中入场信号及回放成交价。"""
 
     trade_date: date
     symbol: str
     # 前复权口径入场价 — 分钟K读取路径已返回复权价系, 与日线出场价同尺度。
     entry_price: float
-    trigger_time: str  # "HH:MM" — 触发分钟K的时间戳
+    trigger_time: str  # "HH:MM" — 成交时刻; 普通策略与信号同分钟
     score: float = 0.0
 
 
@@ -264,18 +355,33 @@ class MinuteSignalReplayer:
 
             result.replayed_days += 1
             result.strategy_matches += len(run_result.rows)
+            use_next_open = strategy.meta.get("minute_entry_fill") == "next_open"
+            next_open_prices = (
+                _next_open_prices(history, run_result.rows) if use_next_open else {}
+            )
             for row in run_result.rows:
                 symbol = row.get("symbol")
                 close = row.get("close")
-                if not symbol or close is None or float(close) <= 0:
+                trigger = row.get("last_datetime")
+                if not symbol:
                     continue
-                minute_close = float(close)
+                symbol = str(symbol)
+                entry_time = trigger
+                if use_next_open:
+                    next_minute = _next_trading_minute(trigger)
+                    minute_entry = next_open_prices.get((symbol, next_minute))
+                    if minute_entry is None:
+                        continue
+                    entry_time = next_minute
+                else:
+                    if close is None or float(close) <= 0:
+                        continue
+                    minute_entry = float(close)
                 name = prev_name.get(str(symbol), "")
                 prev = prev_raw_close.get(str(symbol))
-                # 涨停拒买: 触发分钟收盘已达当日涨停价 (按 T-1 原始收盘 + 板块规则)。
-                # 分钟 close 为运行所选的复权口径, 涨停价按原始价格比较。
+                # 涨停拒买按真实候选成交价判断; 分钟价格先按当天复权比例换回原始尺度。
                 adj = adj_factor.get(str(symbol), 1.0)
-                minute_raw = minute_close / adj if adj and adj > 0 else minute_close
+                minute_raw = minute_entry / adj if adj and adj > 0 else minute_entry
                 if prev is not None and prev > 0:
                     # 除权日涨停参考价 = raw_prev × f_prev / f_today = raw_prev / ex_factor
                     # (与 matrix/pipeline 的除权参考价同口径); 直接用 raw_prev 会把
@@ -292,14 +398,12 @@ class MinuteSignalReplayer:
                     if minute_raw >= limit_up - 1e-9:
                         result.buy_limit_up += 1
                         continue
-                trigger = row.get("last_datetime")
-                trigger_time = _trigger_hhmm(trigger)
+                trigger_time = _trigger_hhmm(entry_time)
                 result.hits.append(MinuteReplayHit(
                     trade_date=day,
-                    symbol=str(symbol),
-                    # 分钟 close 已是复权口径, 与日线出场价 (前复权 close) 同尺度,
-                    # 直接使用 — 不得再乘复权比例 (双重复权会把入场价压低 f 倍)。
-                    entry_price=minute_close,
+                    symbol=symbol,
+                    # 成交价按所选分钟价格口径返回, 与日线持仓/出场价格同尺度。
+                    entry_price=minute_entry,
                     trigger_time=trigger_time,
                     score=float(run_result.scores.get(str(symbol), 0.0) or 0.0),
                 ))
