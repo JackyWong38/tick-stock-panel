@@ -62,6 +62,9 @@ legacy-cpu = [
 # 兼容旧部署脚本，回测引擎已包含在基础依赖中。
 backtest = []
 
+# 可选的本机富途 OpenD 研报连接器，常规运行无需安装。
+futu = ["futu-api==10.12.7208"]
+
 # 桌面客户端依赖: pywebview 桌面窗口。打包用 (PyInstaller), 生产/Docker 不需要。
 # 启用:`uv sync --extra desktop`
 desktop = [

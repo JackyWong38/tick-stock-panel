@@ -11,6 +11,7 @@ import type { EngineCalendarPreset, EngineInputCatalog, EngineJobPlan, EngineJob
 import type { EnginePriceChoice, EnginePriceVariant } from './engineJobTypes'
 import type { HoldingsDetail, HoldingsHistoryItem, HoldingsInput, HoldingsOcr, HoldingsStatus } from '@/custom/real-holdings/types'
 import type { Framework, InvestmentCommentary, InvestmentEvaluation } from '@/custom/investment-review/types'
+import type { FutuResearch } from '@/custom/investment-review/futuTypes'
 export type { EngineJobPlan, EngineJobRecord, EngineJobRequest, EngineResearchReport } from './engineJobTypes'
 
 const BASE = ''
@@ -3081,6 +3082,9 @@ export interface AiSettingsPayload {
 }
 
 export const api = {
+  futuResearch: (symbol: string) => request<FutuResearch>(
+    `/api/custom/investment-review/research?symbol=${encodeURIComponent(symbol)}`, { quiet: true, timeoutMs: 30_000 },
+  ),
   investmentFrameworks: () => request<{ frameworks: Framework[] }>('/api/custom/investment-review/frameworks', { quiet: true }),
   investmentEvaluation: (symbol: string, signal?: AbortSignal) => request<InvestmentEvaluation>(
     `/api/custom/investment-review/evaluate?symbol=${encodeURIComponent(symbol)}`, { signal, quiet: true },

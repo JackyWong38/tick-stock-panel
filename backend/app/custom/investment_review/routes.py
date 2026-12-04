@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.api.auth import require_management
 from app.services import ai_provider
 
+from .futu_research import get_research
 from .service import evaluate_symbol, frameworks_payload
 
 _SYMBOL = re.compile(r"^\d{6}\.(?:SH|SZ|BJ)$")
@@ -54,6 +55,15 @@ def build_router() -> APIRouter:
     @router.get("/frameworks")
     def get_frameworks() -> dict:
         return frameworks_payload()
+
+    @router.get("/research")
+    def research(
+        symbol: Annotated[str, Query(min_length=5, max_length=20)],
+    ) -> dict:
+        try:
+            return get_research(symbol)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @router.get("/evaluate")
     def evaluate(

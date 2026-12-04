@@ -7,6 +7,7 @@ import { StockFinancialSearch } from '@/components/financials/StockFinancialSear
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import type { Evidence, Framework, Perspective, ViewStatus } from './types'
+import { FutuResearchPanel } from './FutuResearchPanel'
 
 const section = 'rounded-card border border-border bg-surface p-4'
 const secondary = 'inline-flex items-center justify-center gap-1.5 rounded-btn border border-border px-2.5 py-1.5 text-xs text-secondary hover:text-foreground'
@@ -128,6 +129,7 @@ export function InvestmentReviewPage() {
             {rawSymbol && !symbol && <p className="mt-2 text-xs text-danger" role="alert">请选择沪、深或北交所的 A 股或场内 ETF。</p>}
           </section>
           {frameworks.isError && <p className="text-xs text-warning" role="alert">参考书目加载失败。<button type="button" className="ml-2 text-accent" onClick={() => void frameworks.refetch()}>重试</button></p>}
+          <FutuResearchPanel key={`futu:${symbol}`} symbol={symbol || undefined} />
           {symbol ? <SymbolReview key={symbol} symbol={symbol} frameworks={frameworks.data?.frameworks ?? []} /> : (
             <section className={section}>
               <h2 className="mb-3 flex items-center gap-1.5 font-semibold text-foreground"><BookOpen aria-hidden className="h-4 w-4 text-accent" />参考书目与核对方向</h2>

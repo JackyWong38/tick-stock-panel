@@ -10,7 +10,8 @@ import extension from './extension'
 import type { InvestmentEvaluation } from './types'
 
 vi.mock('@/lib/api', () => ({ api: {
-  investmentFrameworks: vi.fn(), investmentEvaluation: vi.fn(), investmentCommentary: vi.fn(), supplementInvestmentEvidence: vi.fn(),
+  investmentFrameworks: vi.fn(), investmentEvaluation: vi.fn(), investmentCommentary: vi.fn(),
+  supplementInvestmentEvidence: vi.fn(), futuResearch: vi.fn(),
 } }))
 vi.mock('@/components/financials/StockFinancialSearch', () => ({
   StockFinancialSearch: ({ onSelect }: { onSelect: (code: string) => void }) => <button type="button" onClick={() => onSelect('600000.SH')}>选择样本</button>,
@@ -101,4 +102,22 @@ it('keeps optional data lookup opt-in and includes the supplemented evidence mod
   await act(async () => button('生成 AI 点评').click())
   await flush()
   expect(api.investmentCommentary).toHaveBeenCalledWith('600000.SH', true)
+})
+
+it('queries Futu only on demand and renders independent research availability', async () => {
+  vi.mocked(api.futuResearch).mockResolvedValue({ symbol: '600000.SH', research: {
+    analyst_consensus: { provider: 'futu_opend', status: 'available', provider_time: '2026-12-03', data: { rating: 4, total: 10, average: 19.5, buy: 62.5 } },
+    analyst_ratings: { provider: 'futu_opend', status: 'unsupported_market', error: '该接口支持美股正股和 REIT。' },
+    morningstar_report: { provider: 'futu_opend', status: 'entitlement_missing', error: '账号暂无此研报权限' },
+  } })
+  await render('/investment-review?symbol=600000.SH')
+  expect(api.futuResearch).not.toHaveBeenCalled()
+  await act(async () => button('查询富途').click())
+  await flush()
+  expect(api.futuResearch).toHaveBeenCalledWith('600000.SH', expect.anything())
+  expect(host.textContent).toContain('62.5%')
+  expect(host.textContent).toContain('19.5')
+  expect(host.textContent).toContain('账号暂无此研报权限')
+  expect(host.textContent).toContain('该接口支持美股正股和 REIT')
+  expect(api.investmentCommentary).not.toHaveBeenCalled()
 })
