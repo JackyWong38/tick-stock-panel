@@ -35,6 +35,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import polars as pl
@@ -132,6 +133,26 @@ def _to_float(value) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _finite_float(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _retry_rate_limited(fetch, *args, **kwargs):
+    try:
+        return fetch(*args, **kwargs)
+    except FuyaoError as exc:
+        if str(exc.code) != "4001" or "rate_limited" not in exc.api_message:
+            raise
+    time.sleep(0.7)
+    return fetch(*args, **kwargs)
 
 
 def _first(row: dict, *names: str):
@@ -336,6 +357,46 @@ class FuyaoProvider:
             self._client = fuyao_client.FuyaoClient(api_key=get_api_key())
         return self._client
 
+    def get_stock_valuation(self, symbol: str) -> dict:
+        """返回单只股票的上游估值快照及其上海日期。"""
+        symbol = str(symbol or "").strip().upper()
+        if not symbol:
+            return {"pe_ttm": None, "pb_mrq": None, "as_of": None}
+        rows, timestamp_ms = _retry_rate_limited(self._get_client().valuations_snapshot_with_timestamp, [symbol])
+        rows = rows if isinstance(rows, list) else []
+        row = next(
+            (
+                item for item in rows
+                if isinstance(item, dict)
+                and str(item.get("thscode") or "").strip().upper() == symbol
+            ),
+            {},
+        )
+        as_of = None
+        try:
+            timestamp = int(timestamp_ms) if timestamp_ms is not None else 0
+            if timestamp > 0:
+                # API snapshot timestamps are instants; label them in the market's
+                # Asia/Shanghai calendar date rather than the host's local zone.
+                as_of = (
+                    datetime.fromtimestamp(timestamp / 1000, UTC) + timedelta(hours=8)
+                ).date().isoformat()
+        except (OverflowError, OSError, TypeError, ValueError):
+            pass
+        return {
+            "pe_ttm": _finite_float(row.get("pe_ttm")),
+            "pb_mrq": _finite_float(row.get("pb_mrq")),
+            "as_of": as_of,
+        }
+
+    def get_fund_financial_indicators(self, symbol: str) -> list[dict]:
+        """基金财务指标原始历史行，供投资点评按公告日期做 point-in-time 过滤。"""
+        return _retry_rate_limited(self._get_client().fund_financial_indicators, symbol)
+
+    def get_fund_portfolio_holdings(self, symbol: str) -> list[dict]:
+        """基金定期持仓原始行，保留报告期、公告日和上游百分点口径。"""
+        return _retry_rate_limited(self._get_client().fund_portfolio_holdings, symbol)
+
     def get_market_catalog(self, asset_type: str) -> tuple[list[dict], bool]:
         client = self._get_client()
         feeds = {"market": lambda: client.ticker_catalog("fund-etf" if asset_type == "etf" else "a-share-index")}
@@ -375,7 +436,10 @@ class FuyaoProvider:
             int(datetime.combine(day, datetime.min.time(), tzinfo=CN_TZ).timestamp() * 1000)
             for day in (start, end)
         )
-        bars = self._get_client().market_daily(symbol, start_ms, end_ms, asset_type)
+        fetch = self._get_client().market_daily
+        if asset_type == "etf":
+            fetch = partial(_retry_rate_limited, fetch)
+        bars = fetch(symbol, start_ms, end_ms, asset_type)
         rows = _kline_rows(symbol, bars, volume_to_hand=asset_type == "etf")
         if not rows:
             return pl.DataFrame()
@@ -1041,6 +1105,8 @@ class FuyaoProvider:
         table: str,
         symbols: list[str],
         latest_only: bool = True,
+        *,
+        disclosed_only: bool = False,
     ) -> pl.DataFrame:
         """拉取财务数据, 映射为 canonical 列(symbol/period_end/announce_date/指标)。
 
@@ -1049,6 +1115,7 @@ class FuyaoProvider:
           eps_basic 顺带取自利润表); 历史各期建议切回 TickFlow 同步补齐 —
           报告期合并写入会让两源数据共存, 互不覆盖;
         - shares: 扶摇无股本接口, 恒返回空(已有存量靠合并写入保留)。
+        - disclosed_only: 点评查询仅保留披露数据，省去估值和行情快照反推 BPS。
         """
         if table == "shares":
             logger.info("扶摇无股本接口, shares 表跳过 (已有数据保留)")
@@ -1059,9 +1126,9 @@ class FuyaoProvider:
                 "balance_sheet": self._BALANCE_FIELD_MAP,
                 "cash_flow": self._CASHFLOW_FIELD_MAP,
             }[table]
-            return self._financial_statements(table, field_map, symbols, latest_only)
+            return self._financial_statements(table, field_map, symbols, latest_only, disclosed_only=disclosed_only)
         if table == "metrics":
-            return self._financial_metrics(symbols)
+            return self._financial_metrics(symbols, disclosed_only=disclosed_only)
         return pl.DataFrame()
 
     def _financial_statements(
@@ -1070,15 +1137,18 @@ class FuyaoProvider:
         field_map: dict[str, str],
         symbols: list[str],
         latest_only: bool,
+        *,
+        disclosed_only: bool,
     ) -> pl.DataFrame:
         client = self._get_client()
+        fetch = partial(_retry_rate_limited, client.financial_statements) if disclosed_only else client.financial_statements
         limit = 1 if latest_only else _FINANCIAL_HISTORY_PERIODS
         rows_out: list[dict] = []
         for i, sym in enumerate(symbols):
             if i:
                 time.sleep(_HIST_INTERVAL_S)
             try:
-                rows = client.financial_statements(stmt, sym, limit=limit)
+                rows = fetch(stmt, sym, limit=limit)
             except FuyaoError as e:
                 logger.warning("扶摇财务 %s %s 失败: %s", stmt, sym, e)
                 continue
@@ -1099,15 +1169,16 @@ class FuyaoProvider:
         # 推断成 Null 列, 后续数值 append 失败 → 全量扫描推断
         return pl.DataFrame(rows_out, infer_schema_length=None) if rows_out else pl.DataFrame()
 
-    def _financial_metrics(self, symbols: list[str]) -> pl.DataFrame:
+    def _financial_metrics(self, symbols: list[str], *, disclosed_only: bool) -> pl.DataFrame:
         client = self._get_client()
+        statements = partial(_retry_rate_limited, client.financial_statements) if disclosed_only else client.financial_statements
         # 指标接口按 report(yyyy-N) 单期查询 → 先用利润表 limit=1 反查每股最新披露期
         latest: dict[str, dict] = {}
         for i, sym in enumerate(symbols):
             if i:
                 time.sleep(_HIST_INTERVAL_S)
             try:
-                rows = client.financial_statements("income", sym, limit=1)
+                rows = statements("income", sym, limit=1)
             except FuyaoError as e:
                 logger.warning("扶摇财务 income %s 失败: %s", sym, e)
                 continue
@@ -1115,7 +1186,7 @@ class FuyaoProvider:
                 latest[sym] = rows[0]
         if not latest:
             return pl.DataFrame()
-        bps_by_sym = self._derive_bps(sorted(latest))
+        bps_by_sym = {} if disclosed_only else self._derive_bps(sorted(latest))
         rows_out: list[dict] = []
         for sym, r in latest.items():
             quarter = _report_quarter(r.get("fiscal_period"))
@@ -1129,7 +1200,10 @@ class FuyaoProvider:
             }
             if report:
                 try:
-                    abilities = client.financial_indicators(sym, report)
+                    if disclosed_only:
+                        abilities = _retry_rate_limited(client.financial_indicators, sym, report)
+                    else:
+                        abilities = client.financial_indicators(sym, report)
                 except FuyaoError as e:
                     logger.warning("扶摇指标 %s %s 失败: %s", sym, report, e)
                     abilities = []

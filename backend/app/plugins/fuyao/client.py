@@ -177,10 +177,37 @@ class FuyaoClient(FuyaoHistoryClient):
         服务端单次上限 100 只(超出 code=1003), 分批由调用方负责。
         返回 data.item 原始行。
         """
+        rows, _ = self.valuations_snapshot_with_timestamp(thscodes)
+        return rows
+
+    def valuations_snapshot_with_timestamp(
+        self, thscodes: list[str]
+    ) -> tuple[list[dict], int | None]:
+        """估值行及其上游快照时间戳(ms)。
+
+        既有 ``valuations_snapshot`` 仍只返回原始行列表；需要 point-in-time
+        标注的调用方显式使用本方法，避免丢弃 data.timestamp。
+        """
         data = self._get(
             "/api/a-share/valuations/snapshot",
             {"thscodes": ",".join(thscodes[:100])},
         )
+        rows = data.get("item")
+        try:
+            timestamp = int(data.get("timestamp")) if data.get("timestamp") is not None else None
+        except (TypeError, ValueError):
+            timestamp = None
+        return (rows if isinstance(rows, list) else []), timestamp
+
+    def fund_financial_indicators(self, thscode: str) -> list[dict]:
+        """单基金财务指标历史行 (含 end_date_ms/publish_date_ms)。"""
+        data = self._get("/api/fund/financials/indicators", {"thscode": thscode})
+        rows = data.get("item")
+        return rows if isinstance(rows, list) else []
+
+    def fund_portfolio_holdings(self, thscode: str) -> list[dict]:
+        """单基金定期披露持仓原始行 (持仓占比按上游百分点口径)。"""
+        data = self._get("/api/fund/portfolio/holdings", {"thscode": thscode})
         rows = data.get("item")
         return rows if isinstance(rows, list) else []
 

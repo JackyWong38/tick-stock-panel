@@ -27,19 +27,24 @@ function BookSource({ framework }: { framework: Framework }) {
   </a>
 }
 
-function PerspectiveCard({ view, framework }: { view: Perspective; framework?: Framework }) {
+function PerspectiveCard({ view, framework, assetType }: { view: Perspective; framework?: Framework; assetType: 'stock' | 'etf' }) {
+  const statusLabel = view.id === 'fund' && view.evidence.length > 0
+    ? '披露资料'
+    : assetType === 'etf' && view.id !== 'fund' && view.status === 'insufficient' && view.missing.length === 0
+      ? '不适用'
+      : statusLabels[view.status]
   return (
     <article className={section}>
       <header className="flex flex-wrap items-start justify-between gap-2">
         <div><h2 className="font-semibold text-foreground">{view.title}</h2>{framework && <BookSource framework={framework} />}</div>
-        <span className={`rounded-btn bg-elevated px-2 py-1 text-xs ${statusColors[view.status]}`}>{statusLabels[view.status]}</span>
+        <span className={`rounded-btn bg-elevated px-2 py-1 text-xs ${statusColors[view.status]}`}>{statusLabel}</span>
       </header>
       <p className="mt-2 text-sm leading-relaxed text-secondary">{view.summary}</p>
       {view.evidence.length > 0 && <ul className="mt-3 divide-y divide-border border-y border-border">
         {view.evidence.map(item => <li key={item.id} className="py-2 text-xs">
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
             <span className="font-medium text-foreground">{item.label}</span>
-            <span className="flex gap-2 font-mono"><span className="text-secondary">{formatValue(item)}</span><span className={statusColors[item.status]}>{statusLabels[item.status]}</span></span>
+            <span className="flex gap-2 font-mono"><span className="text-secondary">{formatValue(item)}</span><span className={statusColors[item.status]}>{item.status === 'insufficient' ? '参考数据' : statusLabels[item.status]}</span></span>
           </div>
           <p className="mt-1 leading-relaxed text-secondary">{item.detail}</p>
           <p className="mt-0.5 text-[10px] leading-relaxed text-muted">{[item.basis, item.as_of].filter(Boolean).join(' · ')}</p>
@@ -56,17 +61,23 @@ function PerspectiveCard({ view, framework }: { view: Perspective; framework?: F
 function SymbolReview({ symbol, frameworks }: { symbol: string; frameworks: Framework[] }) {
   const evaluation = useQuery({
     queryKey: QK.investmentEvaluation(symbol), queryFn: ({ signal }) => api.investmentEvaluation(symbol, signal),
-    staleTime: 60_000, retry: false,
+    staleTime: 60_000, retry: false, refetchOnWindowFocus: false,
   })
-  const supplement = useMutation({ mutationFn: () => api.supplementInvestmentEvidence(symbol) })
-  const commentary = useMutation({ mutationFn: () => supplement.isSuccess ? api.investmentCommentary(symbol, true) : api.investmentCommentary(symbol) })
+  const supplement = useQuery({
+    queryKey: QK.investmentSupplement(symbol), queryFn: () => api.supplementInvestmentEvidence(symbol),
+    staleTime: 180_000, enabled: evaluation.data?.symbol === symbol && evaluation.data.supplement_available === true,
+    retry: false, retryOnMount: false, refetchOnWindowFocus: false,
+  })
+  const supplementResult = supplement.data?.symbol === symbol ? supplement.data : undefined
+  const commentary = useMutation({ mutationFn: () => supplement.isFetching || supplementResult
+    ? api.investmentCommentary(symbol, true)
+    : api.investmentCommentary(symbol) })
 
   if (evaluation.isPending) return <p className={`${section} text-sm text-muted`} role="status">正在读取公开行情和已披露财务…</p>
   if (evaluation.isError) return <div className={`${section} flex flex-wrap items-center gap-3 text-sm text-danger`} role="alert">
     {evaluation.error.message}<button type="button" className={secondary} onClick={() => void evaluation.refetch()}>重试</button>
   </div>
-  const result = supplement.data ?? evaluation.data
-  const canSupplement = result.asset_type === 'stock' ? !result.financial_as_of : !result.as_of
+  const result = supplementResult ?? evaluation.data
   const frameworksById = new Map(frameworks.map(framework => [framework.id, framework]))
 
   return <>
@@ -78,27 +89,31 @@ function SymbolReview({ symbol, frameworks }: { symbol: string; frameworks: Fram
       <dl className="mt-3 grid gap-2 text-xs sm:grid-cols-3">
         <div><dt className="text-muted">行情截至</dt><dd className="mt-0.5 text-secondary">{result.as_of ?? '无本地行情'}</dd></div>
         <div><dt className="text-muted">价格口径</dt><dd className="mt-0.5 text-secondary">{result.price_basis ?? '—'}</dd></div>
-        <div><dt className="text-muted">最近财务披露</dt><dd className="mt-0.5 text-secondary">{[result.financial_as_of ?? '无适用披露数据', result.financial_source].filter(Boolean).join(' · ')}</dd></div>
+        {result.asset_type === 'etf'
+          ? <div><dt className="text-muted">公司财务字段</dt><dd className="mt-0.5 text-secondary">不适用（ETF 是基金产品，没有单一公司的财务口径）</dd></div>
+          : <div><dt className="text-muted">最近财务披露</dt><dd className="mt-0.5 text-secondary">{[result.financial_as_of ?? '暂无财务披露数据', result.financial_source].filter(Boolean).join(' · ')}</dd></div>}
       </dl>
-      {canSupplement && <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted">
-        <button type="button" className={`${secondary} disabled:opacity-50`} disabled={supplement.isPending || commentary.isPending}
-          onClick={() => supplement.mutate()}>{supplement.isPending ? '正在补查…' : '补查公开资料'}</button>
-        <span>{result.asset_type === 'stock' ? '向当前财务源查询该证券。' : '向同花顺行情源查询该 ETF。'}</span>
-        {supplement.isSuccess && <span role="status">数据源暂无可用补充。</span>}
-        {supplement.isError && <span role="alert" className="text-danger">{supplement.error.message}</span>}
-      </div>}
+      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted">
+        <button type="button" className={`${secondary} disabled:opacity-50`} disabled={supplement.isFetching || commentary.isPending}
+          onClick={() => void supplement.refetch()}>
+          {supplement.isFetching ? '正在补查…' : supplement.isError ? '重试补查' : supplementResult ? '刷新补查' : '补查公开资料'}
+        </button>
+        {supplement.isSuccess && supplementResult?.supplement_added === true && <span role="status">已补充新的公开证据。</span>}
+        {supplement.isSuccess && supplementResult?.supplement_added === false && <span role="status">数据源暂无可用补充。</span>}
+        {supplement.isError && <span role="alert" className="text-danger">补查失败。{supplement.error.message}</span>}
+      </div>
       <p className="mt-3 text-xs leading-relaxed text-muted">{result.disclaimer}</p>
     </section>
 
     <div className="grid items-start gap-3 lg:grid-cols-2">
-      {result.frameworks.map(view => <PerspectiveCard key={view.id} view={view} framework={frameworksById.get(view.id)} />)}
+      {result.frameworks.map(view => <PerspectiveCard key={view.id} view={view} framework={frameworksById.get(view.id)} assetType={result.asset_type} />)}
     </div>
 
     <section className={section} aria-labelledby="investment-ai">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div><h2 id="investment-ai" className="font-semibold text-foreground">AI 综合点评</h2>
           <p className="mt-1 text-xs leading-relaxed text-muted">点击后，当前 AI 配置会收到证券代码和本页的公开证据摘要。</p></div>
-        <button type="button" onClick={() => commentary.mutate()} disabled={commentary.isPending || supplement.isPending}
+        <button type="button" onClick={() => commentary.mutate()} disabled={commentary.isPending}
           className="inline-flex items-center gap-1.5 rounded-btn bg-accent px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">
           <Sparkles aria-hidden className="h-3.5 w-3.5" />{commentary.isPending ? '生成中…' : commentary.data ? '重新生成点评' : '生成 AI 点评'}
         </button>

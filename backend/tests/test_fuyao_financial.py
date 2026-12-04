@@ -108,6 +108,25 @@ def test_statements_limit_latest_vs_history(monkeypatch):
     assert fake.stmt_calls[-1] == ("income", "600519.SH", fp._FINANCIAL_HISTORY_PERIODS)
 
 
+def test_disclosed_metrics_skip_snapshot_bps_and_retry_transient_limit(monkeypatch):
+    fake = _FakeFinClient(statements={"income": [_INCOME_ROW]})
+    provider = _provider_with(monkeypatch, fake)
+    monkeypatch.setattr(fp.time, "sleep", lambda _: None)
+    monkeypatch.setattr(provider, "_derive_bps", lambda _: pytest.fail("Review must not pull synthetic BPS"))
+    attempts = []
+
+    def load_indicators(symbol, report):
+        attempts.append((symbol, report))
+        if len(attempts) == 1:
+            raise fc.FuyaoError(code=4001, api_message="User quota exceeded: rate_limited")
+        return [{"indicators": [{"index_id": "index_weighted_avg_roe", "value": "18.5"}]}]
+
+    monkeypatch.setattr(fake, "financial_indicators", load_indicators)
+    row = provider.get_financials("metrics", ["600519.SH"], disclosed_only=True).row(0, named=True)
+    assert row["roe"] == 18.5 and row["bps"] is None
+    assert attempts == [("600519.SH", "2026-2")] * 2
+
+
 def test_balance_and_cashflow_mapping(monkeypatch):
     balance = {
         "period_end_ms": 1782748800000,

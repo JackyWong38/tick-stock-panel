@@ -65,6 +65,8 @@ def _fetch_table(
     symbols: list[str],
     capset: CapabilitySet,
     latest_only: bool = True,
+    *,
+    disclosed_only: bool = False,
 ) -> pl.DataFrame:
     """通过当前财务数据源拉取一张标准化财务表。"""
     is_custom = _financial_is_custom()
@@ -77,11 +79,14 @@ def _fetch_table(
 
     # 自定义数据源分流
     if is_custom:
-        from app.services import preferences
         from app.data_providers import custom as custom_sources
+        from app.services import preferences
+
         try:
-            provider = custom_sources.get_provider(preferences.get_financial_provider())
-            df = provider.get_financials(table, symbols, latest_only=latest_only)
+            name = preferences.get_financial_provider()
+            provider = custom_sources.get_provider(name)
+            options = {"disclosed_only": True} if disclosed_only and name == "fuyao" else {}
+            df = provider.get_financials(table, symbols, latest_only=latest_only, **options)
         except Exception as e:  # noqa: BLE001
             logger.warning("sync_%s custom provider failed: %s", table, e)
             return pl.DataFrame()

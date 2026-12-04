@@ -196,6 +196,7 @@ export const QK = {
   realHoldingsDetail:   (account: string, day: string) => ['real-holdings', 'snapshot', account, day] as const,
   investmentFrameworks: ['investment-review', 'frameworks'] as const,
   investmentEvaluation: (symbol: string) => ['investment-review', 'evaluation', symbol] as const,
+  investmentSupplement: (symbol: string) => ['investment-review', 'supplement', symbol] as const,
   paperOverview:        (acc: string) => ['paper', 'overview', acc] as const,
   paperOrders:          (acc: string) => ['paper', 'orders', acc] as const,
   paperTrades:          (acc: string) => ['paper', 'trades', acc] as const,

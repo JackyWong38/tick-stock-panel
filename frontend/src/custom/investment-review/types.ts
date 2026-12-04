@@ -38,6 +38,8 @@ export interface InvestmentEvaluation {
   price_basis: string | null
   financial_as_of: string | null
   financial_source?: string | null
+  supplement_available?: boolean
+  supplement_added?: boolean
   frameworks: Perspective[]
   disclaimer: string
 }

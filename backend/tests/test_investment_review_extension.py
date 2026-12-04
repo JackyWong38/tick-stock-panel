@@ -14,16 +14,18 @@ from app.custom.investment_review import routes, service
 
 
 class FakeRepository:
-    def __init__(self, data_dir, daily: pl.DataFrame, asset_type: str = "stock"):
+    def __init__(self, data_dir, daily: pl.DataFrame, asset_type: str = "stock", index: pl.DataFrame | None = None):
         self.store = SimpleNamespace(data_dir=data_dir)
         self.daily = daily
         self.asset_type = asset_type
+        self.index = index if index is not None else pl.DataFrame()
 
     def resolve_asset_type(self, symbol):
         return self.asset_type
 
     def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
-        return self.daily.filter(pl.col("date").is_between(start, end)) if not self.daily.is_empty() else self.daily
+        frame = self.index if asset_type == "index" else self.daily
+        return frame.filter(pl.col("date").is_between(start, end)) if not frame.is_empty() else frame
 
     def get_name_map(self, symbols):
         return {symbols[0]: "示例证券"}
@@ -70,7 +72,7 @@ def _write_metrics(data_dir, frame: pl.DataFrame | None = None):
 
 @pytest.fixture(autouse=True)
 def _fixed_clock(monkeypatch):
-    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 4))
+    service._financial_work.clear()
     monkeypatch.setattr(
         service,
         "cn_now",
@@ -125,19 +127,113 @@ def test_explicit_supplement_queries_one_symbol_and_does_not_use_inferred_bps(tm
     calls = []
     monkeypatch.setattr(service.preferences, "get_financial_provider", lambda: "fuyao")
 
-    def fetch(table, symbols, _capset):
+    def fetch(table, symbols, _capset, **_):
         calls.append((table, symbols))
-        return _metrics_frame()
+        return _metrics_frame() if table == "metrics" else pl.DataFrame()
 
     monkeypatch.setattr(service.financial_sync, "_fetch_table", fetch)
+    monkeypatch.setattr(service, "_stock_valuation", lambda *_: {})
     repo = FakeRepository(tmp_path, _daily_frame())
     baseline = service.evaluate_symbol(repo, "600000.SH")
     assert baseline["financial_as_of"] is None and not calls
     report = service.evaluate_symbol(repo, "600000.SH", supplement=True)
-    assert calls == [("metrics", ["600000.SH"])]
+    assert calls == [("metrics", ["600000.SH"]), ("cash_flow", ["600000.SH"])]
     assert report["financial_as_of"] == "2026-10-30"
     assert report["financial_source"]
     assert {item["id"] for item in report["frameworks"][0]["evidence"]} == {"roe", "debt_to_asset_ratio"}
+    assert service._financial_work.cache_info()["entries"] == 1  # Empty cash flow does not get a data TTL.
+
+
+def test_supplement_fills_partial_stock_report_from_dated_statements(tmp_path, monkeypatch):
+    local = _metrics_frame().with_columns(
+        pl.lit(None).alias("debt_to_asset_ratio"), pl.lit(None).alias("revenue_yoy"),
+        pl.lit(None).alias("gross_margin"), pl.lit(None).alias("net_income_yoy"),
+    )
+    _write_metrics(tmp_path, local)
+    local_cash_path = tmp_path / "financials" / "cash_flow" / "part.parquet"
+    local_cash_path.parent.mkdir()
+    pl.DataFrame({
+        "symbol": ["600000.SH"], "period_end": ["2026-09-30"], "announce_date": ["2026-10-26"],
+        "net_operating_cash_flow": [2e8],
+    }).write_parquet(local_cash_path)
+    reports = {
+        "metrics": pl.DataFrame(),
+        "income": pl.DataFrame({
+            "symbol": ["600000.SH"] * 4,
+            "period_end": ["2025-09-30", "2026-09-30", "2026-09-30", "2026-10-31"],
+            "announce_date": ["2025-10-30", "2026-10-28", "2026-12-04", "2026-12-05"],
+            "revenue": [100, 120, 999, 555], "operating_cost": [80, 78, 1, 1],
+            "net_income_attributable": [-40, -20, 100, 100],
+        }),
+        "balance_sheet": pl.DataFrame({
+            "symbol": ["600000.SH"], "period_end": ["2026-09-30"], "announce_date": ["2026-10-31"],
+            "total_assets": [100], "total_liabilities": [55],
+        }),
+        "cash_flow": pl.DataFrame({
+            "symbol": ["600000.SH"], "period_end": ["2026-09-30"], "announce_date": ["2026-10-29"],
+            "capex": [0.5e8],
+        }),
+    }
+    def fetch(table, symbols, _caps, **_):
+        assert symbols == ["600000.SH"]
+        return reports[table]
+
+    monkeypatch.setattr(service.financial_sync, "_fetch_table", fetch)
+    monkeypatch.setattr(service, "_stock_valuation", lambda *_: {"pe_ttm": -12, "pb_mrq": 9, "as_of": "2026-12-04"})
+    report = service.evaluate_symbol(FakeRepository(tmp_path, _daily_frame()), "600000.SH", supplement=True)
+    assert report["supplement_added"] is True
+    graham, lynch, _, _ = report["frameworks"]
+    fields = {item["id"]: item for item in graham["evidence"] + lynch["evidence"]}
+    assert fields["roe"]["value"] == 16
+    assert fields["debt_to_asset_ratio"]["value"] == 55
+    assert fields["debt_to_asset_ratio"]["as_of"] == "2026-10-31"
+    assert fields["revenue_yoy"]["value"] == 20
+    assert fields["net_income_yoy"]["value"] == 50
+    assert fields["gross_margin"]["value"] == 35
+    assert fields["free_cash_flow"]["value"] == 1.5
+    assert fields["free_cash_flow"]["as_of"] == "2026-10-29"
+    assert fields["pe_ttm"]["status"] == "insufficient"
+    assert fields["pb"]["value"] != 9
+
+
+def test_etf_supplement_builds_fund_evidence_even_with_local_prices(tmp_path, monkeypatch):
+    from app.custom.investment_review import fund_evidence
+
+    calls = []
+    def fund(symbol, today):
+        calls.append((symbol, today))
+        return [{"id": "fund_share_nav"}], []
+    monkeypatch.setattr(fund_evidence, "get_fund_evidence", fund)
+    monkeypatch.setattr(service.market_catalog, "read_daily", lambda *_: pl.DataFrame())
+    repo = FakeRepository(tmp_path, _daily_frame(), asset_type="etf")
+    baseline = service.evaluate_symbol(repo, "510300.SH")
+    assert baseline["supplement_available"] and not calls
+    result = service.evaluate_symbol(repo, "510300.SH", supplement=True)
+    assert calls == [("510300.SH", date(2026, 12, 4))]
+    assert result["supplement_added"]
+    assert any(row["id"] == "fund_share_nav" for view in result["frameworks"] for row in view["evidence"])
+    assert not any("归母净利润" in message for message in result["frameworks"][2]["missing"])
+
+
+def test_price_fallbacks_and_market_context_require_matching_data(tmp_path):
+    daily = _daily_frame().select("date", "close").with_columns(pl.lit(100).alias("volume"))
+    index = daily.select("date", "close")
+    report = service.evaluate_symbol(FakeRepository(tmp_path, daily, index=index), "600000.SH")
+    technical = {row["id"]: row for row in report["frameworks"][2]["evidence"]}
+    risk = {row["id"]: row for row in report["frameworks"][3]["evidence"]}
+    assert {"ma20", "ma60", "vol_ratio_5d"} <= technical.keys()
+    assert technical["vol_ratio_5d"]["value"] == 1
+    assert risk["market_return_20d"]["value"] == technical["return_20d"]["value"]
+    stale_index = FakeRepository(tmp_path, daily, index=index.head(-1))
+    stale_report = service.evaluate_symbol(stale_index, "600000.SH")
+    assert "market_return_20d" not in {row["id"] for row in stale_report["frameworks"][3]["evidence"]}
+
+
+def test_today_daily_bar_only_used_after_post_market_window(tmp_path, monkeypatch):
+    repo = FakeRepository(tmp_path, _daily_frame(end=date(2026, 12, 4)))
+    assert service.evaluate_symbol(repo, "600000.SH")["as_of"] == "2026-12-03"
+    monkeypatch.setattr(service, "cn_now", lambda: datetime.fromisoformat("2026-12-04T15:35:00+08:00"))
+    assert service.evaluate_symbol(repo, "600000.SH")["as_of"] == "2026-12-04"
 
 
 def test_ai_commentary_sends_only_symbol_and_public_synthesized_evidence(tmp_path, monkeypatch):
