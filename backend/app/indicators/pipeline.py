@@ -724,6 +724,8 @@ def compute_limit_signals(
     instruments: pl.DataFrame,
     needed: set[str] | None = None,
     historical_shares: pl.DataFrame | None = None,
+    *,
+    keep_stored_turnover: bool = False,
 ) -> pl.DataFrame:
     """计算涨跌停判定价与连板状态 (信号布尔列由自定义信号定义注入)。
 
@@ -800,12 +802,14 @@ def compute_limit_signals(
 
     # 计算换手率(%) = volume(手) * 10000 / float_shares(股)
     if "turnover_rate" in want and "float_shares" in df.columns and "volume" in df.columns:
-        df = df.with_columns(
+        turnover = (
             pl.when(pl.col("float_shares") > 0)
-              .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
-              .otherwise(None)
-              .alias("turnover_rate")
+            .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
         )
+        if keep_stored_turnover and "turnover_rate" in df.columns:
+            stored = pl.col("turnover_rate")
+            turnover = pl.coalesce(pl.when(stored.is_finite() & (stored >= 0)).then(stored), turnover)
+        df = df.with_columns(turnover.alias("turnover_rate"))
     elif "turnover_rate" in want and "turnover_rate" not in df.columns:
         df = df.with_columns(pl.lit(None).cast(pl.Float64).alias("turnover_rate"))
 
@@ -1461,7 +1465,7 @@ def compute_enriched_history_window(
                 if historical_shares is not None and not historical_shares.is_empty()
                 else historical_shares
             )
-            part = compute_limit_signals(part, inst_batch, historical_shares=shares_batch)
+            part = compute_limit_signals(part, inst_batch, historical_shares=shares_batch, keep_stored_turnover=True)
             if include_instrument_metadata:
                 inst_cols = [c for c in ("name", "total_shares", "float_shares")
                              if c in inst_batch.columns and c not in part.columns]

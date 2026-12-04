@@ -676,6 +676,9 @@ class KlineRepository:
                 read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
                                          "volume", "amount", "quote_ts", "raw_close", "raw_high", "raw_low"]
                              if c in df_latest.columns]
+                # The schema-aware scan can read older turnover values even if
+                # the newest partition predates the column.
+                read_cols.append("turnover_rate")
                 lf = (
                     scan_enriched_parquet(self._enriched_glob)
                     .filter(pl.col("date") >= start_full)

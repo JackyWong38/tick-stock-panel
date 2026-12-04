@@ -6,6 +6,7 @@ import pytest
 
 from app.api.watchlist import _added_base_closes
 from app.backtest.engine import BacktestEngine
+from app.backtest.matrix import build_market_data_matrix, matrix_feature
 from app.enriched_generation import (
     EnrichedGenerationUnavailableError,
     EnrichedPublication,
@@ -70,6 +71,33 @@ def test_repository_refresh_records_a_scoped_snapshot(repo):
     after = repo.get_enriched_range(DAY, DAY)
     assert after is not None
     assert after.equals(before)
+
+
+@pytest.mark.parametrize(("legacy_latest", "instrument_shares"), [(False, None), (False, 100_000_000.0), (True, 100_000_000.0)])
+def test_repository_refresh_keeps_reported_turnover_for_strategy_matrices(repo, monkeypatch, legacy_latest, instrument_shares):
+    later = DAY + timedelta(days=1)
+    first = frame().with_columns(pl.lit(5.5).alias("turnover_rate"))
+    latest = frame(later, 11.0)
+    if not legacy_latest:
+        latest = latest.with_columns(pl.lit(7.25).alias("turnover_rate"))
+    for day, values in [(DAY, first), (later, latest)]:
+        partition = repo.store.data_dir / "kline_daily_enriched" / f"date={day}"
+        partition.mkdir(parents=True)
+        values.with_columns(
+            pl.col("close").alias("raw_close"), pl.col("high").alias("raw_high"), pl.col("low").alias("raw_low"),
+        ).write_parquet(partition / "part.parquet")
+    instruments = pl.DataFrame() if instrument_shares is None else pl.DataFrame({
+        "symbol": ["600000.SH"], "name": ["样本股"], "float_shares": [instrument_shares],
+    })
+    monkeypatch.setattr(repo, "get_instruments", lambda: instruments)
+    assert repo.refresh_view("kline_enriched", repo._enriched_glob)
+    repo._refresh_enriched()
+
+    cached = repo.get_enriched_range(DAY, later)
+    assert cached is not None
+    assert cached["turnover_rate"].to_list() == pytest.approx([5.5, 0.1 if legacy_latest else 7.25])
+    market = build_market_data_matrix(cached, field_columns={"turnover_rate"})
+    assert matrix_feature(market, "turnover_rate")[0, 0] == pytest.approx(5.5)
 
 
 def test_history_revision_and_unknown_changes_invalidate(repo):

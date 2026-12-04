@@ -267,6 +267,7 @@ class ScreenerService:
                 df_full,
                 instruments,
                 historical_shares=self.repo.get_historical_shares(),
+                keep_stored_turnover=True,
             )
 
         # 只保留目标日期
@@ -349,6 +350,7 @@ class ScreenerService:
                 df_full,
                 instruments,
                 historical_shares=self.repo.get_historical_shares(),
+                keep_stored_turnover=True,
             )
 
         if instruments is not None and not instruments.is_empty():
