@@ -119,7 +119,10 @@ def build_router() -> APIRouter:
             )
             if not isinstance(result, dict) or not isinstance(result.get("rows"), list):
                 raise ValueError("OCR 返回格式无效")
-            return {"text": str(result.get("text") or ""), "rows": result["rows"]}
+            response = {"text": str(result.get("text") or ""), "rows": result["rows"]}
+            if result.get("layout") == "ths_mobile":
+                response.update(layout="ths_mobile", warnings=result.get("warnings", []))
+            return response
         except HTTPException:
             raise
         except RuntimeError as exc:

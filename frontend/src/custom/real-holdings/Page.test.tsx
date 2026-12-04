@@ -95,3 +95,19 @@ it('shows inferred net share differences and offers explicit same-date editing',
   expect(host.textContent).toContain('修正仅保存在本地')
   expect(button('确认持仓并生成复盘').disabled).toBe(true)
 })
+
+it('keeps unmatched mobile holdings separate and explains inferred quantities', async () => {
+  vi.mocked(api.realHoldingsOcr).mockResolvedValue({ layout: 'ths_mobile', text: '', warnings: ['请补填证券代码。'], rows: [
+    { symbol: '', name: '样本甲', quantity: 100 },
+    { symbol: '', name: '样本乙', quantity: 200 },
+  ] })
+  await render()
+  await selectImage()
+  expect(host.textContent).toContain('股数按截图市值除以现价推算')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="第 1 行 名称"]')?.value).toBe('样本甲')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="第 2 行 名称"]')?.value).toBe('样本乙')
+  await act(async () => host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click())
+  await act(async () => button('确认持仓并生成复盘').click())
+  expect(api.saveRealHoldings).not.toHaveBeenCalled()
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('证券代码需含')
+})

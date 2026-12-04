@@ -48,4 +48,6 @@ export interface HoldingsStatus {
 export interface HoldingsOcr {
   rows: Array<Omit<HoldingPosition, 'quantity'> & { quantity: number | null }>
   text: string
+  layout?: 'ths_mobile'
+  warnings?: string[]
 }

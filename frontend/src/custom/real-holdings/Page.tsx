@@ -159,11 +159,12 @@ export function RealHoldingsPage() {
       if (!results.length) return
       const draft = new Map<string, DraftRow>()
       const prior = rows ?? (saved?.positions.map(row => draftPosition(row, ++nextRow.current)) ?? [])
-      prior.forEach(row => draft.set(row.symbol.trim().toUpperCase() || `draft-${row.id}`, row))
+      const rowKey = (row: DraftRow) => row.symbol.trim().toUpperCase() || (row.name.trim() ? `name:${row.name.trim()}` : `draft-${row.id}`)
+      prior.forEach(row => draft.set(rowKey(row), row))
       const conflicting = new Set<string>()
       for (const data of results.flatMap(result => result.rows)) {
         const detected = draftPosition(data, ++nextRow.current)
-        const key = detected.symbol.toUpperCase()
+        const key = rowKey(detected)
         const existing = draft.get(key)
         if (!existing) { draft.set(key, detected); continue }
         const merged = { ...existing }
@@ -178,9 +179,12 @@ export function RealHoldingsPage() {
       if (!rows) setNote(saved?.confirmation_note ?? '')
       setOcrText(results.map(result => result.text).filter(Boolean).join('\n\n'))
       const found = results.reduce((total, result) => total + result.rows.length, 0)
-      setNotice(!found ? '没有识别到证券代码。可裁剪持仓区域后重试，或手动录入。'
+      const mobile = results.some(result => result.layout === 'ths_mobile')
+      const warnings = [...new Set(results.flatMap(result => result.warnings ?? []))]
+      const statusText = !found ? '没有识别到持仓行。可裁剪持仓区域后重试，或手动录入。'
         : conflicting.size ? '部分截图数据不一致，冲突字段已留空，请对照券商截图补齐。'
-          : '识别完成。请逐行核对代码、股数和价格，补齐空白字段或删除误识别行。')
+          : '识别完成。请逐行核对代码、股数和价格，补齐空白字段或删除误识别行。'
+      setNotice([mobile ? '识别为同花顺手机持仓。股数按截图市值除以现价推算。' : '', ...warnings, statusText].filter(Boolean).join(' '))
     } finally { setOcrBusy(false) }
   }
 
