@@ -299,10 +299,11 @@ export function RealHoldingsPage() {
             {saved && <section className={section} aria-labelledby="confirmed-holdings">
               <h2 id="confirmed-holdings" className="font-semibold text-foreground">已确认持仓 <span className="ml-1 font-mono text-xs font-normal text-muted">{saved.snapshot_date} · {saved.positions.length} 只</span></h2>
               {saved.positions.length ? <div className="mt-3 overflow-x-auto"><table className="w-full min-w-[24rem] text-xs">
-                <thead className="border-b border-border text-muted"><tr><th className="py-2 text-left">证券</th><th className="py-2 text-right">股数</th><th className="py-2 text-right">成本价</th><th className="py-2 text-right">截图现价</th></tr></thead>
+                <thead className="border-b border-border text-muted"><tr><th className="py-2 text-left">证券</th><th className="py-2 text-right">股数</th><th className="py-2 text-right">成本价</th><th className="py-2 text-right">截图现价</th><th className="py-2 text-right">点评</th></tr></thead>
                 <tbody>{saved.positions.map(row => <tr key={row.symbol} className="border-b border-border/50 last:border-none">
                   <th scope="row" className="py-2 text-left font-medium text-foreground">{row.name} <span className="font-mono text-muted">{row.symbol}</span></th>
                   <td className="py-2 text-right font-mono">{formatShares(row.quantity)}</td><td className="py-2 text-right font-mono">{row.cost_price ?? '—'}</td><td className="py-2 text-right font-mono">{row.market_price ?? '—'}</td>
+                  <td className="py-2 text-right"><Link to={`/investment-review?symbol=${encodeURIComponent(row.symbol)}`} aria-label={`点评 ${row.name || row.symbol}`} className="whitespace-nowrap text-accent hover:underline">查看点评</Link></td>
                 </tr>)}</tbody>
               </table></div> : <p className="mt-2 text-xs text-muted">已确认空仓。</p>}
               {saved.confirmation_note && <p className="mt-3 whitespace-pre-wrap rounded-btn bg-elevated p-2.5 text-xs leading-relaxed text-secondary">{saved.confirmation_note}</p>}

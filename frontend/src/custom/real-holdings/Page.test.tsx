@@ -91,6 +91,7 @@ it('shows inferred net share differences and offers explicit same-date editing',
   expect(host.textContent).toContain('净减持')
   expect(host.textContent).toContain('-200')
   expect(host.textContent).toContain('飞书已发送')
+  expect(host.querySelector('a[aria-label="点评 浦发银行"]')?.getAttribute('href')).toBe('/investment-review?symbol=600000.SH')
   await act(async () => button('修正已确认快照').click())
   expect(host.textContent).toContain('修正仅保存在本地')
   expect(button('确认持仓并生成复盘').disabled).toBe(true)

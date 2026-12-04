@@ -10,6 +10,7 @@ import type { ChartIndicatorDefinition, ChartIndicatorLibrary, IndicatorEvaluati
 import type { EngineCalendarPreset, EngineInputCatalog, EngineJobPlan, EngineJobPreview, EngineJobRecord, EngineJobRequest, EngineResearchReport, EngineScheduleCalendar, EngineScheduleDelivery, EngineScheduleRecord, EngineScheduleRequest, EngineSnapshotSummary } from './engineJobTypes'
 import type { EnginePriceChoice, EnginePriceVariant } from './engineJobTypes'
 import type { HoldingsDetail, HoldingsHistoryItem, HoldingsInput, HoldingsOcr, HoldingsStatus } from '@/custom/real-holdings/types'
+import type { Framework, InvestmentCommentary, InvestmentEvaluation } from '@/custom/investment-review/types'
 export type { EngineJobPlan, EngineJobRecord, EngineJobRequest, EngineResearchReport } from './engineJobTypes'
 
 const BASE = ''
@@ -3080,6 +3081,16 @@ export interface AiSettingsPayload {
 }
 
 export const api = {
+  investmentFrameworks: () => request<{ frameworks: Framework[] }>('/api/custom/investment-review/frameworks', { quiet: true }),
+  investmentEvaluation: (symbol: string, signal?: AbortSignal) => request<InvestmentEvaluation>(
+    `/api/custom/investment-review/evaluate?symbol=${encodeURIComponent(symbol)}`, { signal, quiet: true },
+  ),
+  supplementInvestmentEvidence: (symbol: string) => request<InvestmentEvaluation>('/api/custom/investment-review/supplement', {
+    method: 'POST', body: JSON.stringify({ symbol }), quiet: true, timeoutMs: 50_000,
+  }),
+  investmentCommentary: (symbol: string, supplement = false) => request<InvestmentCommentary>('/api/custom/investment-review/commentary', {
+    method: 'POST', body: JSON.stringify(supplement ? { symbol, supplement } : { symbol }), quiet: true, timeoutMs: 120_000,
+  }),
   realHoldingsStatus: () => request<HoldingsStatus>('/api/custom/real-holdings/status', { quiet: true }),
   realHoldingsSnapshots: (account: string) => request<{ snapshots: HoldingsHistoryItem[] }>(
     `/api/custom/real-holdings/snapshots?account_id=${encodeURIComponent(account)}`, { quiet: true },
