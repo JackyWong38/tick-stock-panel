@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
-import { BookOpenCheck, Download, FilePlus2, History, Pencil, Save, ShieldAlert } from 'lucide-react'
+import { BookOpenCheck, Download, FilePlus2, History, ListChecks, Pencil, Save, ShieldAlert } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { PageHeader } from '@/components/PageHeader'
 import { cn } from '@/lib/cn'
@@ -11,6 +11,9 @@ type Guide = {
   horizon: string
   coreEdge: string
   entry: string
+  onlyDo: string
+  skip: string
+  unexpected: string
   exits: string
   addReduce: string
   position: string
@@ -31,6 +34,9 @@ const DEFAULT_GUIDE: Guide = {
   horizon: '1–8 周波段为主；1–5 日短线为辅，短线资金占比低于波段仓。开仓前标记所用模式、计划持有区间和失效条件；分别统计波段与短线样本。',
   coreEdge: '核心模式：主线或相对强势板块中的趋势回踩买入。情绪周期只辅助判断节奏和整体风险，不单独作为买入理由。',
   entry: '过滤：收盘价在 MA60 上方、MA20 向上，所在板块相对市场更强。\n观察：回踩 MA20 或前平台时量能收缩，关键位没有有效跌破。\n确认：重新站回关键位或突破回踩高点后按计划分批；跳空、高位加速时不追。入场前写明失效位。',
+  onlyDo: '初始观察范围：板块有持续性，个股趋势清楚且流动性足够，回调至事先标出的支撑。记录缩量、企稳和入场确认各自采用的标准。',
+  skip: '回避连续大涨后的追高、缺乏可核实原因的突然拉升、无法验证的消息驱动，以及明显弱于市场的标的。写下自己的例外条件。',
+  unexpected: '开仓前分别记录跳空越过入场区、未企稳和跌破失效位时的预案。复盘比较实际处理与预案，并记录需要修订的规则。',
   exits: '固定止损示例：入场价下方 8%（可编辑，需用自己的样本验证）；触发后优先执行。\n趋势退出：收盘有效跌破 MA20、关键低点或板块相对强度转弱时减仓/退出。\n浮盈后按高点回撤规则跟踪；固定止损、趋势失效和移动止损冲突时，先执行更早触发的退出条件，不因主观预期放宽止损。',
   addReduce: '加仓只在原入场逻辑仍成立且出现新的确认信号时分批进行；不对亏损仓摊平。\n分段减仓条件：达到预设目标区、趋势/相对强度转弱、市场环境降级，或价格触发移动退出线。',
   position: '按风险预算计算可承受的止损金额。止损距离比例 = (计划入场价 − 止损价) ÷ 计划入场价。用风险预算金额除以止损距离比例，再和单股市值上限取较低值。复盘时另外记录跳空、滑点、相关持仓和流动性。',
@@ -47,6 +53,8 @@ const DEFAULT_GUIDE: Guide = {
 }
 
 type RecordKind = '交易记录' | '周复盘' | '体系改进'
+const EMPTY_SAMPLE = { group: '', entryStyle: '', market: '', stockType: '', heldDays: '', netReturnPct: '' }
+type Sample = typeof EMPTY_SAMPLE
 type RecordDraft = {
   kind: RecordKind
   date: string
@@ -57,6 +65,7 @@ type RecordDraft = {
   stableMode: string
   risks: string
   nextChange: string
+  sample: Sample
 }
 type ReviewRecord = RecordDraft & { id: string; updatedAt: string }
 type PersistedState = { version: 1; guide: Guide; records: ReviewRecord[] }
@@ -64,6 +73,7 @@ type PersistedState = { version: 1; guide: Guide; records: ReviewRecord[] }
 const EMPTY_DRAFT = (): RecordDraft => ({
   kind: '周复盘', date: localDate(), title: '', profitSource: '', lossSource: '',
   compliance: '', stableMode: '', risks: '', nextChange: '',
+  sample: { ...EMPTY_SAMPLE },
 })
 
 function localDate() {
@@ -90,7 +100,14 @@ function loadState(): PersistedState {
       const required = ['id', 'date', 'title', 'profitSource', 'lossSource', 'compliance', 'stableMode', 'risks', 'nextChange', 'updatedAt'] as const
       if (!required.every(key => typeof item[key] === 'string')) return []
       if (!['交易记录', '周复盘', '体系改进'].includes(String(item.kind))) return []
-      return [{ ...item, kind: item.kind } as unknown as ReviewRecord]
+      const sample = { ...EMPTY_SAMPLE }
+      const savedSample = item.sample
+      if (isObject(savedSample)) {
+        for (const key of Object.keys(sample) as (keyof Sample)[]) {
+          if (typeof savedSample[key] === 'string') sample[key] = savedSample[key] as string
+        }
+      }
+      return [{ ...item, sample } as unknown as ReviewRecord]
     }) : []
     return { version: 1, guide, records }
   } catch {
@@ -154,7 +171,7 @@ function ExampleField({ label, value, onChange, suffix = '%' }: { label: string;
   )
 }
 
-const RECORD_FIELDS: { key: keyof Omit<RecordDraft, 'kind' | 'date'>; label: string }[] = [
+const RECORD_FIELDS: { key: keyof Omit<RecordDraft, 'kind' | 'date' | 'sample'>; label: string }[] = [
   { key: 'title', label: '标题 / 标的 / 策略' },
   { key: 'profitSource', label: '盈利来源或机会来源' },
   { key: 'lossSource', label: '亏损来源或错失原因' },
@@ -164,11 +181,39 @@ const RECORD_FIELDS: { key: keyof Omit<RecordDraft, 'kind' | 'date'>; label: str
   { key: 'nextChange', label: '下一项改进（一次只改一项）' },
 ]
 
+const SAMPLE_FIELDS: { key: keyof Sample; label: string; placeholder: string }[] = [
+  { key: 'group', label: '样本组', placeholder: '例如 波段回踩A组' },
+  { key: 'entryStyle', label: '买入形态', placeholder: '例如 缩量回踩' },
+  { key: 'market', label: '市场环境', placeholder: '例如 震荡' },
+  { key: 'stockType', label: '标的类型', placeholder: '例如 趋势股' },
+  { key: 'heldDays', label: '实际持有天数', placeholder: '自行统一交易日或自然日口径' },
+  { key: 'netReturnPct', label: '平仓净收益率 (%)', placeholder: '扣除费用后填写，例如 -2.5' },
+]
+
+function sampleStats(records: ReviewRecord[], group: string) {
+  // Read from oldest to newest. For the same date preserve original entry order across edits.
+  const trades = [...records].reverse().filter(record => record.kind === '交易记录' && record.sample.group.trim() === group
+    && record.sample.netReturnPct.trim() && Number.isFinite(Number(record.sample.netReturnPct)))
+    .sort((a, b) => a.date.localeCompare(b.date))
+  const returns = trades.map(record => Number(record.sample.netReturnPct))
+  const wins = returns.filter(value => value > 0)
+  const losses = returns.filter(value => value < 0)
+  const mean = (values: number[]) => values.reduce((total, value) => total + value, 0) / values.length
+  let streak = 0
+  let longest = 0
+  for (const value of returns) {
+    streak = value < 0 ? streak + 1 : 0
+    longest = Math.max(longest, streak)
+  }
+  return { count: returns.length, mean: mean(returns), longest, ratio: wins.length && losses.length ? -mean(wins) / mean(losses) : null }
+}
+
 export function TradingSystemPage() {
   const [state, setState] = useState<PersistedState>(loadState)
   const [saveStatus, setSaveStatus] = useState('自动保存到当前浏览器')
   const [draft, setDraft] = useState<RecordDraft>(EMPTY_DRAFT)
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [sampleGroup, setSampleGroup] = useState('')
 
   useEffect(() => {
     try {
@@ -180,10 +225,13 @@ export function TradingSystemPage() {
   }, [state])
 
   const records = useMemo(() => [...state.records].sort((a, b) => b.date.localeCompare(a.date) || b.updatedAt.localeCompare(a.updatedAt)), [state.records])
+  const sampleGroups = [...new Set(state.records.filter(record => record.kind === '交易记录').map(record => record.sample.group.trim()).filter(Boolean))].sort()
+  const activeSampleGroup = sampleGroups.includes(sampleGroup) ? sampleGroup : sampleGroups[0]
+  const statistics = activeSampleGroup ? sampleStats(state.records, activeSampleGroup) : null
   const updateGuide = (key: keyof Guide, value: string) => {
     setState(current => ({ ...current, guide: { ...current.guide, [key]: value } }))
   }
-  const updateDraft = (key: keyof RecordDraft, value: string) => {
+  const updateDraft = (key: keyof Omit<RecordDraft, 'sample'>, value: string) => {
     setDraft(current => ({ ...current, [key]: value } as RecordDraft))
   }
   const saveRecord = (event: FormEvent<HTMLFormElement>) => {
@@ -199,8 +247,9 @@ export function TradingSystemPage() {
     setEditingId(null)
   }
   const editRecord = (record: ReviewRecord) => {
-    setEditingId(record.id)
-    setDraft({ kind: record.kind, date: record.date, title: record.title, profitSource: record.profitSource, lossSource: record.lossSource, compliance: record.compliance, stableMode: record.stableMode, risks: record.risks, nextChange: record.nextChange })
+    const { id, updatedAt: _updatedAt, ...values } = record
+    setEditingId(id)
+    setDraft(values)
     document.getElementById('trading-record-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
   const cancelEdit = () => { setEditingId(null); setDraft(EMPTY_DRAFT()) }
@@ -239,6 +288,18 @@ export function TradingSystemPage() {
           </div>
         </Section>
 
+        <Section icon={ListChecks} title="只做清单与开仓前六问">
+          <div className="grid gap-4 md:grid-cols-2">
+            <TextField label="只做清单" value={state.guide.onlyDo} onChange={value => updateGuide('onlyDo', value)} rows={3} />
+            <TextField label="不做清单" value={state.guide.skip} onChange={value => updateGuide('skip', value)} rows={3} />
+          </div>
+          <ol className="my-3 grid list-decimal gap-x-6 gap-y-1 pl-5 text-xs leading-5 text-secondary sm:grid-cols-2">
+            <li>什么条件成立才买？</li><li>哪些情形不买？</li><li>按计划买多少？</li>
+            <li>逻辑失效时在哪里止损？</li><li>达到预期时在哪里止盈或减仓？</li><li>走势偏离预期时怎么处理？</li>
+          </ol>
+          <TextField label="走势偏离预期的处理预案" value={state.guide.unexpected} onChange={value => updateGuide('unexpected', value)} rows={3} />
+        </Section>
+
         <Section icon={History} title="出场、加减仓与环境规则">
           <div className="grid gap-4 md:grid-cols-2">
             <TextField label="固定止损、趋势退出与跟踪退出" value={state.guide.exits} onChange={value => updateGuide('exits', value)} rows={6} />
@@ -273,11 +334,26 @@ export function TradingSystemPage() {
                 </select>
               </label>
               <label className="space-y-1 text-[11px] text-secondary">
-                <span>日期</span>
+                <span>{draft.kind === '交易记录' ? '日期（统计用平仓日）' : '日期'}</span>
                 <input aria-label="记录日期" type="date" required value={draft.date} onChange={event => updateDraft('date', event.target.value)} className="h-9 w-full rounded-md border border-border bg-base px-2 text-xs text-foreground outline-none focus:border-accent/60" />
               </label>
               <TextField label="标题 / 标的 / 策略" value={draft.title} onChange={value => updateDraft('title', value)} rows={2} />
             </div>
+            {draft.kind === '交易记录' && (
+              <fieldset className="grid gap-3 rounded-md border border-border p-3 sm:grid-cols-2 lg:grid-cols-3">
+                <legend className="px-1 text-xs text-secondary">交易样本（选填）</legend>
+                {SAMPLE_FIELDS.map(({ key, label, placeholder }) => (
+                  <label key={key} className="grid gap-1 text-xs text-secondary">
+                    <span>{label}</span>
+                    <input aria-label={label} type={key === 'heldDays' || key === 'netReturnPct' ? 'number' : 'text'}
+                      min={key === 'heldDays' ? 0 : undefined} step={key === 'netReturnPct' ? 'any' : undefined}
+                      placeholder={placeholder} value={draft.sample[key]}
+                      onChange={event => setDraft(current => ({ ...current, sample: { ...current.sample, [key]: event.target.value } }))}
+                      className="h-8 min-w-0 rounded-md border border-border bg-base px-2 text-xs text-foreground focus:border-accent/60 focus:outline-none" />
+                  </label>
+                ))}
+              </fieldset>
+            )}
             <div className="grid gap-4 md:grid-cols-2">
               {RECORD_FIELDS.slice(1).map(field => <TextField key={field.key} label={field.label} value={draft[field.key]} onChange={value => updateDraft(field.key, value)} rows={3} />)}
             </div>
@@ -288,11 +364,33 @@ export function TradingSystemPage() {
           </form>
         </Section>
 
+        <Section icon={ListChecks} title="同类样本验证">
+          <p className="mb-3 text-xs leading-5 text-muted">先连续积累几十笔同类交易。按持仓周期、买入形态和市场环境分组，周复盘时比较表现与偏离原因，每次记录一项待验证的调整。</p>
+          {statistics ? <>
+            <label className="flex items-center gap-2 text-xs text-secondary">样本组筛选
+              <select aria-label="样本组筛选" value={activeSampleGroup} onChange={event => setSampleGroup(event.target.value)}
+                className="min-w-0 rounded-md border border-border bg-base px-2 py-1 text-xs text-foreground">
+                {sampleGroups.map(group => <option key={group}>{group}</option>)}
+              </select>
+            </label>
+            <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+              {[
+                ['已平仓样本', `${statistics.count} 笔`],
+                ['平均净收益率', statistics.count ? `${statistics.mean.toFixed(2)}%` : '—'],
+                ['最大连续亏损', statistics.count ? `${statistics.longest} 笔` : '—'],
+                ['盈亏比', statistics.ratio?.toFixed(2) ?? '—'],
+              ].map(([label, value]) => <div key={label} className="rounded-md bg-elevated p-2.5"><dt className="text-muted">{label}</dt><dd className="mt-1 font-mono text-foreground">{value}</dd></div>)}
+            </dl>
+            <p className="mt-2 text-[11px] text-muted">统计使用已填平仓净收益率的记录，连亏按平仓日排序，同日按录入顺序。盈亏比为平均盈利收益率÷平均亏损收益率的绝对值。</p>
+          </> : <p className="text-xs text-muted">在「交易记录」填写样本组和扣费后的平仓净收益率，即可开始统计。</p>}
+        </Section>
+
         <Section icon={History} title={`历史记录 · ${records.length}`}>
           {records.length === 0 ? <p className="text-xs text-muted">还没有记录。可从一次交易或本周复盘开始，记录来源、规则执行和下一项调整。</p> :
             <div className="space-y-3">
               {records.map(record => {
                 const details = RECORD_FIELDS.slice(1).map(field => ({ label: field.label, value: record[field.key] })).filter(item => item.value.trim())
+                if (record.kind === '交易记录') details.push(...SAMPLE_FIELDS.map(field => ({ label: field.label, value: record.sample[field.key] })).filter(item => item.value.trim()))
                 return (
                   <article key={record.id} className="rounded-md border border-border/80 bg-base p-3">
                     <div className="flex flex-wrap items-start justify-between gap-2">

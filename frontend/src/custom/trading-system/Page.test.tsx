@@ -68,3 +68,36 @@ it('persists editable rules and dated review records in this browser', async () 
   expect(stored.records[0].nextChange).toContain('降低总仓位')
   expect(host.textContent).toContain('本周复盘')
 })
+
+it('adds editable boundaries to existing browser data and calculates grouped closed-trade results', async () => {
+  const common = { kind: '交易记录', title: '旧记录', profitSource: '', lossSource: '', compliance: '', stableMode: '', risks: '', nextChange: '', updatedAt: '2026-12-03' }
+  window.localStorage.setItem('tsp.trading-system.v1', JSON.stringify({ version: 1, guide: { coreEdge: '用户已保存的规则' }, records: [
+    { ...common, id: 't4', date: '2026-12-03', sample: { group: '短线', netReturnPct: '50' } },
+    { ...common, id: 't3', date: '2026-12-03', sample: { group: '波段', netReturnPct: '6' } },
+    { ...common, id: 't2', date: '2026-12-02', sample: { group: '波段', netReturnPct: '-1' } },
+    { ...common, id: 't1', date: '2026-12-01', sample: { group: '波段', netReturnPct: '-3' } },
+    { ...common, id: 'legacy', date: '2026-11-30' },
+  ] }))
+  await render()
+  expect(host.querySelector<HTMLTextAreaElement>('[aria-label="唯一核心模式"]')?.value).toBe('用户已保存的规则')
+  await setValue('只做清单', '记录量价与板块证据')
+  await act(async () => {
+    const select = host.querySelector<HTMLSelectElement>('[aria-label="样本组筛选"]')!
+    select.value = '波段'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(Array.from(host.querySelectorAll('dl dd')).slice(0, 4).map(node => node.textContent)).toEqual(['3 笔', '0.67%', '2 笔', '3.00'])
+
+  await act(async () => {
+    const select = host.querySelector<HTMLSelectElement>('[aria-label="记录类型"]')!
+    select.value = '交易记录'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await setValue('样本组', '波段', 'input')
+  await setValue('平仓净收益率 (%)', '2', 'input')
+  await act(async () => host.querySelector<HTMLButtonElement>('button[type="submit"]')!.click())
+  expect(Array.from(host.querySelectorAll('dl dd')).slice(0, 4).map(node => node.textContent)).toEqual(['4 笔', '1.00%', '2 笔', '2.00'])
+  const saved = JSON.parse(window.localStorage.getItem('tsp.trading-system.v1')!)
+  expect(saved.records).toHaveLength(6)
+  expect(saved.guide.onlyDo).toBe('记录量价与板块证据')
+})
