@@ -125,3 +125,29 @@ it('creates an independent raw-price alert only after explicit confirmation', as
   }))
   expect(save()).toBeUndefined()
 })
+
+it('starts the stop at the strategy raw protection while leaving the profit target blank', async () => {
+  vi.mocked(api.screenerRunPreset).mockResolvedValue({
+    as_of: '2026-12-04', strategy: minute, total: 1, elapsed_ms: 12,
+    rows: [{ symbol: '600000.SH', name: '样本股票', protection_price: 8, raw_protection_price: 10, protection_basis: '本次整理区间' }],
+  })
+  vi.mocked(api.monitorRulesList).mockResolvedValue({ rules: [] })
+  await mount()
+  const scan = () => host.querySelector<HTMLButtonElement>('[aria-label="扫描开盘 30 分钟突破"]')
+  await waitFor(() => scan()?.disabled === false)
+  await act(async () => scan()!.click())
+  const remind = () => host.querySelector<HTMLButtonElement>('[aria-label="为样本股票添加出场提醒"]')
+  await waitFor(() => !!remind())
+  await act(async () => remind()!.click())
+  const panel = host.querySelector<HTMLElement>('[role="dialog"]')!
+  const input = () => panel.querySelector<HTMLInputElement>('input')!
+  expect(input().value).toBe('10')
+  expect(panel.textContent).toContain('本次整理区间')
+  expect(api.monitorRuleSave).not.toHaveBeenCalled()
+  const type = panel.querySelector<HTMLSelectElement>('select')!
+  await act(async () => {
+    type.value = 'target'
+    type.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(input().value).toBe('')
+})

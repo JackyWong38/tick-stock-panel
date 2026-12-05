@@ -9,6 +9,8 @@ export interface ExitCandidate {
   symbol: string
   name?: string | null
   protection_price?: unknown
+  raw_protection_price?: unknown
+  protection_basis?: string
 }
 
 const KINDS = {
@@ -23,7 +25,9 @@ export function ExitReminder({ candidate, onClose }: { candidate: ExitCandidate;
   const client = useQueryClient()
   const heading = useId()
   const [kind, setKind] = useState<Kind>('stop')
-  const [prices, setPrices] = useState({ stop: '', target: '' })
+  const raw = candidate.raw_protection_price
+  const strategyPrice = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? String(raw) : ''
+  const [prices, setPrices] = useState({ stop: strategyPrice, target: '' })
   const [error, setError] = useState('')
   const [saved, setSaved] = useState<MonitorRule>()
   const rules = useQuery({ queryKey: QK.monitorRules, queryFn: api.monitorRulesList, retry: false })
@@ -97,8 +101,12 @@ export function ExitReminder({ candidate, onClose }: { candidate: ExitCandidate;
           }} placeholder="输入券商行情口径的价格"
           className="rounded-btn border border-border bg-base px-2.5 py-2 text-foreground" />
       </label>}
-      {kind === 'stop' && typeof reference === 'number' && Number.isFinite(reference) && reference > 0 &&
-        <p className="text-xs leading-relaxed text-muted">扫描给出的保护参考价为 {reference.toFixed(4)}（前复权）。请按未复权行情确认提醒价。</p>}
+      {kind === 'stop' && strategyPrice && <p className="text-xs leading-relaxed text-muted">
+        本次策略保护位 {strategyPrice} 元（未复权）。{candidate.protection_basis ?? '来自本次扫描'}。确认后即可启用。
+      </p>}
+      {kind === 'stop' && !strategyPrice && typeof reference === 'number' && Number.isFinite(reference) && reference > 0 &&
+        <p className="text-xs leading-relaxed text-muted">扫描给出的保护参考价为 {reference.toFixed(4)}（前复权）。缺少同日价格换算依据，请核对未复权保护价。</p>}
+      {kind === 'target' && !existing && <p className="text-xs leading-relaxed text-muted">该战术未给出唯一固定的止盈价。可按你的分批退出计划设置目标。</p>}
       {(error || save.isError) && <p role="alert" className="text-sm text-danger">{error || save.error?.message}</p>}
       <p className="text-xs text-muted">交易时段由监控中心按实时行情检查。提醒仅通知。</p>
       <footer className="flex justify-end gap-2">

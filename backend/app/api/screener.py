@@ -22,6 +22,7 @@ from app.services import screener_work, strategy_cache, strategy_pool, strategy_
 from app.services.screener import ScreenerService
 from app.services.shared_work import WorkBusyError
 from app.strategy import config as strategy_config
+from app.strategy.book_tactics.exit_plan import add_exit_references
 
 logger = logging.getLogger(__name__)
 
@@ -547,6 +548,7 @@ def run_preset(req: PresetRequest, request: Request):
                     params_map={req.strategy_id: params}, overrides_map={req.strategy_id: overrides or {}},
                 )
                 result = engine.run(req.strategy_id, context, pool=req.pool, params=params, overrides=overrides or None)
+                add_exit_references(req.strategy_id, result.as_of, result.rows, repo)
                 screener_work.assert_current(repo, engine, req.asset_type, identity)
                 return result
 

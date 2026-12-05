@@ -15,12 +15,14 @@ const TACTICS = [
 
 type Tactic = typeof TACTICS[number]
 
-function candidateDetails(row: { last_datetime?: unknown; trigger_price?: unknown; protection_price?: unknown }) {
+function candidateDetails(row: { last_datetime?: unknown; trigger_price?: unknown; protection_price?: unknown; raw_protection_price?: unknown }) {
   const time = typeof row.last_datetime === 'string' ? row.last_datetime.match(/[T ](\d{2}:\d{2})/)?.[1] : undefined
   const price = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value.toFixed(4) : null
   const trigger = price(row.trigger_price)
+  const rawProtection = price(row.raw_protection_price)
   const protection = price(row.protection_price)
-  return [time, trigger && `触发参考 ${trigger}`, protection && `保护参考 ${protection}`].filter(Boolean).join(' · ')
+  const protectionText = rawProtection ? `未复权保护位 ${rawProtection}` : protection && `前复权保护参考 ${protection}`
+  return [time, trigger && `前复权触发参考 ${trigger}`, protectionText].filter(Boolean).join(' · ')
 }
 
 export function TacticsScan() {
@@ -44,7 +46,7 @@ export function TacticsScan() {
         <h2 id="book-tactics-title" className="font-semibold text-foreground">A 股战术扫描</h2>
         <Link to="/screener" className="text-sm text-accent hover:underline">打开策略库</Link>
       </div>
-      <p className="mt-1 text-sm leading-relaxed text-secondary">使用最近可用的本地行情，结果标注所用交易日。分钟时间窗按 A 股连续交易时段换算，参考价使用前复权口径。</p>
+      <p className="mt-1 text-sm leading-relaxed text-secondary">使用最近可用的本地行情，结果标注所用交易日。分钟时间窗按 A 股连续交易时段换算，出场提醒使用未复权价。</p>
       <div className="mt-3 grid gap-2 lg:grid-cols-3">
         {TACTICS.map(tactic => {
           const archived = pool.data?.meta[tactic.id]?.archived
@@ -82,7 +84,10 @@ export function TacticsScan() {
             {EXIT_SYMBOL.test(row.symbol) &&
               <button type="button" aria-label={`为${row.name || row.symbol}添加出场提醒`} title="出场提醒"
                 className="inline-flex shrink-0 items-center gap-1 rounded-btn border border-border px-2 py-1.5 text-xs text-accent hover:bg-elevated"
-                onClick={() => setExitCandidate({ symbol: row.symbol, name: row.name, protection_price: row.protection_price })}>
+                onClick={() => setExitCandidate({
+                  symbol: row.symbol, name: row.name, protection_price: row.protection_price,
+                  raw_protection_price: row.raw_protection_price, protection_basis: row.protection_basis,
+                })}>
                 <Bell aria-hidden className="h-3.5 w-3.5" />提醒
               </button>}
           </li>)}
