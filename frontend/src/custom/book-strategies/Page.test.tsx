@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
+import { openStockPreview } from '@/extensions/stockPreview'
 import { BookStrategiesPage } from './Page'
 import { CATALOG } from './catalog'
 import extension from './extension'
@@ -88,6 +89,62 @@ it('runs only the selected tactical scan using its own timeframe', async () => {
   expect(api.screenerRunPreset).toHaveBeenCalledExactlyOnceWith(minute, undefined, undefined, undefined, 'stock', '1m')
   expect(host.textContent).toContain('2026-12-04')
   expect(host.textContent).toContain('命中 1 只')
+})
+
+it('shows trigger reference, latest quote time and entry evidence separately', async () => {
+  vi.mocked(api.screenerRunPreset).mockResolvedValue({
+    as_of: '2026-12-04', strategy: minute, total: 1, elapsed_ms: 12,
+    rows: [{
+      symbol: '600000.SH', name: '样本股票', last_datetime: '2026-12-04 10:15:00',
+      raw_entry_trigger: 10.1, trigger_price: 10.25,
+      raw_protection_price: 9.6, protection_price: 9.72, protection_basis: '本次整理区间',
+      entry_reasons: ['突破开盘区间上沿', '成交量高于整理均值'],
+      market_position: {
+        price: 10.38, as_of: '2026-12-05 09:31:00', source: 'minute',
+        state: 'above_trigger', distance_pct: 2.77,
+      },
+    }],
+  })
+  await mount()
+  const scan = () => host.querySelector<HTMLButtonElement>('[aria-label="扫描开盘 30 分钟突破"]')
+  await waitFor(() => scan()?.disabled === false)
+  await act(async () => scan()!.click())
+  await waitFor(() => host.textContent?.includes('样本股票') ?? false)
+
+  expect(host.textContent).toContain('扫描快照 2026-12-04')
+  expect(host.textContent).toContain('买入触发参考')
+  expect(host.textContent).toContain('未复权 10.1000')
+  expect(host.textContent).toContain('前复权策略参考 10.2500')
+  expect(host.textContent).toContain('最近行情')
+  expect(host.textContent).toContain('10.3800')
+  expect(host.textContent).toContain('分钟行情 · 2026-12-05 09:31:00')
+  expect(host.textContent).not.toContain('最新价高于触发参考')
+  expect(host.textContent).toContain('行情交易日与扫描快照不一致')
+  expect(host.textContent).toContain('本次整理区间')
+  expect(host.textContent).toContain('突破开盘区间上沿')
+  expect(host.textContent).toContain('成交量高于整理均值')
+  expect(host.textContent).toContain('触发参考是策略识别信号的价位')
+
+  const detail = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('样本股票'))
+  await act(async () => detail!.click())
+  expect(openStockPreview).toHaveBeenCalledExactlyOnceWith({ symbol: '600000.SH', name: '样本股票' })
+})
+
+it('labels missing market position and evidence as unverified', async () => {
+  vi.mocked(api.screenerRunPreset).mockResolvedValue({
+    as_of: '2026-12-04', strategy: minute, total: 1, elapsed_ms: 12,
+    rows: [{ symbol: '600000.SH', name: '缺行情样本', trigger_price: 10.25 }],
+  })
+  await mount()
+  const scan = () => host.querySelector<HTMLButtonElement>('[aria-label="扫描开盘 30 分钟突破"]')
+  await waitFor(() => scan()?.disabled === false)
+  await act(async () => scan()!.click())
+  await waitFor(() => host.textContent?.includes('缺行情样本') ?? false)
+
+  expect(host.textContent).toContain('前复权策略参考 10.2500')
+  expect(host.textContent).toContain('暂无可用行情')
+  expect(host.textContent).toContain('暂无行情，触发位关系未验证')
+  expect(host.textContent).toContain('暂无入场证据说明')
 })
 
 it('creates an independent raw-price alert only after explicit confirmation', async () => {
