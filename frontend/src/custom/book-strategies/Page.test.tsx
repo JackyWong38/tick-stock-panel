@@ -10,7 +10,10 @@ import { CATALOG } from './catalog'
 import extension from './extension'
 
 vi.mock('@/lib/api', () => ({
-  api: { screenerStrategies: vi.fn(), strategyPoolSnapshot: vi.fn(), screenerRunPreset: vi.fn() },
+  api: {
+    screenerStrategies: vi.fn(), strategyPoolSnapshot: vi.fn(), screenerRunPreset: vi.fn(),
+    monitorRulesList: vi.fn(), monitorRuleSave: vi.fn(),
+  },
 }))
 vi.mock('@/extensions/stockPreview', () => ({ openStockPreview: vi.fn() }))
 vi.mock('./BehaviorReview', () => ({ BehaviorReview: () => <p>行为复盘工具</p> }))
@@ -85,4 +88,40 @@ it('runs only the selected tactical scan using its own timeframe', async () => {
   expect(api.screenerRunPreset).toHaveBeenCalledExactlyOnceWith(minute, undefined, undefined, undefined, 'stock', '1m')
   expect(host.textContent).toContain('2026-12-04')
   expect(host.textContent).toContain('命中 1 只')
+})
+
+it('creates an independent raw-price alert only after explicit confirmation', async () => {
+  vi.mocked(api.screenerRunPreset).mockResolvedValue({
+    as_of: '2026-12-04', strategy: minute, total: 1, elapsed_ms: 12,
+    rows: [{ symbol: '600000.SH', name: '样本股票', protection_price: 10.5172 }],
+  })
+  vi.mocked(api.monitorRulesList).mockResolvedValue({ rules: [] })
+  vi.mocked(api.monitorRuleSave).mockImplementation(async rule => ({ ok: true, rule }))
+  await mount()
+  const scan = () => host.querySelector<HTMLButtonElement>('[aria-label="扫描开盘 30 分钟突破"]')
+  await waitFor(() => scan()?.disabled === false)
+  await act(async () => scan()!.click())
+  const remind = () => host.querySelector<HTMLButtonElement>('[aria-label="为样本股票添加出场提醒"]')
+  await waitFor(() => !!remind())
+  await act(async () => remind()!.click())
+  const dialog = () => host.querySelector<HTMLElement>('[role="dialog"]')!
+  const save = () => [...dialog().querySelectorAll('button')].find(button => button.textContent === '启用提醒')
+  await waitFor(() => save()?.disabled === false)
+  const price = dialog().querySelector<HTMLInputElement>('input')!
+  expect(price.value).toBe('')
+  expect(dialog().textContent).toContain('10.5172（前复权）')
+  expect(api.monitorRuleSave).not.toHaveBeenCalled()
+  await act(async () => save()!.click())
+  expect(api.monitorRuleSave).not.toHaveBeenCalled()
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(price, '10.25')
+    price.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => save()!.click())
+  await waitFor(() => dialog().textContent?.includes('提醒已启用') ?? false)
+  expect(api.monitorRuleSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    id: 'book_exit_600000_sh_stop', symbols: ['600000.SH'], type: 'price',
+    conditions: [{ field: 'raw_close', op: '<=', value: 10.25 }],
+  }))
+  expect(save()).toBeUndefined()
 })

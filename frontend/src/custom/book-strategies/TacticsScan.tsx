@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ScanLine } from 'lucide-react'
+import { useState } from 'react'
+import { Bell, ScanLine } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { openStockPreview } from '@/extensions/stockPreview'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { EXIT_SYMBOL, ExitReminder, type ExitCandidate } from './ExitReminder'
 
 const TACTICS = [
   { id: 'book_tactics_c1_keypoint_daily', description: '近期创高后连续走弱，用日线最高价核对是否触及前高突破阈值。', name: '关键点买入', timeframe: '1d', rule: 'C1' },
@@ -23,6 +25,7 @@ function candidateDetails(row: { last_datetime?: unknown; trigger_price?: unknow
 
 export function TacticsScan() {
   const client = useQueryClient()
+  const [exitCandidate, setExitCandidate] = useState<ExitCandidate | null>(null)
   const strategies = useQuery({
     queryKey: QK.screenerStrategies('stock', 'all'),
     queryFn: () => api.screenerStrategies('stock', 'all'), retry: false, staleTime: 60_000,
@@ -70,15 +73,22 @@ export function TacticsScan() {
         {result.total === 0 && scan.variables?.timeframe === '1m' &&
           <p className="mt-1 text-xs text-muted">分钟线缺段或日期不匹配时，该战术跳过计算。</p>}
         {result.rows.length > 0 && <ul className="mt-2 grid max-h-56 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2 xl:grid-cols-3">
-          {result.rows.map(row => <li key={row.symbol}>
+          {result.rows.map(row => <li key={row.symbol} className="flex items-center gap-1">
             <button type="button" onClick={() => openStockPreview({ symbol: row.symbol, name: row.name })}
-              className="w-full rounded-btn px-2 py-1.5 text-left text-sm text-foreground hover:bg-elevated">
+              className="min-w-0 flex-1 rounded-btn px-2 py-1.5 text-left text-sm text-foreground hover:bg-elevated">
               <span className="block truncate">{row.name || row.symbol} <span className="text-xs text-muted">{row.name ? row.symbol : ''}</span></span>
               <span className="block text-xs text-muted">{candidateDetails(row)}</span>
             </button>
+            {EXIT_SYMBOL.test(row.symbol) &&
+              <button type="button" aria-label={`为${row.name || row.symbol}添加出场提醒`} title="出场提醒"
+                className="inline-flex shrink-0 items-center gap-1 rounded-btn border border-border px-2 py-1.5 text-xs text-accent hover:bg-elevated"
+                onClick={() => setExitCandidate({ symbol: row.symbol, name: row.name, protection_price: row.protection_price })}>
+                <Bell aria-hidden className="h-3.5 w-3.5" />提醒
+              </button>}
           </li>)}
         </ul>}
       </section>}
+      {exitCandidate && <ExitReminder candidate={exitCandidate} onClose={() => setExitCandidate(null)} />}
     </section>
   )
 }
