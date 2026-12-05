@@ -31,6 +31,7 @@ frontend/src/custom/<namespace>/Page.tsx
 | `market-regime` | 市场环境 |
 | `tivelo` | 引擎研究 |
 | `source-packages` | 数据源页的安装与管理入口 |
+| `strategy-groups` | 策略组：短线 / 长线 / 行为三套书籍提炼体系 |
 
 页面显示和排序在「设置 → 页面管理 → 菜单与页面」配置。已有导航布局随偏好加载。
 
