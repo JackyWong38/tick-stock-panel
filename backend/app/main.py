@@ -860,14 +860,28 @@ def _register_static_routes(target: FastAPI, static_dir: Path) -> None:
         target.mount("/assets", assets, name="assets")
         target.mount(asset_base, assets, name="versioned-assets")
 
+    root = static_dir.resolve()
+    index = root / "index.html"
+
     @target.get("/{full_path:path}", include_in_schema=False)
     def spa_fallback(full_path: str):
         # 只直出 dist 根目录文件 (单段路径); index.html 仍走下方 no-store 分支。
+        #
+        # Windows 上 `Path` 同时接受 `\` 和 `/`, 盘符绝对路径还会覆盖根目录。
+        # 因此不能只检查 `/`: URL 里的 `%5C` 会被解码成 `\`, `..\secret` 或
+        # `C:\Windows\win.ini` 会绕过单段路径限制。这里显式拒绝 Windows 分隔符、
+        # 盘符/ADS 冒号和 NUL, 再用 resolve() 确认解析后仍是静态根的直接子文件。
+        if any(char in full_path for char in ("\\", ":", "\x00")):
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
         if full_path and "/" not in full_path and full_path not in (".", ".."):
-            asset = static_dir / full_path
-            if full_path != "index.html" and asset.is_file():
+            try:
+                asset = (root / full_path).resolve()
+            except (OSError, RuntimeError):
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+            if asset.parent != root:
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
+            if asset != index and asset.is_file():
                 return frontend_file_response(asset)
-        index = static_dir / "index.html"
         if index.exists():
             markup = index.read_text(encoding="utf-8")
             for quote in ('"', "'"):

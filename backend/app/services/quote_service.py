@@ -310,6 +310,9 @@ class QuoteService:
         self._interval = self.DEFAULT_INTERVAL
         self._thread: threading.Thread | None = None
         self._repo = None          # 延迟注入, 避免循环导入
+        # 实时增量路径的“上一交易日 enriched”缓存: (today, history_cache_ref, (frame, date))
+        # 避免每个行情 tick 都在 ~1M 行历史帧上做一次 date < today 过滤。
+        self._prev_enriched_cache: tuple[date, object, tuple[pl.DataFrame, date | None]] | None = None
         # SSE 订阅者集合: 每个 /stream 连接一个 QuoteSubscriber, 事件广播到所有订阅者
         self._subscribers: set[QuoteSubscriber] = set()
         # A process identity prevents revision collisions after a server restart.
@@ -2146,11 +2149,22 @@ class QuoteService:
 
             # ---- 尝试增量路径 ----
             live_agg = self._repo.get_live_agg() if asset_type == "stock" else pl.DataFrame()
-            prev_enriched, prev_date = (
-                self._repo.get_enriched_latest()
-                if asset_type == "stock"
-                else self._repo.get_enriched_latest_asset(asset_type)
-            )
+            # 注意: get_enriched_latest() 在每轮 flush 后会被替换成“今天”的实时帧,
+            # 不能作为 compute_enriched_today 的昨日基线; 取严格早于今天的上一交易日。
+            if asset_type == "stock":
+                history_ref = getattr(self._repo, "_enriched_history_cache", None)
+                cached_prev = self._prev_enriched_cache
+                if (
+                    cached_prev is not None
+                    and cached_prev[0] == today
+                    and cached_prev[1] is history_ref
+                ):
+                    prev_enriched, prev_date = cached_prev[2]
+                else:
+                    prev_enriched, prev_date = self._repo.get_enriched_previous(today)
+                    self._prev_enriched_cache = (today, history_ref, (prev_enriched, prev_date))
+            else:
+                prev_enriched, prev_date = self._repo.get_enriched_latest_asset(asset_type)
 
             use_incremental = (
                 asset_type == "stock"

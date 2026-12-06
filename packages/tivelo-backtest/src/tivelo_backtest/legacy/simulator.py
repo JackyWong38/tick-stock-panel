@@ -489,6 +489,12 @@ class LegacySimulator:
         def _refill(time_id: int, asset_id: int, side: str, daily_price: float) -> float:
             if not config.minute_fill or not minute_cache:
                 return daily_price
+            # close_t signals are only known at the close. Filling them at an
+            # earlier intraday crossing would use information from the future.
+            if (side == "buy" and config.entry_fill == "close_t") or (
+                side == "sell" and config.exit_fill == "close_t"
+            ):
+                return daily_price
             rows = minute_cache.get(
                 (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
             )
@@ -544,6 +550,8 @@ class LegacySimulator:
                 np.isfinite(matrix.entry_price[time_id, asset_id])
             ):
                 return True
+            if config.entry_fill == "close_t":
+                return False
             return config.minute_fill and bool(minute_cache)
 
         def _can_buy(time_id: int, asset_id: int) -> tuple[bool, str]:
@@ -916,6 +924,11 @@ class LegacySimulator:
         def _refill_price(idx: int, side: str, daily_price: float) -> float:
             if not config.minute_fill or not minute_cache:
                 return daily_price
+            # close_t is only known at the close; intraday refinement is look-ahead.
+            if (side == "buy" and config.entry_fill == "close_t") or (
+                side == "sell" and config.exit_fill == "close_t"
+            ):
+                return daily_price
             _sym = str(panel_symbols[idx])
             _d = self._date_str(panel_dates[idx])
             _marr = minute_cache.get((_sym, _d))
@@ -1247,7 +1260,9 @@ class LegacySimulator:
                 "blocked_exit_days": 0,
             }
             hi = float(high_prices[entry_idx])
-            legacy_intraday_entry = config.minute_fill and bool(minute_cache)
+            legacy_intraday_entry = (
+                config.entry_fill != "close_t" and config.minute_fill and bool(minute_cache)
+            )
             if (config.entry_fill != "close_t" or legacy_intraday_entry) and _valid_price(hi):
                 pos["max_high"] = max(float(pos["max_high"]), hi)
 
@@ -1516,6 +1531,11 @@ class LegacySimulator:
         def _refill_price(time_id: int, asset_id: int, side: str, daily_price: float) -> float:
             if not config.minute_fill or not minute_cache:
                 return daily_price
+            # close_t is only known at the close; intraday refinement is look-ahead.
+            if (side == "buy" and config.entry_fill == "close_t") or (
+                side == "sell" and config.exit_fill == "close_t"
+            ):
+                return daily_price
             key = (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
             minute_rows = minute_cache.get(key)
             if minute_rows is None:
@@ -1569,6 +1589,8 @@ class LegacySimulator:
                 np.isfinite(matrix.entry_price[time_id, asset_id])
             ):
                 return True
+            if config.entry_fill == "close_t":
+                return False
             return config.minute_fill and bool(minute_cache)
 
         def _can_buy(time_id: int, asset_id: int) -> tuple[bool, str]:
@@ -2188,6 +2210,11 @@ class LegacySimulator:
             """分钟K精确成交价; 无数据则降级为 daily_price。"""
             if not config.minute_fill or not minute_cache:
                 return daily_price
+            # close_t is only known at the close; intraday refinement is look-ahead.
+            if (side == "buy" and config.entry_fill == "close_t") or (
+                side == "sell" and config.exit_fill == "close_t"
+            ):
+                return daily_price
             sym = str(panel_symbols[idx])
             d_str = self._date_str(panel_dates[idx])
             marr = minute_cache.get((sym, d_str))
@@ -2668,7 +2695,9 @@ class LegacySimulator:
                     hi = float(high_prices[idx])
                     # close_t 且收盘价成交的当日建仓: 当日 high 在建仓之前, 不进
                     # 移动止损峰值; minute_fill 细化 (盘中成交) 仍计入。
-                    legacy_intraday_entry = config.minute_fill and bool(minute_cache)
+                    legacy_intraday_entry = (
+                config.entry_fill != "close_t" and config.minute_fill and bool(minute_cache)
+            )
                     if _valid_price(hi) and not (
                         config.entry_fill == "close_t"
                         and not legacy_intraday_entry

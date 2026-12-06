@@ -1258,6 +1258,27 @@ class KlineRepository:
         if root is not None:
             assert_usable(root, asset_type, symbols=symbols, end=end, enriched_only=True)
 
+    def get_enriched_previous(self, before: date) -> tuple[pl.DataFrame, date | None]:
+        """返回严格早于 ``before`` 的最后一个交易日 enriched 帧。
+
+        实时行情 flush 会把 ``_enriched_cache`` 替换成今天，因此
+        ``get_enriched_latest()`` 不能作为 ``compute_enriched_today`` 的“昨日帧”。
+        这里从历史缓存取上一交易日；缓存冷时沿用 warming 守卫，不触发同步全量重算。
+        """
+        if self._enriched_history_cache is None:
+            if self._enriched_warming:
+                return pl.DataFrame(), None
+            self._refresh_enriched()
+        cache = self._enriched_history_cache
+        if cache is None or cache.is_empty() or "date" not in cache.columns:
+            return pl.DataFrame(), None
+        dates = cache.filter(pl.col("date") < before)["date"].drop_nulls()
+        if dates.is_empty():
+            return pl.DataFrame(), None
+        previous = dates.max()
+        frame = cache.filter(pl.col("date") == previous)
+        return frame, previous if isinstance(previous, date) else date.fromisoformat(str(previous))
+
     def get_enriched_latest(self, *, symbols=None, end=None) -> tuple[pl.DataFrame, date | None]:
         """返回缓存的 enriched 最新日 DataFrame + 日期。如无缓存则懒加载。
 

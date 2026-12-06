@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -143,3 +144,50 @@ def test_frontend_static_preserves_conditional_head_and_range_requests(tmp_path)
 def test_versioned_assets_do_not_fall_back_or_escape_asset_directory(tmp_path, path):
     response = _client(tmp_path).get(f"/_static/{__version__}/assets/{path}")
     assert response.status_code == 404
+
+
+def test_root_fallback_rejects_windows_backslash_traversal(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    secret = tmp_path.parent / "spa-secret.txt"
+    secret.write_text("TOP-SECRET", encoding="utf-8")
+
+    for path in ("/..%5Cspa-secret.txt", "/%2e%2e%5Cspa-secret.txt"):
+        response = client.get(path)
+        assert response.status_code == 404
+        assert "TOP-SECRET" not in response.text
+
+
+@pytest.mark.parametrize("path", [
+    "/C:%5CWindows%5Cwin.ini",
+    "/C:%5CWindows%5CSystem32%5Cdrivers%5Cetc%5Chosts",
+])
+def test_root_fallback_rejects_drive_absolute_paths(tmp_path: Path, path: str) -> None:
+    response = _client(tmp_path).get(path)
+
+    assert response.status_code == 404
+
+
+def test_root_fallback_rejects_symlink_escape(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    outside = tmp_path.parent / "spa-outside.txt"
+    outside.write_text("OUTSIDE", encoding="utf-8")
+    link = tmp_path / "leak.txt"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("当前 Windows 账户没有创建符号链接的权限")
+
+    response = client.get("/leak.txt")
+
+    assert response.status_code == 404
+    assert "OUTSIDE" not in response.text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 会剥离尾随点和空格")
+@pytest.mark.parametrize("path", ["/index.html.", "/index.html%20"])
+def test_index_html_windows_alias_stays_no_store(tmp_path: Path, path: str) -> None:
+    response = _client(tmp_path).get(path)
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == NO_STORE
+    assert response.text == INDEX_HTML

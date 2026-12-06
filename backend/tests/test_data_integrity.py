@@ -646,6 +646,44 @@ def test_pipeline_self_heals_snapshot_day(tmp_path, monkeypatch):
     assert result["enriched_days"] > 0
 
 
+def test_quotes_flush_drops_stale_suspended_snapshot(tmp_path, monkeypatch):
+    """盘后实时覆写必须剔除停牌股的旧快照, 与 QuoteService._build_daily 同口径。"""
+    from app.services import kline_sync
+    from app.tickflow import client as tf_client
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    fresh_ms = _ts_ms(FRIDAY, time(11, 58))
+    stale_ms = _ts_ms(THURSDAY, time(15, 0))
+
+    class _FakeQuotes:
+        @staticmethod
+        def get_by_universes(universes):
+            return [
+                {
+                    "symbol": "600001.SH",
+                    "open": 10.0, "high": 10.2, "low": 9.8, "last_price": 10.1,
+                    "volume": 1000.0, "amount": 10100.0,
+                    "timestamp": fresh_ms,
+                },
+                {
+                    "symbol": "600002.SH",
+                    "open": 9.0, "high": 9.2, "low": 8.8, "last_price": 9.1,
+                    "volume": 500.0, "amount": 4550.0,
+                    "timestamp": stale_ms,
+                },
+            ]
+
+    monkeypatch.setattr(tf_client, "get_client", lambda: SimpleNamespace(quotes=_FakeQuotes))
+    monkeypatch.setattr(kline_sync, "cn_today", lambda: FRIDAY)
+
+    repo = KlineRepository(DataStore(tmp_path))
+    assert kline_sync.sync_daily_by_quotes(repo) == 1
+
+    part = tmp_path / "kline_daily" / f"date={FRIDAY.isoformat()}" / "part.parquet"
+    written = pl.read_parquet(part)
+    assert written["symbol"].to_list() == ["600001.SH"]
+
+
 def test_quotes_flush_partition_keeps_quote_ts_for_integrity_scan(tmp_path, monkeypatch):
     """实时行情覆写当日分区必须写 quote_ts, 否则停机后自检漏判盘中快照。
 

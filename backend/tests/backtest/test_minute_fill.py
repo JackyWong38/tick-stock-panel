@@ -306,6 +306,78 @@ def test_polars_panel_minute_fill_independent_of_current_close():
     assert fills[10.6] == pytest.approx(10.0)
 
 
+def test_close_t_entry_ignores_intraday_minute_fill():
+    """close_t 信号收盘才确认，不能按盘中 VWAP/穿越价提前成交。"""
+    panel = _ma5_panel(10.0)
+    entries = pl.Series([False, False, False, True, False, False])
+    exits = pl.Series([False] * 6)
+    minute = pl.DataFrame({
+        "symbol": ["A"],
+        "datetime": [datetime(2024, 1, 4, 9, 31)],
+        "open": [9.5],
+        "high": [9.6],
+        "low": [9.4],
+        "close": [9.5],
+        "volume": [100.0],
+        "amount": [9.5 * 100.0 * 100],
+    })
+
+    result = BacktestEngine(repo=_FakeRepo(minute)).simulate_portfolio(
+        panel,
+        entries,
+        exits,
+        MatcherConfig(
+            entry_fill="close_t",
+            exit_fill="close_t",
+            minute_fill=True,
+            fees_pct=0,
+            slippage_bps=0,
+            max_positions=1,
+            initial_capital=100_000,
+            max_hold_days=1,
+        ),
+    )
+
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_price == pytest.approx(10.0)
+
+
+def test_close_t_entry_does_not_use_intraday_high_for_trailing_stop():
+    """close_t 收盘建仓的当日盘中高点在建仓之前, 不得计入移动止损峰值。"""
+    panel = _ma5_panel(10.0).with_row_index("_i").with_columns(
+        pl.when(pl.col("_i") == 3).then(12.0)
+        .when(pl.col("_i") == 4).then(11.6)
+        .otherwise(pl.col("high")).alias("high"),
+        pl.when(pl.col("_i") == 4).then(11.5).otherwise(pl.col("open")).alias("open"),
+        pl.when(pl.col("_i") == 4).then(11.3).otherwise(pl.col("low")).alias("low"),
+        pl.when(pl.col("_i") == 4).then(11.5).otherwise(pl.col("close")).alias("close"),
+    ).drop("_i")
+    entries = pl.Series([False, False, False, True, False, False])
+    exits = pl.Series([False] * 6)
+    minute = pl.DataFrame({
+        "symbol": ["A"],
+        "datetime": [datetime(2024, 1, 4, 9, 31)],
+        "open": [9.5], "high": [9.6], "low": [9.4], "close": [9.5],
+        "volume": [100.0], "amount": [9.5 * 100.0 * 100],
+    })
+
+    result = BacktestEngine(repo=_FakeRepo(minute)).simulate_portfolio(
+        panel, entries, exits,
+        MatcherConfig(
+            entry_fill="close_t", exit_fill="close_t", minute_fill=True,
+            trailing_stop_pct=0.05,
+            fees_pct=0, slippage_bps=0, max_positions=1,
+            initial_capital=100_000, max_hold_days=1,
+        ),
+    )
+
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.entry_price == pytest.approx(10.0)
+    assert trade.exit_reason != "trailing_stop"
+    assert trade.exit_price == pytest.approx(11.5)
+
+
 def test_load_minute_for_fills_selects_reader_by_price_basis():
     """qfq (raw_prices=False) 必须走 get_minute_by_dates, hfq/dynamic (raw_prices=True) 才走 get_minute_for_backtest。"""
     qfq_df = _sample_minute_df()

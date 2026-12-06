@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import polars as pl
 import pytest
 
-from app.custom.paper_execution.service import ExecutionService
+from app.custom.paper_execution.service import ExecutionService, _corp_factor_after_buy
 from app.data_providers.base import ProviderRequestError
 from app.market_time import CN_TZ
 from app.services import kline_sync
@@ -16,6 +16,16 @@ from app.strategy.engine import StrategyDataContext, StrategyEngine
 
 DAY = date(2026, 10, 26)
 NOW = datetime(2026, 10, 26, 16, tzinfo=CN_TZ)
+
+
+def test_corp_factor_after_buy_excludes_same_day_action():
+    fills = [
+        {"symbol": "600000.SH", "kind": "fill", "side": "buy", "date": "2026-09-24", "price": 10.0},
+        {"symbol": "600000.SH", "kind": "corp_action", "date": "2026-09-24", "factor": 1.25},
+        {"symbol": "600000.SH", "kind": "corp_action", "date": "2026-09-25", "factor": 1.1},
+    ]
+
+    assert _corp_factor_after_buy(fills, 0) == pytest.approx(1.1)
 
 
 @pytest.fixture

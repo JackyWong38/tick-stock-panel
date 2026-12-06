@@ -267,6 +267,26 @@ def test_daily_window_strictly_before_trigger_day(scenario):
     assert result.trades, "日线窗口若含触发日, 测试策略会拒绝命中 — 信号归零"
 
 
+def test_daily_close_limit_up_does_not_block_intraday_entry(scenario, tmp_path):
+    """日线收盘才确定的涨停标记不得用于拦截盘中触发 (否则是前视)。"""
+    _, panel, days, frames = scenario
+    # T1 的 000001.SZ 触发分钟 09:35 仅 +7%, 未到 +10% 涨停; 但日线收盘标记为涨停。
+    # 触发时点可得的分钟价未封板, 应允许入场。
+    panel = panel.with_columns(
+        pl.when(
+            (pl.col("date") == days["t1"]) & (pl.col("symbol") == "000001.SZ")
+        ).then(True).otherwise(pl.col("signal_limit_up")).alias("signal_limit_up")
+    )
+    service = _make_service(tmp_path, panel, frames)
+
+    result = service.run(_config(days["t1"], days["t3"]))
+
+    assert not result.error, result.error
+    entries = [t for t in result.trades if t["symbol"] == "000001.SZ"]
+    assert len(entries) == 1
+    assert entries[0]["entry_date"].startswith(f"{days['t1']} 09:35")
+
+
 def test_limit_up_entry_rejected(scenario):
     service, panel, days, _ = scenario
     result = service.run(_config(days["t1"], days["t3"]))

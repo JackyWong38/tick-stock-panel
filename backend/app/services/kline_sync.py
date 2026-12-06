@@ -565,6 +565,18 @@ def sync_daily_by_quotes(repo: KlineRepository) -> int:
     today = cn_today()
     daily_df = df.with_columns(pl.lit(today).cast(pl.Date).alias("date"))
 
+    # 停牌股会返回停牌前最后一份快照 (OHLCV 非零, 只有 quote_ts 停在旧日)。
+    # 必须与 QuoteService._build_daily 同口径按北京日期过滤, 否则盘后“实时覆写”
+    # 会把旧 K 线重新写成今天的分区。
+    if "quote_ts" in daily_df.columns:
+        day_start_ms = int(
+            datetime.combine(today, clock_time(0, 0), tzinfo=CN_TZ).timestamp() * 1000
+        )
+        daily_df = daily_df.filter(
+            pl.col("quote_ts").is_null()
+            | pl.col("quote_ts").is_between(day_start_ms, day_start_ms + 86_400_000, closed="left")
+        )
+
     # 过滤停牌 (open/high 为 0; close 可能被填充为前收盘价, 不能用全零判断)
     daily_df = filter_halt_days(daily_df)
 

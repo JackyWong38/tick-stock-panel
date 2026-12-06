@@ -85,6 +85,12 @@ def test_client_ip_ignores_attacker_spoofed_leftmost_xff():
     req_lan = _fake_request("127.0.0.1", headers={"X-Forwarded-For": "127.0.0.1, 192.168.1.50"})
     assert auth_api._client_ip(req_lan) == "192.168.1.50"
 
+    # 局域网客户端在左侧伪造公网 IP, 不能被顶替 (否则可轮换 XFF 绕过登录限流)
+    req_lan_spoof = _fake_request(
+        "127.0.0.1", headers={"X-Forwarded-For": "1.2.3.4, 192.168.1.50"},
+    )
+    assert auth_api._client_ip(req_lan_spoof) == "192.168.1.50"
+
     # 真实本机经本机反代仍保持 127.0.0.1
     req_local = _fake_request("127.0.0.1", headers={"X-Forwarded-For": "127.0.0.1"})
     assert auth_api._client_ip(req_local) == "127.0.0.1"
@@ -94,6 +100,61 @@ def test_client_ip_ignores_attacker_spoofed_leftmost_xff():
         "198.51.100.2", headers={"X-Forwarded-For": "127.0.0.1"}
     )
     assert auth_api._client_ip(req_direct_public) == "198.51.100.2"
+
+
+def test_setup_password_rejects_lan_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """首次设密码只允许回环; 局域网其他设备不能抢先设置。"""
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    auth_service._sessions.clear()
+    auth_service._configured_cache = None
+
+    app = FastAPI()
+    app.include_router(auth_api.router)
+    client = TestClient(app, base_url="http://192.168.1.5", client=("192.168.1.5", 12345))
+
+    for headers in ({}, {"X-Forwarded-For": "127.0.0.1"}):
+        response = client.post(
+            "/api/auth/setup", json={"password": "lan-password"}, headers=headers,
+        )
+        assert response.status_code == 403
+        assert not auth_service.is_configured()
+
+
+def test_lan_xff_rotation_does_not_bypass_login_rate_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """LAN 直连攻击者轮换 XFF 不能绕过按直连 peer 计数的登录限流。"""
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    auth_service._sessions.clear()
+    auth_service._configured_cache = None
+    with auth_api._fail_lock:
+        auth_api._fail_counter.clear()
+    auth_service.set_password("correct-password")
+
+    app = FastAPI()
+    app.include_router(auth_api.router)
+    client = TestClient(app, base_url="http://192.168.1.5", client=("192.168.1.5", 12345))
+
+    for i in range(5):
+        response = client.post(
+            "/api/auth/login", json={"password": "wrong-password"},
+            headers={"X-Forwarded-For": f"1.2.3.{i}"},
+        )
+        assert response.status_code == 401
+    blocked = client.post(
+        "/api/auth/login", json={"password": "wrong-password"},
+        headers={"X-Forwarded-For": "1.2.3.99"},
+    )
+    assert blocked.status_code == 429
+
+    # 共享代理键被锁时, 正确密码仍应放行; 否则攻击者可一键锁死所有用户
+    allowed = client.post(
+        "/api/auth/login", json={"password": "correct-password"},
+        headers={"X-Forwarded-For": "1.2.3.100"},
+    )
+    assert allowed.status_code == 200
 
 
 def test_spoofed_xff_cannot_hijack_setup_or_bypass_login_rate_limit(
@@ -145,10 +206,16 @@ def test_spoofed_xff_cannot_hijack_setup_or_bypass_login_rate_limit(
         assert resp.status_code == 401
     blocked = client.post(
         "/api/auth/login",
-        json={"password": "real-password-123"},
+        json={"password": "wrong-password"},
         headers={"X-Forwarded-For": "9.9.9.9, 203.0.113.9"},
     )
     assert blocked.status_code == 429
+    allowed = client.post(
+        "/api/auth/login",
+        json={"password": "real-password-123"},
+        headers={"X-Forwarded-For": "9.9.9.10, 203.0.113.9"},
+    )
+    assert allowed.status_code == 200
 
     auth_service._sessions.clear()
     auth_service._configured_cache = None
@@ -250,6 +317,14 @@ def test_high_risk_endpoints_enforce_require_management(
     lan_client = TestClient(app, base_url="http://192.168.1.10", client=("192.168.1.50", 12345))
     r_lan = lan_client.request(method, path, **kwargs)
     assert r_lan.status_code == 403, (method, path, r_lan.status_code)
+
+    # 4b) LAN 直连伪造 Host/XFF 也不能绕过管理门禁
+    r_spoof = lan_client.request(
+        method, path,
+        headers={"Host": "localhost", "X-Forwarded-For": "127.0.0.1"},
+        **kwargs,
+    )
+    assert r_spoof.status_code == 403, (method, path, r_spoof.status_code)
 
     # 5) 已设密码但未登录 -> 401
     monkeypatch.setattr(auth_service, "is_configured", lambda: True)

@@ -651,7 +651,8 @@ def replay_positions(
 
     持仓结构: {symbol: {asset_type, qty, avg_cost, available_qty,
                         lots: [{date: 'YYYY-MM-DD', qty}]}}
-    corp_action 行: 数量乘 factor、成本除以 factor、日期归属保持原 buy_date。
+    corp_action 行: 仅 buy_date 早于除权日的批次数量乘 factor, 总成本守恒;
+    除权日当天买入的批次不参与本次送转, 日期归属保持原 buy_date。
     """
     acc = get_account(data_dir, account_id)
     cash = float(acc["initial_cash"]) if acc else 0.0
@@ -664,11 +665,20 @@ def replay_positions(
             if pos is None:
                 continue
             factor = float(f["factor"])
+            action_day = str(f.get("date") or "")
+            old_qty, old_avg_cost = pos["qty"], pos["avg_cost"]
+            # 除权日当天买入的批次按除权后价格成交, 不再享受本次送转/拆股;
+            # 只调整 buy_date < action_day 的批次 (无日期的旧台账维持旧行为)。
             for lot in pos["lots"]:
+                if action_day and str(lot.get("date") or "") >= action_day:
+                    continue
                 lot["qty"] = round(lot["qty"] * factor, 6)
-            pos["qty"] = round(pos["qty"] * factor, 6)
-            pos["avg_cost"] = round(pos["avg_cost"] / factor, 6) if factor else 0.0
-            pos["available_qty"] = round(sum(lot["qty"] for lot in pos["lots"]), 6)
+            new_qty = round(sum(lot["qty"] for lot in pos["lots"]), 6)
+            pos["qty"] = new_qty
+            # 除权不改变总成本, 只改变股数; 平均成本按总成本/新股数重算,
+            # 不能把未受影响的当日买入批次也除以 factor。
+            pos["avg_cost"] = round((old_qty * old_avg_cost) / new_qty, 6) if new_qty else 0.0
+            pos["available_qty"] = new_qty
             continue
         side, qty, price, fee = f["side"], int(f["qty"]), float(f["price"]), float(f.get("fee", 0))
         if side == "buy":

@@ -69,3 +69,14 @@ def test_screener_history_does_not_depend_on_later_cached_days(tmp_path):
     assert without_later["date"].n_unique() == LOOKBACK + 1
     assert with_later["date"].n_unique() == without_later["date"].n_unique()
     assert with_later.sort(["symbol", "date"]).equals(without_later.sort(["symbol", "date"]))
+
+
+def test_previous_enriched_excludes_today_and_later(tmp_path):
+    """实时路径取昨日帧时, 必须忽略缓存里今天/更晚的实时帧。"""
+    days = _trading_days(30)
+    repo = _repo(tmp_path, _cache(days))
+
+    frame, previous = repo.get_enriched_previous(days[-1])
+
+    assert previous == days[-2]
+    assert frame["date"].unique().sort().to_list() == [days[-2]]

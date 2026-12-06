@@ -2440,6 +2440,10 @@ class StrategyBacktestService:
         )
         if sim_panel.is_empty():
             return _err("正式回测区间内无数据")
+        # 分钟入场已在 MinuteSignalReplayer 按“触发分钟价 vs 当日涨停价”拒买;
+        # 不能再把日线收盘才确定的 signal_limit_up 交给撮合层作为当日 limit_up_locked,
+        # 否则会用未来信息拦截盘中入场。signal_limit_down 保留给 close 离场。
+        sim_panel = sim_panel.drop([c for c in ("signal_limit_up",) if c in sim_panel.columns])
         axis_dates = sim_panel.get_column("date").unique().sort().to_list()
         # 轴顺序必须与 build_market_data_matrix 的 _encode_axes 一致 (unique().sort()),
         # 否则 (time, asset) 下标指向错误的标的。

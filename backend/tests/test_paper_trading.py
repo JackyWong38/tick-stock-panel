@@ -368,6 +368,26 @@ def test_corporate_action_adjusts_position_and_idempotent(tmp_path):
     assert len(corp) == 1
 
 
+def test_corporate_action_does_not_multiply_same_day_buy(tmp_path):
+    """除权日当天买入的股份不参与本次送转; 只有前一交易日及更早的批次乘因子。"""
+    day = date(2026, 9, 24)
+    _cap_account(tmp_path)
+    fills = [
+        {"symbol": SYM, "side": "buy", "qty": 100, "price": 10.0, "fee": 0.0,
+         "date": (day - timedelta(days=1)).isoformat(), "kind": "fill"},
+        {"symbol": SYM, "side": "buy", "qty": 100, "price": 8.0, "fee": 0.0,
+         "date": day.isoformat(), "kind": "fill"},
+        {"symbol": SYM, "side": "corp_action", "kind": "corp_action",
+         "factor": 2.0, "date": day.isoformat()},
+    ]
+
+    positions, _ = paper.replay_positions(tmp_path, fills=fills)
+    pos = positions[SYM]
+
+    assert pos["qty"] == pytest.approx(300.0)
+    assert pos["avg_cost"] * 300 == pytest.approx(100 * 10.0 + 100 * 8.0)
+
+
 def test_nav_and_overview_math(tmp_path, monkeypatch):
     day = date(2026, 9, 24)
     monkeypatch.setattr(paper, "cn_today", lambda: day)

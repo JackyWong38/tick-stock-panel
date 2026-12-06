@@ -25,6 +25,21 @@ logger = logging.getLogger(__name__)
 PREFIX = STRATEGY_EXECUTION_SOURCE_PREFIX
 
 
+def _corp_factor_after_buy(fills: list[dict], buy_index: int) -> float:
+    """买入之后的除权因子连乘; 排除与买入同日的除权 (当天买入不享受本次送转)。"""
+    buy = fills[buy_index]
+    buy_day = str(buy.get("date") or "")
+    factor = 1.0
+    for fill in fills[buy_index + 1:]:
+        if fill.get("symbol") != buy.get("symbol") or fill.get("kind") != "corp_action":
+            continue
+        action_day = str(fill.get("date") or "")
+        if buy_day and action_day and action_day <= buy_day:
+            continue
+        factor *= float(fill["factor"])
+    return factor
+
+
 class ExecutionService:
     def __init__(self, data_dir: Path, engine, screener, quotes=None, capabilities=None):
         self.data_dir = Path(data_dir)
@@ -1388,11 +1403,7 @@ class ExecutionService:
                     raise ValueError("持仓缺少入场成交，无法计算风控基准")
                 buy_index, buy = buys[-1]
                 entry = float(buy["price"])
-                factor = math.prod(
-                    float(f["factor"])
-                    for f in fills[buy_index + 1 :]
-                    if f.get("symbol") == symbol and f.get("kind") == "corp_action"
-                )
+                factor = _corp_factor_after_buy(fills, buy_index)
                 entry /= factor
                 previous = state["risk"].get(symbol, {})
                 same = previous.get("entry_order") == buy["order_id"]
