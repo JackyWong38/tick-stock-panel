@@ -18,6 +18,7 @@ import { scoreColor, quoteAge } from '@/components/dashboard/shared'
 import { DashboardGrid } from '@/components/dashboard/DashboardGrid'
 import { MarketPositionCard } from '@/components/dashboard/MarketPositionCard'
 import { DashboardForecast } from '@/custom/limit-forecast/DashboardForecast'
+import { DashboardHoldings } from '@/custom/real-holdings/DashboardHoldings'
 import { AddWidgetPanel } from '@/components/dashboard/AddWidgetPanel'
 import { useDashboardLayout } from '@/components/dashboard/useDashboardLayout'
 import { DEFAULT_LAYOUT, widgetDef, type DashboardPreviewSource, type WidgetCtx } from '@/components/dashboard/registry'
@@ -173,26 +174,29 @@ export function Dashboard() {
     api.refreshCache()
       .then(() => qc.invalidateQueries({ queryKey: ['overview-market'] }))
       .finally(() => {
+        if (!selectedDate && extensionPaths.has('/real-holdings')) {
+          void qc.invalidateQueries({ queryKey: QK.realHoldingsLatest })
+        }
         overview.refetch().finally(() => setManualFetching(false))
       })
   }
 
-  if (overview.isLoading && !data) {
-    return (
-      <div className="flex h-full items-center justify-center bg-base">
-        <div className="flex items-center gap-2 text-sm text-muted">
-          <Loader2 className="h-4 w-4 animate-spin" /> 加载市场看板…
-        </div>
-      </div>
-    )
-  }
-
+  const showRealHoldings = !selectedDate && extensionPaths.has('/real-holdings')
   if (!data) {
     return (
-      <div className="flex h-full items-center justify-center bg-base p-6">
-        <div className="rounded-card border border-border bg-surface p-6 text-center">
-          <div className="text-sm text-danger">看板加载失败</div>
-          <button onClick={() => overview.refetch()} className="mt-3 rounded-btn bg-accent px-3 py-1.5 text-xs font-medium text-white">重试</button>
+      <div className="min-h-full bg-base p-1.5">
+        {showRealHoldings && <DashboardHoldings />}
+        <div className="flex justify-center p-6">
+          {overview.isLoading ? (
+            <div role="status" className="flex items-center gap-2 text-sm text-muted">
+              <Loader2 className="h-4 w-4 animate-spin" /> 加载市场看板…
+            </div>
+          ) : (
+            <div className="rounded-card border border-border bg-surface p-6 text-center">
+              <div className="text-sm text-danger">看板加载失败</div>
+              <button onClick={() => overview.refetch()} className="mt-3 rounded-btn bg-accent px-3 py-1.5 text-xs font-medium text-white">重试</button>
+            </div>
+          )}
         </div>
       </div>
     )
@@ -333,6 +337,7 @@ export function Dashboard() {
         </div>
       )}
 
+      {showRealHoldings && <DashboardHoldings />}
       <MarketPositionCard signal={data.as_of === selectedDate || !selectedDate ? data.position_signal : undefined} />
       {!selectedDate && extensionPaths.has('/limit-forecast') && <DashboardForecast />}
       <DashboardGrid ctx={widgetCtx} items={dashItems} onItemsChange={setDashItems} editing={dashEditing} />

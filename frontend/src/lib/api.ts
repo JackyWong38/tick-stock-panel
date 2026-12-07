@@ -9,7 +9,7 @@ import type { StockInfoBarLayout } from './stock-info-fields'
 import type { ChartIndicatorDefinition, ChartIndicatorLibrary, IndicatorEvaluation, IndicatorEvaluationRequest, IndicatorImportPreview, IndicatorLibraryResponse, IndicatorPackage } from './custom-chart-indicators'
 import type { EngineCalendarPreset, EngineInputCatalog, EngineJobPlan, EngineJobPreview, EngineJobRecord, EngineJobRequest, EngineResearchReport, EngineScheduleCalendar, EngineScheduleDelivery, EngineScheduleRecord, EngineScheduleRequest, EngineSnapshotSummary } from './engineJobTypes'
 import type { EnginePriceChoice, EnginePriceVariant } from './engineJobTypes'
-import type { HoldingsDetail, HoldingsHistoryItem, HoldingsInput, HoldingsOcr, HoldingsStatus } from '@/custom/real-holdings/types'
+import type { HoldingsDetail, HoldingsHistoryItem, HoldingsInput, HoldingsOcr, HoldingsStatus, LatestHoldingsAccount } from '@/custom/real-holdings/types'
 import type { Framework, InvestmentCommentary, InvestmentEvaluation } from '@/custom/investment-review/types'
 import type { FutuResearch } from '@/custom/investment-review/futuTypes'
 export type { EngineJobPlan, EngineJobRecord, EngineJobRequest, EngineResearchReport } from './engineJobTypes'
@@ -3096,6 +3096,9 @@ export const api = {
     method: 'POST', body: JSON.stringify(supplement ? { symbol, supplement } : { symbol }), quiet: true, timeoutMs: 120_000,
   }),
   realHoldingsStatus: () => request<HoldingsStatus>('/api/custom/real-holdings/status', { quiet: true }),
+  realHoldingsLatest: (signal?: AbortSignal) => request<{ accounts: LatestHoldingsAccount[] }>(
+    '/api/custom/real-holdings/latest', { quiet: true, signal },
+  ),
   realHoldingsSnapshots: (account: string) => request<{ snapshots: HoldingsHistoryItem[] }>(
     `/api/custom/real-holdings/snapshots?account_id=${encodeURIComponent(account)}`, { quiet: true },
   ),

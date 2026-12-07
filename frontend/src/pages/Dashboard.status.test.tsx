@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Dashboard } from './Dashboard'
 import { api, type DataStatus } from '@/lib/api'
+import { getFrontendExtensionRoutes } from '@/extensions/registry'
 
 vi.mock('@/lib/api', () => ({ api: {
   dataStatus: vi.fn(),
@@ -17,12 +18,13 @@ vi.mock('@/lib/api', () => ({ api: {
   pipelineJobs: vi.fn(async () => ({ active_id: null })),
   pipelineJob: vi.fn(),
   pipelineRun: vi.fn(),
+  realHoldingsLatest: vi.fn(),
 } }))
 vi.mock('@/components/dashboard/useDashboardLayout', () => ({
   useDashboardLayout: () => ({ items: [], setItems: () => {} }),
 }))
 vi.mock('@/components/dashboard/DashboardGrid', () => ({ DashboardGrid: () => null }))
-vi.mock('@/extensions/registry', () => ({ getFrontendExtensionRoutes: () => [] }))
+vi.mock('@/extensions/registry', () => ({ getFrontendExtensionRoutes: vi.fn(() => []) }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
 vi.mock('@/components/DimensionMembersDialog', () => ({ DimensionMembersDialog: () => null }))
 vi.mock('@/components/AdjFactorSyncGate', () => ({
@@ -90,4 +92,24 @@ it('等统计可用后才为真正无数据的新用户弹出引导', async () =
   expect(host.textContent).toContain('立即获取数据')
   expect(host.textContent).toContain('欢迎首次使用')
   expect(sessionStorage.getItem('tf_welcome_shown')).toBe('1')
+})
+
+it('shows the latest confirmed account even when the market overview fails', async () => {
+  vi.mocked(getFrontendExtensionRoutes).mockReturnValueOnce([
+    { id: 'real-holdings', extensionId: 'official.real-holdings', path: '/real-holdings', component: () => null },
+  ])
+  vi.mocked(api.overviewMarket).mockRejectedValueOnce(new Error('market unavailable'))
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.realHoldingsLatest).mockResolvedValue({
+    accounts: [{
+      account_id: 'sample', snapshot_date: '2026-12-04', position_count: 0, positions: [],
+      account_summary: { equity: 1234 },
+    }],
+  })
+  await render()
+  await tick(1)
+  expect(host.textContent).toContain('看板加载失败')
+  expect(host.textContent).toContain('真实持仓概览')
+  expect(host.textContent).toContain('¥1,234.00')
+  expect(host.textContent).toContain('2026-12-04')
 })

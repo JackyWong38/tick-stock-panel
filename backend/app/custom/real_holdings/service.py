@@ -18,6 +18,17 @@ logger = logging.getLogger(__name__)
 _ACCOUNT_ID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _SYMBOL = re.compile(r"^\d{6}\.(?:SH|SZ|BJ)$")
 _NOTIFICATION_STATES = {"pending", "sending", "sent", "failed", "not_configured"}
+_SUMMARY_LABELS = {
+    "equity": "总资产",
+    "daily_pnl": "账户当日总盈亏",
+    "daily_return_pct": "账户当日收益率",
+    "market_value": "总持仓市值",
+    "position_pct": "仓位比例",
+    "floating_pnl": "浮动盈亏",
+    "available_cash": "可用资金",
+    "withdrawable_cash": "可取资金",
+}
+_NON_NEGATIVE_FIELDS = {"equity", "market_value", "position_pct", "available_cash", "withdrawable_cash"}
 
 
 def validate_account_id(account_id: str) -> str:
@@ -74,17 +85,18 @@ class HoldingsStore:
 
     @staticmethod
     def _decode_row(row: sqlite3.Row) -> dict[str, Any]:
+        positions = json.loads(row["positions_json"])
         summary_json = row["account_summary_json"]
         account_summary = json.loads(summary_json) if summary_json else None
         if account_summary is not None:
-            account_summary = HoldingsStore._summary_with_return_source(account_summary)
+            account_summary = HoldingsStore._summary_with_return_source(account_summary, positions)
         return {
             "account_id": row["account_id"],
             "snapshot_date": row["snapshot_date"],
             "confirmed_at": row["confirmed_at"],
             "updated_at": row["updated_at"],
             "confirmation_note": row["confirmation_note"],
-            "positions": json.loads(row["positions_json"]),
+            "positions": positions,
             "closed_positions": json.loads(row["closed_positions_json"] or "[]"),
             "account_summary": account_summary,
         }
@@ -95,6 +107,35 @@ class HoldingsStore:
                 "SELECT DISTINCT account_id FROM snapshots ORDER BY account_id"
             ).fetchall()
         return [row[0] for row in rows]
+
+    def latest_accounts(self) -> list[dict[str, Any]]:
+        """One confirmed snapshot per account, without private notes or OCR data."""
+        if not self.database.is_file():
+            return []
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """SELECT s.account_id, s.snapshot_date, s.positions_json, s.account_summary_json
+                   FROM snapshots AS s
+                   JOIN (
+                       SELECT account_id, MAX(snapshot_date) AS latest_date
+                       FROM snapshots WHERE snapshot_date <= ? GROUP BY account_id
+                   ) AS latest
+                   ON s.account_id = latest.account_id AND s.snapshot_date = latest.latest_date
+                   ORDER BY s.snapshot_date DESC, s.account_id""",
+                (cn_today().isoformat(),),
+            ).fetchall()
+        accounts = []
+        for row in rows:
+            positions = json.loads(row["positions_json"])
+            supplied = json.loads(row["account_summary_json"]) if row["account_summary_json"] else {}
+            accounts.append({
+                "account_id": row["account_id"],
+                "snapshot_date": row["snapshot_date"],
+                "account_summary": self._summary_with_return_source(supplied, positions),
+                "position_count": len(positions),
+                "positions": positions,
+            })
+        return accounts
 
     def list_snapshots(self, account_id: str | None = None) -> list[dict[str, Any]]:
         if account_id is not None:
@@ -168,11 +209,14 @@ class HoldingsStore:
                     normalized_closed = json.loads(existing["closed_positions_json"] or "[]")
                 else:
                     normalized_closed = self._normalize_closed_positions(closed_positions or [])
-                if existing is not None and not account_summary_provided:
-                    normalized_summary = (
-                        json.loads(existing["account_summary_json"])
-                        if existing["account_summary_json"] else None
-                    )
+                previous_summary = (
+                    json.loads(existing["account_summary_json"])
+                    if existing is not None and existing["account_summary_json"] else None
+                )
+                if not account_summary_provided:
+                    normalized_summary = previous_summary
+                elif isinstance(account_summary, dict):
+                    normalized_summary = self._normalize_account_summary({**(previous_summary or {}), **account_summary})
                 else:
                     normalized_summary = self._normalize_account_summary(account_summary)
                 active_symbols = {item["symbol"] for item in normalized}
@@ -388,25 +432,38 @@ class HoldingsStore:
             return None
         if not isinstance(summary, dict):
             raise ValueError("账户盈亏摘要格式无效")
-        equity = cls._finite_number(summary.get("equity"), "总资产")
-        if equity is not None and equity < 0:
-            raise ValueError("总资产不能为负数")
-        return {
-            "equity": equity,
-            "daily_pnl": cls._finite_number(summary.get("daily_pnl"), "账户当日总盈亏"),
-            "daily_return_pct": cls._finite_number(
-                summary.get("daily_return_pct"), "账户当日收益率"
-            ),
-        }
+        result = {}
+        for key, label in _SUMMARY_LABELS.items():
+            if key in summary:
+                value = cls._finite_number(summary[key], label)
+                if key in _NON_NEGATIVE_FIELDS and value is not None and value < 0:
+                    raise ValueError(f"{label}不能为负数")
+                result[key] = value
+        return result or None
 
     @staticmethod
-    def _summary_with_return_source(summary: dict[str, Any]) -> dict[str, Any]:
+    def _summary_with_return_source(summary: dict[str, Any], positions: list[dict[str, Any]]) -> dict[str, Any]:
         result = {
             "equity": summary.get("equity"),
             "daily_pnl": summary.get("daily_pnl"),
             "daily_return_pct": summary.get("daily_return_pct"),
             "return_source": None,
         }
+        result.update({key: summary[key] for key in _SUMMARY_LABELS if key in summary})
+        market_value = result.get("market_value")
+        if market_value is not None:
+            result["market_value_source"] = "broker"
+        elif all(position.get("market_price") is not None for position in positions):
+            total = sum(position["quantity"] * position["market_price"] for position in positions)
+            result["market_value"] = market_value = round(total, 2)
+            result["market_value_source"] = "positions"
+        if result.get("position_pct") is not None:
+            result["position_source"] = "broker"
+        elif market_value is not None and result["equity"] is not None and result["equity"] > 0:
+            position_pct = (market_value / result["equity"]) * 100
+            if math.isfinite(position_pct):
+                result["position_pct"] = position_pct
+                result["position_source"] = "derived"
         if result["daily_return_pct"] is not None:
             result["return_source"] = "broker"
         elif result["equity"] is not None and result["daily_pnl"] is not None:
@@ -444,18 +501,14 @@ class HoldingsStore:
         if not isinstance(summary, dict):
             return None
         result = {}
-        for key, label in (
-            ("equity", "总资产"),
-            ("daily_pnl", "账户当日总盈亏"),
-            ("daily_return_pct", "账户当日收益率"),
-        ):
+        for key, label in _SUMMARY_LABELS.items():
             if key not in summary:
                 continue
             try:
                 value = cls._finite_number(summary[key], label)
             except ValueError:
                 continue
-            if key == "equity" and value is not None and value < 0:
+            if key in _NON_NEGATIVE_FIELDS and value is not None and value < 0:
                 continue
             result[key] = value
         return result or None

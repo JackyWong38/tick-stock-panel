@@ -192,6 +192,7 @@ export const QK = {
   paperAccounts:        ['paper', 'accounts'] as const,
   paperFeishuPush:      ['paper', 'feishu-push'] as const,
   realHoldingsStatus:   ['real-holdings', 'status'] as const,
+  realHoldingsLatest:   ['real-holdings', 'latest'] as const,
   realHoldingsList:     (account: string) => ['real-holdings', 'snapshots', account] as const,
   realHoldingsDetail:   (account: string, day: string) => ['real-holdings', 'snapshot', account, day] as const,
   investmentFrameworks: ['investment-review', 'frameworks'] as const,

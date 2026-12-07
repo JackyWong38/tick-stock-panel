@@ -15,12 +15,27 @@ export interface ClosedPosition {
 
 export interface AccountSummaryInput {
   equity?: number | null
+  market_value?: number | null
+  position_pct?: number | null
+  floating_pnl?: number | null
+  available_cash?: number | null
+  withdrawable_cash?: number | null
   daily_pnl?: number | null
   daily_return_pct?: number | null
 }
 
 export interface AccountSummary extends AccountSummaryInput {
   return_source?: 'broker' | 'estimated' | null
+  position_source?: 'broker' | 'derived' | null
+  market_value_source?: 'broker' | 'positions' | null
+}
+
+export interface LatestHoldingsAccount {
+  account_id: string
+  snapshot_date: string
+  account_summary?: AccountSummary | null
+  position_count: number
+  positions: HoldingPosition[]
 }
 
 export interface HoldingsInput {

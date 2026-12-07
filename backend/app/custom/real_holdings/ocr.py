@@ -26,6 +26,16 @@ _CODE = re.compile(r"(?<![\d.,])([0-9]{6})(?:\s*[.．]\s*(SH|SZ|BJ))?(?![\d.,])"
 _NUMBER = re.compile(r"-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?")
 _MONEY = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}"
 _DISPLAYED_RATE = r"[+-]?\d+\.\d{1,3}%"
+_ACCOUNT_AMOUNT = re.compile(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_ACCOUNT_PERCENT = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)%")
+_OVERVIEW_LABELS = {
+    "market_value": ("总市值", "持仓市值", "证券市值"),
+    "position_pct": ("仓位",),
+    "floating_pnl": ("浮动盈亏",),
+    "available_cash": ("可用资金", "可用金额", "可用"),
+    "withdrawable_cash": ("可取资金", "可取金额", "可取"),
+}
+_OVERVIEW_BOUNDARIES = ("总资产", "当日参考盈亏", "当日盈亏")
 _HEADINGS = {
     "symbol": {"证券代码", "股票代码", "代码", "证券名称/代码", "名称代码"},
     "quantity": {"持仓数量", "持有数量", "股票余额", "股份余额", "证券余额", "证券数量", "持仓股数", "当前持仓", "总数量", "持仓"},
@@ -225,6 +235,140 @@ def _label_x(line: list[Word], label: str) -> float | None:
     return None
 
 
+def _text_span(line: list[Word], start: int, end: int) -> tuple[float, float] | None:
+    offset = 0
+    selected = []
+    for word in line:
+        word_end = offset + len(_compact([word]))
+        if offset < end and word_end > start:
+            selected.append(word)
+        offset = word_end
+    if not selected:
+        return None
+    return min(word.x for word in selected), max(word.x + word.w for word in selected)
+
+
+def _overview_occurrences(line: list[Word]) -> list[tuple[str | None, float, float]]:
+    text = _compact(line)
+    matches: list[tuple[int, int, str | None]] = []
+    for field, aliases in _OVERVIEW_LABELS.items():
+        for alias in aliases:
+            start = text.find(alias)
+            if start >= 0:
+                matches.append((start, len(alias), field))
+    for alias in _OVERVIEW_BOUNDARIES:
+        start = text.find(alias)
+        if start >= 0:
+            matches.append((start, len(alias), None))
+
+    occurrences: list[tuple[str | None, float, float]] = []
+    occupied: list[tuple[int, int]] = []
+    for start, length, field in sorted(matches, key=lambda item: (item[0], -item[1])):
+        end = start + length
+        if any(start < right and end > left for left, right in occupied):
+            continue
+        span = _text_span(line, start, end)
+        if span is None:
+            continue
+        occupied.append((start, end))
+        occurrences.append((field, *span))
+    return occurrences
+
+
+def _number_groups(line: list[Word]) -> list[list[Word]]:
+    groups: list[list[Word]] = []
+    for word in sorted(line, key=lambda item: item.x):
+        if not groups or word.x - (groups[-1][-1].x + groups[-1][-1].w) > max(9, word.h * 0.6):
+            groups.append([])
+        groups[-1].append(word)
+    return groups
+
+
+def _overview_number(words: list[Word], field: str) -> float | None:
+    text = _mobile_numeric(words).replace("￥", "").replace("¥", "").removesuffix("元")
+    if field == "position_pct":
+        if not _ACCOUNT_PERCENT.fullmatch(text):
+            return None
+        text = text[:-1]
+    elif not _ACCOUNT_AMOUNT.fullmatch(text):
+        return None
+    text = text.replace(",", "")
+    return float(text) if len(text) <= 20 else None
+
+
+OverviewReader = Callable[[str, float, float, float, float], float | None]
+
+
+def _read_overview_fields(
+    words: list[Word], read_cell: OverviewReader | None = None,
+) -> dict[str, float]:
+    """Read labeled account cards without looking below the holdings table header."""
+    lines = _read_lines(words)
+    occurrences_by_line = [_overview_occurrences(line) for line in lines]
+    result: dict[str, float] = {}
+    for index, labels in enumerate(occurrences_by_line):
+        fields = [label for label in labels if label[0] is not None]
+        if not fields:
+            continue
+        anchors = sorted((left + right) / 2 for _, left, right in labels)
+        height = max(word.h for word in lines[index])
+        top = min(word.y for word in lines[index])
+        bottom = max(word.y + word.h for word in lines[index])
+        for field, left, right in fields:
+            if field in result:
+                continue
+            anchor = (left + right) / 2
+            siblings = [value for value in anchors if abs(value - anchor) > 0.5]
+            x_min = (
+                max((value + anchor) / 2 for value in siblings if value < anchor)
+                if any(value < anchor for value in siblings)
+                else float("-inf")
+            )
+            x_max = (
+                min((value + anchor) / 2 for value in siblings if value > anchor)
+                if any(value > anchor for value in siblings)
+                else float("inf")
+            )
+
+            if read_cell:
+                width = right - left
+                reread = None
+                if field == "position_pct":
+                    # The compact position badge puts the percentage just to the right of its label.
+                    reread = read_cell(field, left + width * 0.57, max(0, top - height * 0.67),
+                                       right + width * 1.86, bottom + height * 0.5)
+                elif field == "floating_pnl":
+                    # Read the whole numeric cell together, including a separated sign or thousands digit.
+                    reread = read_cell(field, max(x_min, left - width * 0.15), bottom + height * 0.4,
+                                       min(x_max, right + width * 0.8), bottom + height * 3.1)
+                if reread is not None:
+                    result[field] = reread
+                    continue
+
+            for row_index in range(index, min(len(lines), index + 4)):
+                if field in {"position_pct", "floating_pnl"} and row_index > index and occurrences_by_line[row_index]:
+                    break
+                candidates = []
+                for group in _number_groups(lines[row_index]):
+                    center_x = sum(word.center_x for word in group) / len(group)
+                    center_y = sum(word.center_y for word in group) / len(group)
+                    if not x_min <= center_x <= x_max:
+                        continue
+                    if row_index == index:
+                        # Same-line amounts must follow the label, never overlap it.
+                        if center_x <= right:
+                            continue
+                    elif not bottom < center_y <= bottom + max(height * 10, 240):
+                        continue
+                    value = _overview_number(group, field)
+                    if value is not None:
+                        candidates.append((abs(center_x - anchor), center_y, value))
+                if candidates:
+                    result[field] = min(candidates, key=lambda item: (item[0], item[1]))[2]
+                    break
+    return result
+
+
 def _read_account_totals(words: list[Word]) -> dict[str, float]:
     for line in _read_lines(words):
         daily_x = _label_x(line, "当日参考盈亏")
@@ -391,6 +535,7 @@ def _mobile_holdings(
 def parse_holdings(
     words: list[Word], data_dir: Path | None = None,
     *, read_band: Callable[[float, float, float], list[Word]] | None = None,
+    read_cell: OverviewReader | None = None,
 ) -> dict:
     lines = _read_lines(words)
     text = "\n".join(" ".join(word.text for word in line) for line in lines)
@@ -401,14 +546,18 @@ def parse_holdings(
         overview_limit = lines[mobile_header[0]][0].y
         overview_words = [word for word in words if word.y < overview_limit]
         account_summary = _read_account_totals(overview_words)
-        if read_band and len(account_summary) < 3:
+        account_summary.update(_read_overview_fields(overview_words, read_cell))
+        original_summary_keys = {"equity", "daily_pnl", "daily_return_pct"}
+        if read_band and len(original_summary_keys.intersection(account_summary)) < 3:
             for line in lines[:mobile_header[0]]:
                 if "当日参考盈亏" not in _compact(line):
                     continue
                 height = max(word.h for word in line)
                 top = min(word.y for word in line)
                 recovered = read_band(0, max(0, top - height), min(overview_limit, top + height * 3.8))
-                account_summary = {**_read_account_totals(recovered), **account_summary}
+                account_summary = {
+                    **_read_account_totals(recovered), **_read_overview_fields(recovered), **account_summary,
+                }
                 break
         if account_summary:
             result["account_summary"] = account_summary
@@ -450,7 +599,15 @@ def parse_holdings(
         if counts[row["symbol"]] > 1:
             row.update(quantity=None, cost_price=None, market_price=None)
         result[row["symbol"]] = row
-    return {"text": text, "rows": list(result.values())}
+    outcome = {"text": text, "rows": list(result.values())}
+    table_index = next((i for i, line in enumerate(lines) if _header(line)), len(lines))
+    if table_index < len(lines):
+        overview_words = [word for word in words if word.y < lines[table_index][0].y]
+        account_summary = _read_account_totals(overview_words)
+        account_summary.update(_read_overview_fields(overview_words, read_cell))
+        if account_summary:
+            outcome["account_summary"] = account_summary
+    return outcome
 
 
 def recognize_image(data: bytes, data_dir: Path | None = None) -> dict:
@@ -459,8 +616,12 @@ def recognize_image(data: bytes, data_dir: Path | None = None) -> dict:
         raise RuntimeError("本机 OCR 不可用，请启用 Windows OCR 语言包或安装 Tesseract 后重启面板")
     image = _prepare(data)
 
+    @lru_cache(maxsize=1)
+    def full_image() -> Image.Image:
+        return _prepare(data, max_edge=None)
+
     def read_band(left: float, top: float, bottom: float) -> list[Word]:
-        full = _prepare(data, max_edge=None)
+        full = full_image()
         scale = full.height / image.height
         x0, y0, y1 = round(left * scale), max(0, round(top * scale)), min(full.height, round(bottom * scale))
         if x0 >= full.width or y1 <= y0:
@@ -474,7 +635,30 @@ def recognize_image(data: bytes, data_dir: Path | None = None) -> dict:
         except (RuntimeError, ValueError, OSError):
             return []
 
+    def read_cell(field: str, left: float, top: float, right: float, bottom: float) -> float | None:
+        full = full_image()
+        x_scale, y_scale = full.width / image.width, full.height / image.height
+        box = (
+            max(0, round(left * x_scale)), max(0, round(top * y_scale)),
+            min(full.width, round(right * x_scale)), min(full.height, round(bottom * y_scale)),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return None
+        cell = full.crop(box)
+        if field == "position_pct":
+            cell = cell.resize((cell.width * 3, cell.height * 3), Image.Resampling.LANCZOS)
+        cell.thumbnail((1800, 800), Image.Resampling.LANCZOS)
+        cell = ImageOps.expand(cell, border=10, fill=255)
+        try:
+            recognized = _words(cell, engine)
+        except (RuntimeError, ValueError, OSError):
+            return None
+        if field == "position_pct":
+            text = re.sub(r"^[\u3400-\u9fff]+", "", _mobile_numeric(recognized))
+            return float(text[:-1]) if _ACCOUNT_PERCENT.fullmatch(text) and len(text) <= 14 else None
+        return _overview_number(recognized, field)
+
     try:
-        return parse_holdings(_words(image, engine), data_dir, read_band=read_band)
+        return parse_holdings(_words(image, engine), data_dir, read_band=read_band, read_cell=read_cell)
     except (RuntimeError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError("本机 OCR 识别失败，请裁剪持仓区域后重试或手动录入") from exc

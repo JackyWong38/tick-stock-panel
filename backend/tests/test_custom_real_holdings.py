@@ -133,6 +133,10 @@ def test_daily_account_summary_and_confirmed_closures_persist_and_correct_once(t
         "daily_pnl": 0.0,
         "daily_return_pct": 0.0,
         "return_source": "broker",
+        "market_value": 1100.0,
+        "market_value_source": "positions",
+        "position_pct": 11.0,
+        "position_source": "derived",
     }
 
     corrected = store.confirm_snapshot(
@@ -373,6 +377,8 @@ def test_ocr_optional_fields_are_sanitized_and_confirmed_snapshot_accepts_review
         }, {"symbol": "", "name": "无法匹配", "daily_pnl": float("nan")}],
         "account_summary": {
             "equity": 10100, "daily_pnl": 100, "daily_return_pct": 0,
+            "market_value": 7500, "position_pct": 74.26, "floating_pnl": -10.5,
+            "available_cash": 0, "withdrawable_cash": -1,
             "secret": "drop me",
         },
     })
@@ -387,6 +393,7 @@ def test_ocr_optional_fields_are_sanitized_and_confirmed_snapshot_accepts_review
     ]
     assert recognized.json()["account_summary"] == {
         "equity": 10100.0, "daily_pnl": 100.0, "daily_return_pct": 0.0,
+        "market_value": 7500, "position_pct": 74.26, "floating_pnl": -10.5, "available_cash": 0,
     }
 
     confirmed = client.put(
@@ -410,6 +417,56 @@ def test_ocr_optional_fields_are_sanitized_and_confirmed_snapshot_accepts_review
     assert retried.status_code == 200
     assert retried.json()["snapshot"]["closed_positions"][0]["symbol"] == "000001.SZ"
     assert retried.json()["snapshot"]["account_summary"]["daily_return_pct"] == 0
+
+
+def test_latest_accounts_reuses_confirmed_snapshots_and_preserves_new_fields_on_legacy_edits(tmp_path, monkeypatch):
+    from app.custom.real_holdings import routes
+
+    monkeypatch.setattr(routes.preferences, "get_feishu_webhook_url", lambda: "")
+    client = make_client(tmp_path)
+    latest = "/api/custom/real-holdings/latest"
+    path = "/api/custom/real-holdings/snapshots"
+    assert client.get(latest).json() == {"accounts": []}
+    assert not HoldingsStore(tmp_path).database.exists()
+    assert client.put(f"{path}/main/2026-04-01", json={
+        "positions": [], "account_summary": {"market_value": {"amount": 0}},
+    }).status_code == 422
+    assert client.put(f"{path}/main/2026-04-01", json={"positions": [position()]}).status_code == 200
+    assert client.put(f"{path}/main/2026-04-02", json={
+        "positions": [position(market_price=None)],
+        "confirmation_note": "私有测试备注",
+        "account_summary": {
+            "equity": 1250, "market_value": 1100, "position_pct": 87.5,
+            "floating_pnl": -30.5, "available_cash": 150, "withdrawable_cash": 0,
+        },
+    }).status_code == 200
+    assert client.put(f"{path}/second/2026-04-01", json={"positions": []}).status_code == 200
+    # Old clients send only the original financial keys when editing a date.
+    assert client.put(f"{path}/main/2026-04-02", json={
+        "positions": [position(market_price=None)], "account_summary": {"equity": 1250, "daily_pnl": 20},
+    }).status_code == 200
+
+    response = client.get(latest)
+    assert response.headers["cache-control"] == "no-store"
+    assert "私有测试备注" not in response.text
+    main, second = response.json()["accounts"]
+    assert (main["account_id"], main["snapshot_date"], main["position_count"]) == ("main", "2026-04-02", 1)
+    summary = main["account_summary"]
+    assert summary["daily_pnl"] == 20 and summary["return_source"] == "estimated"
+    assert summary["market_value"] == 1100 and summary["market_value_source"] == "broker"
+    assert summary["position_pct"] == 87.5 and summary["position_source"] == "broker"
+    assert summary["floating_pnl"] == -30.5 and summary["available_cash"] == 150 and summary["withdrawable_cash"] == 0
+    assert second["account_summary"]["market_value"] == 0 and second["positions"] == []
+
+
+def test_latest_accounts_omits_market_value_for_incomplete_prices(tmp_path):
+    store = HoldingsStore(tmp_path)
+    store.confirm_snapshot(
+        "main", date(2026, 4, 2), [position(market_price=None)], None,
+        account_summary={"equity": 3000}, feishu_configured=False,
+    )
+    summary = store.latest_accounts()[0]["account_summary"]
+    assert summary.get("market_value") is None and summary.get("position_pct") is None
 
 
 def test_confirm_queues_feishu_after_local_save_without_sending(tmp_path, monkeypatch):
@@ -453,6 +510,8 @@ def test_management_auth_applies_to_read_and_upload(monkeypatch, tmp_path):
     app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
     client = TestClient(app)
     assert client.get("/api/custom/real-holdings/status").status_code == 401
+    assert client.get("/api/custom/real-holdings/latest").status_code == 401
+    assert client.get("/api/custom/real-holdings/latest", headers={"Origin": "https://different.test"}).status_code == 403
     assert client.post(
         "/api/custom/real-holdings/ocr", files={"file": ("holding.png", b"pixels", "image/png")}
     ).status_code == 401

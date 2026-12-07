@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Annotated
 
 import anyio
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.api.auth import require_management
@@ -76,13 +76,26 @@ class AccountSummaryInput(BaseModel):
     equity: float | None = Field(default=None, ge=0)
     daily_pnl: float | None = None
     daily_return_pct: float | None = None
+    market_value: float | None = Field(default=None, ge=0)
+    position_pct: float | None = Field(default=None, ge=0)
+    floating_pnl: float | None = None
+    available_cash: float | None = Field(default=None, ge=0)
+    withdrawable_cash: float | None = Field(default=None, ge=0)
 
-    @field_validator("equity", "daily_pnl", "daily_return_pct", mode="before")
+    @field_validator(
+        "equity", "daily_pnl", "daily_return_pct", "market_value", "position_pct",
+        "floating_pnl", "available_cash", "withdrawable_cash", mode="before",
+    )
     @classmethod
     def finite_summary_value(cls, value):
-        if value is not None and (isinstance(value, bool) or not math.isfinite(float(value))):
-            raise ValueError("账户资产、盈亏和收益率须为有限数字")
-        return value
+        if value is None:
+            return None
+        try:
+            if not isinstance(value, bool) and math.isfinite(float(value)):
+                return value
+        except (TypeError, ValueError, OverflowError):
+            pass
+        raise ValueError("账户资产、盈亏和比例须为有限数字")
 
 
 class ConfirmSnapshotInput(BaseModel):
@@ -185,6 +198,11 @@ def build_router() -> APIRouter:
                 raise HTTPException(422, str(exc)) from exc
         return {"account_id": account_id, "snapshots": store_for(request).list_snapshots(account_id)}
 
+    @router.get("/latest")
+    def get_latest_accounts(request: Request, response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        return {"accounts": store_for(request).latest_accounts()}
+
     @router.get("/snapshots/{account_id}/{snapshot_date}")
     def get_snapshot(request: Request, account_id: str, snapshot_date: date) -> dict:
         try:
@@ -221,7 +239,7 @@ def build_router() -> APIRouter:
                 [position.model_dump() for position in body.positions],
                 body.confirmation_note,
                 closed_positions=[position.model_dump() for position in body.closed_positions],
-                account_summary=body.account_summary.model_dump() if body.account_summary else None,
+                account_summary=body.account_summary.model_dump(exclude_unset=True) if body.account_summary else None,
                 closed_positions_provided="closed_positions" in body.model_fields_set,
                 account_summary_provided="account_summary" in body.model_fields_set,
                 feishu_configured=feishu_is_configured(),

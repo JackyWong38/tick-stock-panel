@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, ApiError } from '@/lib/api'
+import { QK } from '@/lib/queryKeys'
 import { RealHoldingsPage } from './Page'
 import type { HoldingsDetail } from './types'
 
@@ -53,6 +54,30 @@ async function selectImage() {
   await flush()
 }
 
+async function selectImages(count: number) {
+  const input = host.querySelector('input[type="file"]')!
+  Object.defineProperty(input, 'files', { configurable: true, value: Array.from({ length: count }, (_, index) => new File(['bytes'], `持仓${index + 1}.png`, { type: 'image/png' })) })
+  await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
+  await flush()
+}
+
+async function fill(label: string, value: string) {
+  const field = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+async function chooseHistoricalDate(value: string) {
+  const field = host.querySelector<HTMLInputElement>('input[type="date"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value)
+    field.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await flush()
+}
+
 const position = { symbol: '999999.SH', name: '合成持仓', quantity: 100, cost_price: null, market_price: 12.25 }
 
 it('keeps OCR results as a draft until the user confirms the complete snapshot', async () => {
@@ -70,6 +95,7 @@ it('keeps OCR results as a draft until the user confirms the complete snapshot',
   expect(api.saveRealHoldings).not.toHaveBeenCalled()
 
   await act(async () => host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click())
+  const invalidate = vi.spyOn(qc, 'invalidateQueries')
   await act(async () => button('确认持仓并生成复盘').click())
   await flush()
   expect(api.saveRealHoldings).toHaveBeenCalledWith('main', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), {
@@ -79,6 +105,7 @@ it('keeps OCR results as a draft until the user confirms the complete snapshot',
   expect(host.textContent).toContain('当日总盈亏')
   expect(host.textContent).toContain('未提供')
   expect(host.textContent).toContain('飞书机器人未配置')
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: QK.realHoldingsLatest })
 })
 
 it('shows inferred net share differences and offers explicit same-date editing', async () => {
@@ -152,7 +179,10 @@ it('keeps zero-share clues unconfirmed and saves only selected daily closes with
   expect(api.saveRealHoldings).toHaveBeenCalledWith('main', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), {
     positions: [position], confirmation_note: '',
     closed_positions: [{ symbol: '123456.SH', name: '合成样例甲', daily_pnl: null, daily_return_pct: null }],
-    account_summary: { equity: 111111.11, daily_pnl: -321.45, daily_return_pct: -0.28 },
+    account_summary: {
+      equity: 111111.11, market_value: null, position_pct: null, floating_pnl: null,
+      available_cash: null, withdrawable_cash: null, daily_pnl: -321.45, daily_return_pct: -0.28,
+    },
   })
   expect(host.textContent).toContain('−¥321.45')
   expect(host.textContent).toContain('−0.28%')
@@ -174,5 +204,119 @@ it('leaves an estimated return editable so a saved daily ratio is recalculated',
   await render()
   await act(async () => button('修正已确认快照').click())
   expect(host.querySelector<HTMLInputElement>('[aria-label="当日盈亏比例（%，如 -0.3）"]')?.value).toBe('')
-  expect(host.textContent).toContain('编辑总资产或当日盈亏后会重新计算')
+  expect(host.textContent).toContain('估算的比例或持仓市值会留空')
+})
+
+it('merges multiple OCR summaries without replacing manual values and leaves conflicts blank', async () => {
+  vi.mocked(api.realHoldingsOcr)
+    .mockResolvedValueOnce({ text: '截图一', rows: [], account_summary: {
+      equity: 10000, market_value: 8000, position_pct: 80, floating_pnl: -25,
+      available_cash: 2000, withdrawable_cash: 1500, daily_pnl: 12, daily_return_pct: 0.12,
+    } })
+    .mockResolvedValueOnce({ text: '截图二', rows: [], account_summary: {
+      equity: 12000, market_value: 8000, position_pct: 80, floating_pnl: -25,
+      available_cash: 1800, withdrawable_cash: 1500, daily_pnl: 16, daily_return_pct: 0.12,
+    } })
+  await render()
+  await act(async () => button('手动录入').click())
+  await fill('账户总资产（元）', '12345')
+  await fill('浮动盈亏（元）', '0')
+  await selectImages(2)
+
+  expect(host.querySelector<HTMLInputElement>('[aria-label="账户总资产（元）"]')?.value).toBe('12345')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="总持仓市值（元）"]')?.value).toBe('8000')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="仓位（%，可高于 100）"]')?.value).toBe('80')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="浮动盈亏（元）"]')?.value).toBe('0')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="可用资金（元）"]')?.value).toBe('')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="当日总盈亏（元）"]')?.value).toBe('')
+  expect(host.querySelector('[role="status"]')?.textContent).toContain('账户汇总数值不一致')
+})
+
+it('saves negative or zero floating P/L and preserves a broker position percentage above 100', async () => {
+  vi.mocked(api.realHoldingsOcr).mockResolvedValue({ text: '账户概要', rows: [], account_summary: {
+    equity: 100000, market_value: 125000, position_pct: 125.5, floating_pnl: -12,
+    available_cash: 0, withdrawable_cash: 0, daily_pnl: 0, daily_return_pct: 0,
+  } })
+  vi.mocked(api.saveRealHoldings).mockImplementation(async (account, day, body) => ({
+    snapshot: {
+      account_id: account, snapshot_date: day, positions: body.positions,
+      account_summary: { ...body.account_summary!, return_source: 'broker', position_source: 'broker', market_value_source: 'broker' },
+      confirmed_at: day, updated_at: day,
+    },
+    comparison: { is_baseline: true, prior_date: null, changes: [] },
+    review: { strengths: [], weaknesses: [], notes: [] }, notification: { status: 'not_configured' },
+  }))
+  await render()
+  await selectImage()
+  await act(async () => host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click())
+  await act(async () => button('确认持仓并生成复盘').click())
+  await flush()
+
+  expect(api.saveRealHoldings).toHaveBeenCalledWith('main', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), {
+    positions: [], confirmation_note: '', closed_positions: [],
+    account_summary: {
+      equity: 100000, market_value: 125000, position_pct: 125.5, floating_pnl: -12,
+      available_cash: 0, withdrawable_cash: 0, daily_pnl: 0, daily_return_pct: 0,
+    },
+  })
+  expect(host.textContent).toContain('125.5%')
+  expect(host.textContent).toContain('−¥12.00')
+  expect(host.textContent).toContain('¥0.00')
+})
+
+it('clears saved derived summary values for recalculation while retaining broker values and historical date', async () => {
+  vi.mocked(api.realHoldingsDetail).mockResolvedValue({
+    snapshot: {
+      account_id: 'main', snapshot_date: '2026-12-03', positions: [position],
+      account_summary: {
+        equity: 100000, market_value: 1225, position_pct: 1.225, floating_pnl: -50,
+        available_cash: 3000, withdrawable_cash: 2500, daily_pnl: 0, daily_return_pct: 0.25,
+        return_source: 'estimated', position_source: 'derived', market_value_source: 'positions',
+      },
+      confirmed_at: '', updated_at: '',
+    },
+    comparison: { is_baseline: true, prior_date: null, changes: [] },
+    review: { strengths: [], weaknesses: [], notes: [] }, notification: { status: 'not_configured' },
+  })
+  vi.mocked(api.saveRealHoldings).mockImplementation(async (account, day, body) => ({
+    snapshot: { account_id: account, snapshot_date: day, positions: body.positions, account_summary: body.account_summary, confirmed_at: day, updated_at: day },
+    comparison: { is_baseline: true, prior_date: null, changes: [] },
+    review: { strengths: [], weaknesses: [], notes: [] }, notification: { status: 'not_configured' },
+  }))
+  await render()
+  await chooseHistoricalDate('2026-12-03')
+  expect(host.textContent).toContain('2026-12-03')
+  expect(host.textContent).toContain('¥1,225.00')
+  expect(host.textContent).toContain('按持仓现价汇总')
+  await act(async () => button('修正已确认快照').click())
+  expect(host.querySelector<HTMLInputElement>('[aria-label="总持仓市值（元）"]')?.value).toBe('')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="仓位（%，可高于 100）"]')?.value).toBe('')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="当日盈亏比例（%，如 -0.3）"]')?.value).toBe('')
+  expect(host.querySelector<HTMLInputElement>('[aria-label="浮动盈亏（元）"]')?.value).toBe('-50')
+  await act(async () => Array.from(host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).at(-1)!.click())
+  await act(async () => button('确认持仓并生成复盘').click())
+  await flush()
+  expect(api.saveRealHoldings).toHaveBeenCalledWith('main', '2026-12-03', expect.objectContaining({
+    account_summary: expect.objectContaining({
+      equity: 100000, market_value: null, position_pct: null, floating_pnl: -50,
+      available_cash: 3000, withdrawable_cash: 2500, daily_pnl: 0, daily_return_pct: null,
+    }),
+  }))
+})
+
+it('rejects negative asset amounts and negative position percentage before saving', async () => {
+  await render()
+  await act(async () => button('手动录入').click())
+  await fill('账户总资产（元）', '100')
+  await fill('总持仓市值（元）', '-1')
+  await act(async () => host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click())
+  await act(async () => button('确认持仓并生成复盘').click())
+  expect(api.saveRealHoldings).not.toHaveBeenCalled()
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('不能小于 0')
+  await fill('总持仓市值（元）', '0')
+  await fill('仓位（%，可高于 100）', '-0.1')
+  await act(async () => host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click())
+  await act(async () => button('确认持仓并生成复盘').click())
+  expect(api.saveRealHoldings).not.toHaveBeenCalled()
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('不能小于 0')
 })
