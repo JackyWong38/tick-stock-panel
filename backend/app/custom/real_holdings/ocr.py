@@ -239,13 +239,24 @@ def _text_span(line: list[Word], start: int, end: int) -> tuple[float, float] | 
     offset = 0
     selected = []
     for word in line:
-        word_end = offset + len(_compact([word]))
+        word_text = _compact([word])
+        word_end = offset + len(word_text)
         if offset < end and word_end > start:
-            selected.append(word)
+            # OCR may emit adjacent THS labels as one token. Its bounding box spans
+            # the whole token, so apportion a substring's box by its character span.
+            # These overview labels are CJK text, whose glyph widths are close enough
+            # for column separation; ambiguous spans are still constrained by neighbors.
+            local_start = max(start, offset) - offset
+            local_end = min(end, word_end) - offset
+            char_count = max(1, len(word_text))
+            selected.append((
+                word.x + word.w * local_start / char_count,
+                word.x + word.w * local_end / char_count,
+            ))
         offset = word_end
     if not selected:
         return None
-    return min(word.x for word in selected), max(word.x + word.w for word in selected)
+    return min(left for left, _ in selected), max(right for _, right in selected)
 
 
 def _overview_occurrences(line: list[Word]) -> list[tuple[str | None, float, float]]:
@@ -253,13 +264,15 @@ def _overview_occurrences(line: list[Word]) -> list[tuple[str | None, float, flo
     matches: list[tuple[int, int, str | None]] = []
     for field, aliases in _OVERVIEW_LABELS.items():
         for alias in aliases:
-            start = text.find(alias)
-            if start >= 0:
+            start = 0
+            while (start := text.find(alias, start)) >= 0:
                 matches.append((start, len(alias), field))
+                start += 1
     for alias in _OVERVIEW_BOUNDARIES:
-        start = text.find(alias)
-        if start >= 0:
+        start = 0
+        while (start := text.find(alias, start)) >= 0:
             matches.append((start, len(alias), None))
+            start += 1
 
     occurrences: list[tuple[str | None, float, float]] = []
     occupied: list[tuple[int, int]] = []
@@ -337,8 +350,8 @@ def _read_overview_fields(
                     # The compact position badge puts the percentage just to the right of its label.
                     reread = read_cell(field, left + width * 0.57, max(0, top - height * 0.67),
                                        right + width * 1.86, bottom + height * 0.5)
-                elif field == "floating_pnl":
-                    # Read the whole numeric cell together, including a separated sign or thousands digit.
+                elif field in {"floating_pnl", "available_cash", "withdrawable_cash"}:
+                    # Read signs and thousands digits together within the label's column.
                     reread = read_cell(field, max(x_min, left - width * 0.15), bottom + height * 0.4,
                                        min(x_max, right + width * 0.8), bottom + height * 3.1)
                 if reread is not None:

@@ -2290,7 +2290,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
         )}
         {simMode === 'position' && (
         <div className="text-[10px] leading-4 text-muted">
-          单票目标约 {Number.isFinite(targetPositionPct) ? targetPositionPct.toFixed(1) : '—'}%。最大总仓位控制资金投入；剩余现金不是新增持仓名额，只有实际卖出成功才释放持仓数。
+          单票目标约 {Number.isFinite(targetPositionPct) ? targetPositionPct.toFixed(2) : '—'}%。最大总仓位控制资金投入；剩余现金不是新增持仓名额，只有实际卖出成功才释放持仓数。
         </div>
         )}
         {simMode === 'full' && (

@@ -259,7 +259,7 @@ it('saves negative or zero floating P/L and preserves a broker position percenta
       available_cash: 0, withdrawable_cash: 0, daily_pnl: 0, daily_return_pct: 0,
     },
   })
-  expect(host.textContent).toContain('125.5%')
+  expect(host.textContent).toContain('125.50%')
   expect(host.textContent).toContain('−¥12.00')
   expect(host.textContent).toContain('¥0.00')
 })

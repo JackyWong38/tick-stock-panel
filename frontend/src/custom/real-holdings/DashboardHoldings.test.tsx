@@ -63,7 +63,7 @@ it('shows the latest confirmed account summary and separates estimated values fr
   expect(host.textContent).toContain('最新已确认 2026-12-04')
   expect(host.textContent).toContain('¥100,000.00')
   expect(host.textContent).toContain('¥35,500.00')
-  expect(host.textContent).toContain('35.5%')
+  expect(host.textContent).toContain('35.50%')
   expect(host.textContent).toContain('−¥800.00')
   expect(host.textContent).toContain('按持仓现价汇总')
   expect(host.textContent).toContain('按总资产和市值估算')

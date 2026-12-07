@@ -115,6 +115,8 @@ it('previews and binds explicit intraday settings with market-order timing', asy
   }
   expect(executionApi.preview).toHaveBeenCalledWith('account-a', source)
   expect(document.body.textContent).toContain('盘中信号确认 → 新鲜快照市价委托')
+  expect(document.body.textContent).toContain('敞口 80.00%')
+  expect(document.body.textContent).toContain('下单时权益的 50.00%')
   expect(document.body.textContent).toContain('5 个自然日')
   await click('确认参数并启用跟单')
   expect(executionApi.bind).toHaveBeenCalledWith('account-a', source, preview.revision, false)

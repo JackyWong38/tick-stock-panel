@@ -175,7 +175,7 @@ export function DashboardHoldings() {
           <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-8">
             <Metric label="账户总资产" value={money(summary?.equity)} />
             <Metric label="持仓总市值" value={money(summary?.market_value)} hint={marketValueHint} />
-            <Metric label="账户仓位" value={finite(summary?.position_pct) ? `${summary.position_pct.toLocaleString('zh-CN', { maximumFractionDigits: 4 })}%` : '未提供'} hint={positionHint} />
+            <Metric label="账户仓位" value={finite(summary?.position_pct) ? `${summary.position_pct.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%` : '未提供'} hint={positionHint} />
             <Metric label="浮动盈亏" value={signedMoney(summary?.floating_pnl)} className={tone(summary?.floating_pnl)} />
             <Metric label="当日盈亏" value={signedMoney(summary?.daily_pnl)} className={tone(summary?.daily_pnl)} />
             <Metric label="当日盈亏比例" value={signedPercent(summary?.daily_return_pct)} hint={pnlSource} className={tone(summary?.daily_return_pct)} />

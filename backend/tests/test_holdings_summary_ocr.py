@@ -135,3 +135,46 @@ def test_overview_cell_reread_replaces_ambiguous_full_image_numbers():
     outcome = parse_holdings(words, read_cell=read_cell)
     assert outcome["account_summary"] == {"position_pct": 76.6, "floating_pnl": -345.6}
     assert seen == ["position_pct", "floating_pnl"]
+
+
+def test_concatenated_ths_cash_labels_keep_their_columns_during_local_reread():
+    words = [
+        # Windows OCR can return both adjacent cash labels as one word/bounding box.
+        _word("可用资金可取资金", 20, 10, 180),
+        _word("100.25", 20, 42, 60),
+        _word("88.10", 110, 42, 60),
+        _word("证券代码", 20, 100, 80),
+        _word("持仓数量", 160, 100, 80),
+        _word("成本价", 310, 100),
+        _word("最新价", 440, 100),
+    ]
+    seen = []
+
+    def read_cell(field, left, top, right, bottom):
+        assert 0 <= left < right and 10 < top < bottom < 100
+        seen.append((field, left, right))
+        return {"available_cash": -123.45, "withdrawable_cash": 67.89}[field]
+
+    outcome = parse_holdings(words, read_cell=read_cell)
+
+    assert outcome["account_summary"] == {
+        "available_cash": -123.45,
+        "withdrawable_cash": 67.89,
+    }
+    assert [field for field, _, _ in seen] == ["available_cash", "withdrawable_cash"]
+    assert seen[0][2] <= seen[1][1]
+
+
+def test_withdrawable_cash_never_fills_missing_available_cash():
+    words = [
+        _word("可取资金", 220, 10, 80),
+        _word("123.45", 220, 42),
+        _word("证券代码", 20, 100, 80),
+        _word("持仓数量", 160, 100, 80),
+        _word("成本价", 310, 100),
+        _word("最新价", 440, 100),
+    ]
+
+    outcome = parse_holdings(words)
+
+    assert outcome["account_summary"] == {"withdrawable_cash": 123.45}

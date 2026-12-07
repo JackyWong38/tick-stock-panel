@@ -26,9 +26,9 @@ function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
     <dl className="grid grid-cols-2 gap-x-4 gap-y-2">
       <div><dt className="text-muted">买卖时序</dt><dd>{minuteIntraday ? '当日分钟信号确认 → 新鲜报价市价委托' : intraday ? '盘中信号确认 → 新鲜快照市价委托' : '收盘确认 → 次日开盘'}</dd></div>
       <div><dt className="text-muted">策略周期</dt><dd>{s.timeframe === '1m' ? '1 分钟' : '日线'}</dd></div>
-      <div><dt className="text-muted">仓位</dt><dd>最多 {s.max_positions} 仓 · 敞口 {Math.round(s.max_exposure_pct * 100)}%</dd></div>
+      <div><dt className="text-muted">仓位</dt><dd>最多 {s.max_positions} 仓 · 敞口 {(s.max_exposure_pct * 100).toFixed(2)}%</dd></div>
       {intraday && <>
-        <div><dt className="text-muted">每笔仓位</dt><dd>下单时权益的 {s.entry_pct_equity}%</dd></div>
+        <div><dt className="text-muted">每笔仓位</dt><dd>{s.entry_pct_equity == null ? '—' : `下单时权益的 ${s.entry_pct_equity.toFixed(2)}%`}</dd></div>
         <div><dt className="text-muted">买入冷却</dt><dd>{s.cooldown_days} 个自然日</dd></div>
       </>}
       <div><dt className="text-muted">初始资金</dt><dd>{s.initial_capital.toLocaleString('zh-CN')} 元</dd></div>

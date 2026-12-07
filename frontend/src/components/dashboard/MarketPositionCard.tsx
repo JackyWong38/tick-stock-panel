@@ -28,7 +28,7 @@ export function MarketPositionCard({ signal }: { signal?: MarketPositionSignal }
         <div className="mt-3 grid gap-4 md:grid-cols-[minmax(12rem,1fr)_2fr]">
           <div>
             <div className="flex flex-wrap items-baseline gap-3">
-              <span className={`text-xl font-semibold tabular-nums ${posture.color}`}>{band[0]}%–{band[1]}%</span>
+              <span className={`text-xl font-semibold tabular-nums ${posture.color}`}>{band[0].toFixed(2)}%–{band[1].toFixed(2)}%</span>
               <span className={`text-sm font-medium ${posture.color}`}>{posture.label}</span>
             </div>
             <div className="relative mt-2 h-1.5 rounded-full bg-elevated" aria-hidden="true">
