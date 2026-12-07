@@ -42,6 +42,10 @@ def test_three_assets_share_publication_and_readers_preserve_other_symbols(tmp_p
         repo.append_daily_asset(asset, rows)
         repo.append_enriched_asset(asset, rows)
     repo.refresh_index_views()
+    # 生产启动时 lifespan 会重建视图并 refresh_cache(background=True);
+    # 行情路径约定「冷缓存不同步全量重算」, 这里先重建视图并预热好缓存。
+    repo.rebuild_views()
+    repo.refresh_cache()
     old_partitions = {p: p.read_bytes() for p in tmp_path.glob("kline*/date=2026-11-05/*.parquet")}
     stamp = int(now.timestamp() * 1000) - 10_000
     records = [{"symbol": s, "last_price": 10., "prev_close": 9., "open": 9., "high": 10., "low": 9.,

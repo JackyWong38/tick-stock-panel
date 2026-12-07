@@ -147,6 +147,20 @@ AUTH_PASSWORD='你的密码'  # 至少 6 位;仅首次生效,已设过则不覆�
 
 ---
 
+## Host 白名单(自定义域名部署)
+
+默认只接受本机/内网 IP、`localhost`、单标签主机名、`*.local` 与 `*.localhost` 的 Host 头,用于防 DNS rebinding(攻击者域名解析到 127.0.0.1 后,浏览器发出的 Origin 与 Host 都是攻击者域名,仅比较两者相等无法拦截)。
+
+通过反向代理以自定义域名访问时,把域名加入白名单:
+
+```ini
+TRUSTED_HOSTS='panel.example.com,stock.example.com:8443'  # 逗号分隔,可带端口
+```
+
+`CORS_ALLOW_ORIGINS` 里的域名也会自动加入 Host 白名单。不在名单内的 `/api/*` 请求返回 403;静态页面本身不受影响。
+
+---
+
 ## 开放接口网络门禁(默认仅本机/内网)
 
 ```ini

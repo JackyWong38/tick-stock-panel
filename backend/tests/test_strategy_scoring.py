@@ -149,3 +149,18 @@ def test_effective_scoring_keeps_legacy_merge_and_supports_full_replace():
         "scoring": {},
         "scoring_replace": True,
     }) == {}
+
+
+def test_scoring_nan_or_missing_factor_counts_as_zero_not_top():
+    """NaN 降序会在 Polars 里排最前; 实时评分必须与回测同口径记 0 分。"""
+    scored = StrategyEngine._apply_scoring(
+        pl.DataFrame({"symbol": ["A", "B", "C"], "x": [1.0, float("nan"), 3.0]}),
+        {"x": 1.0},
+    )
+    values = dict(zip(scored["symbol"].to_list(), scored["score"].to_list(), strict=True))
+    assert values["C"] == pytest.approx(100.0)
+    assert values["A"] == pytest.approx(0.0)
+    assert values["B"] == 0.0   # NaN → 0, 不再排到降序首位
+
+    ordered = scored.sort("score", descending=True, nulls_last=True)["symbol"].to_list()
+    assert ordered[0] == "C"

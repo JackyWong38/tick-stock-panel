@@ -353,3 +353,51 @@ def test_rebuild_enriched_refreshes_repo_memory_cache(capacity, monkeypatch, tmp
         wait_for(lambda: store.get(jid)["status"] in ("succeeded", "failed"))
         assert store.get(jid)["status"] == "succeeded", store.get(jid)
     assert calls == ["clear", "refresh"]
+
+
+def test_rebuild_enriched_pauses_realtime_quotes(capacity, monkeypatch, tmp_path):
+    """重建写盘期间必须暂停实时轮询: run_pipeline 持发布标记, 实时 flush 的
+    claim_wait_s=0 会立即失败, 否则整个重建窗口的实时 enriched 全部丢失。"""
+    import importlib
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import kline as kline_api
+    from app.api import pipeline as pipeline_api
+
+    store, _limiter = capacity
+    state = {"paused": False, "paused_during_run": None}
+
+    def _pause():
+        state["paused"] = True
+
+    def _resume():
+        state["paused"] = False
+
+    def _run_pipeline(*args, **kwargs):
+        state["paused_during_run"] = state["paused"]
+        return 3
+
+    monkeypatch.setattr(
+        importlib.import_module("app.indicators.pipeline"), "run_pipeline", _run_pipeline
+    )
+    app = FastAPI()
+    app.include_router(pipeline_api.router)
+    app.include_router(kline_api.router)
+    app.state.repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        refresh_view=lambda *args, **kwargs: True,
+        clear_cache=lambda: None,
+        refresh_cache=lambda: None,
+    )
+    app.state.capabilities = SimpleNamespace(has=lambda _: True)
+    app.state.quote_service = SimpleNamespace(pause=_pause, resume=_resume)
+    with TestClient(app) as client:
+        resp = client.post("/api/kline/rebuild_enriched", json={})
+        assert resp.status_code == 200, resp.text
+        jid = resp.json()["job_id"]
+        wait_for(lambda: store.get(jid)["status"] in ("succeeded", "failed"))
+        assert store.get(jid)["status"] == "succeeded", store.get(jid)
+    assert state["paused_during_run"] is True
+    assert state["paused"] is False

@@ -135,7 +135,13 @@ export function SettingsImportCenterPanel() {
         const preferred = next.preview.roots.filter(key => candidates.includes(key))
         setSelected(new Set(preferred.length ? preferred : candidates.length ? candidates : next.preview.roots))
       }
-      if (next.kind === 'backup') setCategories(new Set(next.preview.categories.filter(c => c.key !== 'secrets' && c.key !== 'auth').map(c => c.key)))
+      if (next.kind === 'backup') {
+        // 含可执行前端扩展代码时默认不勾选「扩展页面」, 必须用户显式勾选
+        const riskyExt = (next.preview.warnings?.length ?? 0) > 0
+        setCategories(new Set(next.preview.categories
+          .filter(c => c.key !== 'secrets' && c.key !== 'auth' && !(riskyExt && c.key === 'ext_pages'))
+          .map(c => c.key)))
+      }
       if (next.kind === 'chart_indicators') setSelected(new Set(next.preview.entries.map(entry => entry.id)))
       if (next.kind === 'page') setPageId(next.preview.suggested_id)
     } catch (e) { setError(e instanceof Error ? e.message : '文件识别失败，请检查文件格式后重试') }
@@ -283,6 +289,10 @@ export function SettingsImportCenterPanel() {
                 {review.kind === 'backup' && <section>
                   <h4 className="mb-3 text-sm font-semibold text-foreground">选择恢复范围</h4>
                   <p className="mb-3 text-xs leading-6 text-secondary">备份时间 {review.preview.created_at || '未知'} · 来源版本 {review.preview.app_version || '未知'}</p>
+                  {(review.preview.warnings?.length ?? 0) > 0 && <div role="alert" className="mb-3 space-y-1 rounded-card border border-amber-500/40 bg-amber-500/[0.08] px-3 py-2 text-xs leading-6 text-amber-800 dark:text-amber-300">
+                    {review.preview.warnings!.map(message => <p key={message}>{message}</p>)}
+                    <p>「扩展页面」已默认取消勾选，确认来源可信后再手动勾选。</p>
+                  </div>}
                   <div className="divide-y divide-border border-y border-border">{review.preview.categories.map(category => <label key={category.key} className="flex items-start gap-3 py-3 text-sm">
                     <input className="mt-1 accent-accent" type="checkbox" disabled={busy} checked={categories.has(category.key)} onChange={() => setCategories(previous => toggle(previous, category.key))} aria-label={'恢复' + category.label} />
                     <span className="min-w-0 flex-1"><span className="text-foreground">{category.label}</span><span className="mt-1 block text-xs text-secondary">{category.count} 项{category.conflicts ? ' · ' + category.conflicts + ' 项同名' : ''}</span></span>

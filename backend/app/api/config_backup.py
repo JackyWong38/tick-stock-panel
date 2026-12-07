@@ -49,7 +49,8 @@ def export_backup(categories: str = "") -> Response:
 
 
 async def _read_upload(file: UploadFile) -> bytes:
-    data = await file.read()
+    # 只读到上限 +1 字节: 超限文件不能先整块进内存再拒绝。
+    data = await file.read(config_backup.MAX_ARCHIVE_BYTES + 1)
     if not data:
         raise HTTPException(status_code=400, detail="空文件")
     if len(data) > config_backup.MAX_ARCHIVE_BYTES:

@@ -69,6 +69,51 @@ def test_is_local_network_rejects_malformed_and_link_local_accepts_ipv4_mapped()
         assert f(invalid_or_public) is False, repr(invalid_or_public)
 
 
+def test_host_header_allowed_blocks_dns_rebinding_domains():
+    """Host 白名单: 攻击者域名不能因 Origin==Host 而绕过 (DNS rebinding)。"""
+    f = auth_api.host_header_allowed
+    for ok in (
+        "localhost:8000", "127.0.0.1:5173", "[::1]:8000", "::1",
+        "192.168.1.5:8000", "10.0.0.2", "testserver",
+        "panel.local:8000", "app.localhost", "nas",  # 单标签/局域网主机名
+    ):
+        assert f(ok) is True, ok
+
+    for bad in ("evil.example.com", "evil.example.com:8000", "127.0.0.1.evil.com", ""):
+        assert f(bad) is False, bad
+
+    # 显式白名单 (TRUSTED_HOSTS / CORS 来源) 放行自定义域名
+    assert f("panel.example.com:8443", ["panel.example.com"]) is True
+    assert f("panel.example.com", ["https://panel.example.com"]) is True
+
+
+def test_definitions_apply_requires_management_gate(monkeypatch):
+    """资源导入会写策略代码并 reload 引擎, 必须与备份恢复同属管理门禁。"""
+    from app.api import definitions as definitions_api
+
+    monkeypatch.setattr(auth_service, "is_configured", lambda: False)
+    app = FastAPI()
+    app.include_router(definitions_api.router)
+    # TestClient 默认 peer=testclient (非回环): 未设密码时应被管理门禁拒绝
+    client = TestClient(app)
+    r = client.post(
+        "/api/definitions/resources/apply",
+        files=[("files", ("x.json", b"{}", "application/json"))],
+        data={"selected": "[]", "overwrite": "[]", "revision": "x"},
+    )
+    assert r.status_code == 403, r.text
+
+
+def test_main_app_rejects_dns_rebinding_host_header():
+    from app.main import app
+
+    client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 12345))
+    rejected = client.get("/api/health", headers={"Host": "evil.example.com"})
+    assert rejected.status_code == 403, rejected.text
+    accepted = client.get("/api/health", headers={"Host": "localhost:8000"})
+    assert accepted.status_code == 200, accepted.text
+
+
 def test_client_ip_ignores_attacker_spoofed_leftmost_xff():
     # 公网客户端 203.0.113.7 经本机反代 (127.0.0.1) 发送伪造 X-Forwarded-For: 127.0.0.1
     req = _fake_request("127.0.0.1", headers={"X-Forwarded-For": "127.0.0.1, 203.0.113.7"})

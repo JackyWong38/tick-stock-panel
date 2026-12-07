@@ -67,6 +67,12 @@ function SortableMenuRow({ node, entry, parentId, groups, hidden, busy, focusNew
   </div>
 }
 
+/** 源码扩展模块路径 → frontend/src/custom/<ns> 的目录名; 运行时页返回 null。 */
+function sourceNamespace(source?: string): string | null {
+  const match = source?.match(/\/custom\/([^/]+)\//)
+  return match ? match[1] : null
+}
+
 function RootDropTarget({ disabled }: { disabled: boolean }) {
   const { setNodeRef, isOver } = useDroppable({ id: 'nav:root', disabled })
   return <div ref={setNodeRef} className={cn('p-4 text-center text-xs text-muted', isOver && 'bg-accent/10 text-accent')}>拖到这里移回顶层，也可使用每行的归属选择框</div>
@@ -77,7 +83,13 @@ export function SettingsMenuSettingsPanel() {
   const { data: prefs } = usePreferences()
   const menus = useQuery({ queryKey: QK.analysisMenus, queryFn: api.analysisMenus })
   const [removedNs, setRemovedNs] = useState<Set<string>>(new Set())
-  const entries = getNavigationEntries(menus.data?.items ?? []).filter(x => !x.extensionId || !removedNs.has(x.extensionId))
+  const entries = getNavigationEntries(menus.data?.items ?? []).filter(x => {
+    if (!x.extensionId) return true
+    if (removedNs.has(x.extensionId)) return false
+    // 删除源码扩展返回的是目录命名空间 (如 paper), 不是扩展 ID (official.paper)
+    const namespace = sourceNamespace(x.extensionSource)
+    return !(namespace && removedNs.has(namespace))
+  })
   const entryMap = new Map(entries.map(x => [x.id, x]))
   const [draft, setDraft] = useState<NavLayout | null>(null)
   const [hiddenDraft, setHiddenDraft] = useState<string[] | null>(null)
@@ -162,8 +174,14 @@ export function SettingsMenuSettingsPanel() {
   })
   const remove = (entry: NavigationEntry) => {
     if (dirty) { setError('请先保存或撤销布局修改，再删除扩展页'); return }
-    const ns = entry.extensionId
-    if (!ns || !confirm(`删除源码扩展页「${entry.label}」？将先备份再物理删除 frontend/src/custom/${ns}/。`)) return
+    const ns = sourceNamespace(entry.extensionSource)
+    if (!ns) {
+      // 运行时页 (runtime:<id>) 没有 src/custom 源码目录, 删源码目录只会 404;
+      // 它的生命周期在「扩展页面」管理里。
+      toast('该页面是运行时扩展，请在「设置 → 扩展页面」中停用或删除', 'error')
+      return
+    }
+    if (!confirm(`删除源码扩展页「${entry.label}」？将先备份再物理删除 frontend/src/custom/${ns}/。`)) return
     if (confirm(`再次确认删除 ${ns}？页面入口将于刷新后移除。`)) deleteExtension.mutate(ns)
   }
   const row = (node: NavNode, parentId: string | null = null) => <SortableMenuRow key={node.id} node={node} entry={entryMap.get(node.id)}

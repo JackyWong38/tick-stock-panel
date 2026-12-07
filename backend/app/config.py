@@ -293,6 +293,9 @@ class Settings(BaseSettings):
     # 可选 CORS 允许来源白名单 (逗号分隔, 如 "http://localhost:5173")。
     # 默认为空 = 仅允许同源访问, 不返回通配 Access-Control-Allow-Origin: *。
     cors_allow_origins: str = ""
+    # 可选 Host 头白名单 (逗号分隔的域名/IP, 可带端口)。用于通过反向代理以
+    # 自定义域名访问的场景; 本机/内网 IP、localhost、单标签主机名默认放行。
+    trusted_hosts: str = ""
 
     # Data — 桌面版按平台约定；源码使用项目根 data/；Docker 使用 /app/data。
     # (均可被环境变量 DATA_DIR 覆盖, pydantic-settings 自动注入)

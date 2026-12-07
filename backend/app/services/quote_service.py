@@ -286,6 +286,9 @@ class QuoteService:
     # 插件/自定义源: 不受 TickFlow 档位保护约束, 通用下限 1s (默认间隔仍为 DEFAULT_INTERVAL)
     CUSTOM_PROVIDER_MIN_INTERVAL = 1.0
     DEFAULT_INTERVAL = 6.0
+    # ETF/指数没有增量状态, 每 tick 全量重算 90 天窗口代价高; 轮询路径最多
+    # 每 3s 刷一次 (定版 final 轮不受限)。股票走增量, 不受此限制。
+    _NONSTOCK_FLUSH_MIN_INTERVAL_S = 3.0
     MAX_INTERVAL = 60.0
 
     def __init__(self) -> None:
@@ -531,13 +534,10 @@ class QuoteService:
                     "subscribers": len(self._subscribers)}
 
     def _broadcast_quote_updated(self) -> None:
-        # 实时行情刷新后清空总览聚合缓存, 使看板 (overview-market) 在 SSE 触发的
-        # 重取中拿到最新指数/聚合值。与 _broadcast 同时进行, 与侧栏 /intraday/indices
-        # (无缓存, 直读实时缓存) 行为对齐, 避免看板落后于侧栏。
-        # 延迟导入规避 services <-> api 层循环依赖。
-        from app.api.overview import invalidate_overview_cache
-
-        invalidate_overview_cache()
+        # 不在这里清空总览缓存: 每 tick 无条件 invalidate 会让 overview 的 5s TTL
+        # 与 (generation, key) in-flight 去重完全失效, 每次 SSE 都重算完整总览
+        # (含扩展数据聚合)。总览自身 TTL 已保证 5s 内新鲜, 数据清空/重建等
+        # 真正需要立即失效的路径仍显式调用 invalidate_overview_cache()。
         with self._lock:
             self._quote_revision += 1
         for sub in self._snapshot_subscribers():
@@ -1204,7 +1204,8 @@ class QuoteService:
                                       merge=bool(partial_assets and "stock" in partial_assets))
         if not etf_daily_df.is_empty() and self._repo:
             self._flush_live_enriched(etf_daily_df, etf_quote_extra, asset_type="etf",
-                                      merge=bool(partial_assets and "etf" in partial_assets))
+                                      merge=bool(partial_assets and "etf" in partial_assets),
+                                      throttle=final_boundary_ms is None)
         # ---- 指数: 核心四只每轮已显式拉取, 与股票/ETF 同口径 merge 写盘 ----
         # 不能再门控 has_asset_rules("index"): 默认配置无指数监控规则, 否则
         # 盘中 kline_index_enriched 停在上一交易日, 读侧守卫直接跳过不注入。
@@ -1216,7 +1217,10 @@ class QuoteService:
                     self._repo.merge_live_daily_asset("index", index_daily_df)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("指数日K写盘失败: %s", e)
-                self._flush_live_enriched(index_daily_df, self._build_quote_extra(index_records), asset_type="index", merge=True)
+                self._flush_live_enriched(
+                    index_daily_df, self._build_quote_extra(index_records), asset_type="index",
+                    merge=True, throttle=final_boundary_ms is None,
+                )
 
         # ---- 通知 SSE ----
         self._broadcast_quote_updated()
@@ -2137,7 +2141,21 @@ class QuoteService:
             self._etf_history_cache = (key, frame)
         return frame
 
-    def _flush_live_enriched(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame = None, asset_type: str = "stock", merge: bool = False) -> None:
+    def _nonstock_flush_allowed(self, asset_type: str) -> bool:
+        """ETF/指数全量回退的 3s 降频闸门 (股票增量路径不经过)。"""
+        flushes = getattr(self, "_nonstock_flush_at", None)
+        if flushes is None:
+            flushes = self._nonstock_flush_at = {}
+        now = time.perf_counter()
+        if now - flushes.get(asset_type, 0.0) < self._NONSTOCK_FLUSH_MIN_INTERVAL_S:
+            return False
+        flushes[asset_type] = now
+        return True
+
+    def _flush_live_enriched(
+        self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame = None,
+        asset_type: str = "stock", merge: bool = False, *, throttle: bool = False,
+    ) -> None:
         """增量计算今天的 enriched: 用昨天的递推状态 + 今天 OHLCV → 只算今天 5500 行。
 
         quote_extra: API 直接提供的补充字段 (prev_close, change_pct 等),
@@ -2146,6 +2164,18 @@ class QuoteService:
         try:
             today = cn_today()
             t0 = time.perf_counter()
+
+            # 股票富集依赖 repo 的 enriched 历史缓存。缓存冷时不能在本线程
+            # (行情线程 + _fetch_lock) 触发全量指标重算, 否则整段行情/监控/SSE
+            # 停摆; 转后台预热, 本轮跳过, 下一轮缓存就绪后自然恢复。
+            if asset_type == "stock":
+                ensure = getattr(self._repo, "ensure_enriched_async", None)
+                if ensure is not None and not ensure():
+                    return
+            elif throttle and not self._nonstock_flush_allowed(asset_type):
+                # ETF/指数走全量回退 (90 天 compute_enriched); 轮询路径按 3s
+                # 降频, 避免每个行情 tick 都重复整段重算。final 定版轮 throttle=False。
+                return
 
             # ---- 尝试增量路径 ----
             live_agg = self._repo.get_live_agg() if asset_type == "stock" else pl.DataFrame()

@@ -57,14 +57,27 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
   const [preview, setPreview] = useState<{ source: ExecutionSource; value: ExecutionPreview } | null>(null)
   const [error, setError] = useState('')
   const [disableLegacy, setDisableLegacy] = useState(false)
-  const previewM = useMutation({ mutationFn: async (source: ExecutionSource) => ({ source, value: await executionApi.preview(account, source) }), onSuccess: value => { setPreview(value); setError('') }, onError: e => setError(e.message) })
+  // 预览/参数版本号: 参数一改就递增, 迟到的旧预览响应直接丢弃 —
+  // 否则会拿 A 参数的快照在 B 参数下显示并允许确认绑定。
+  const previewSeq = useRef(0)
+  const previewM = useMutation({
+    mutationFn: async (source: ExecutionSource) => {
+      const seq = previewSeq.current
+      return { seq, source, value: await executionApi.preview(account, source) }
+    },
+    onSuccess: value => {
+      if (value.seq !== previewSeq.current) return
+      setPreview(value); setError('')
+    },
+    onError: e => setError(e.message),
+  })
   const bindM = useMutation({ mutationFn: () => executionApi.bind(account, preview!.source, preview!.value.revision, disableLegacy), onSuccess: async result => {
     qc.setQueryData(executionKey(account), result)
     await Promise.all([qc.invalidateQueries({ queryKey: QK.paperAll }), qc.invalidateQueries({ queryKey: executionListKey })])
     onClose()
   }, onError: e => setError(e.message) })
   const busy = bindM.isPending || previewM.isPending
-  const reset = () => { setPreview(null); setError('') }
+  const reset = () => { previewSeq.current += 1; setPreview(null); setError('') }
   const validIntradayInput = Number.isFinite(entryPctEquity) && entryPctEquity > 0 && entryPctEquity <= 100
     && Number.isInteger(maxPositions) && maxPositions >= 1 && maxPositions <= 50
     && Number.isInteger(cooldownDays) && cooldownDays >= 0
@@ -92,9 +105,9 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
         reset()
       }}><option value="close">日线收盘确认</option><option value="intraday">盘中按策略跟单</option></select></label>
       {executionMode === 'intraday' && <div className="grid grid-cols-1 gap-3 rounded-card border border-border bg-base/40 p-3 sm:grid-cols-3">
-        <label className="text-xs text-muted">每笔权益比例 (%)<input aria-label="每笔权益比例" className={input} type="number" min="0.01" max="100" step="0.1" value={entryPctEquity} disabled={busy} onChange={e => setEntryPctEquity(Number(e.target.value))} /></label>
-        <label className="text-xs text-muted">最大持仓数<input aria-label="最大持仓数" className={input} type="number" min="1" max="50" step="1" value={maxPositions} disabled={busy} onChange={e => setMaxPositions(Number(e.target.value))} /></label>
-        <label className="text-xs text-muted">买入冷却 (自然日)<input aria-label="买入冷却" className={input} type="number" min="0" step="1" value={cooldownDays} disabled={busy} onChange={e => setCooldownDays(Number(e.target.value))} /></label>
+        <label className="text-xs text-muted">每笔权益比例 (%)<input aria-label="每笔权益比例" className={input} type="number" min="0.01" max="100" step="0.1" value={entryPctEquity} disabled={busy} onChange={e => { setEntryPctEquity(Number(e.target.value)); reset() }} /></label>
+        <label className="text-xs text-muted">最大持仓数<input aria-label="最大持仓数" className={input} type="number" min="1" max="50" step="1" value={maxPositions} disabled={busy} onChange={e => { setMaxPositions(Number(e.target.value)); reset() }} /></label>
+        <label className="text-xs text-muted">买入冷却 (自然日)<input aria-label="买入冷却" className={input} type="number" min="0" step="1" value={cooldownDays} disabled={busy} onChange={e => { setCooldownDays(Number(e.target.value)); reset() }} /></label>
         <p className="text-[11px] leading-relaxed text-muted sm:col-span-3">日线策略按当日新鲜行情评估；分钟策略只读当日新鲜分钟K和报价，数据缺失或过期时等待，不回放历史信号。委托按新鲜行情提交市价模拟单。买入冷却按自然日计算；持仓止盈止损仍按快照风控执行。</p>
       </div>}
       <label className="block text-xs text-muted">参数来源<select aria-label="参数来源" className={input} value={kind} disabled={busy || executionMode === 'intraday'} onChange={e => { setKind(e.target.value as typeof kind); setId(''); reset() }}>

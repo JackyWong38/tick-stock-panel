@@ -228,7 +228,7 @@ def test_py_file_import_through_resource_api(tmp_path, monkeypatch):
     app.include_router(definitions_api.router)
     files = [("files", (STRATEGY_PATH.name, STRATEGY_PATH.read_bytes(), "text/x-python"))]
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 12345)) as client:
         response = client.post("/api/definitions/resources/inspect", files=files)
         assert response.status_code == 200, response.text
         preview = response.json()

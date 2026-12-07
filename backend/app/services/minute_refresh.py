@@ -119,9 +119,20 @@ class MinuteRefreshService:
 
     def start(self) -> bool:
         """启动后台线程 (幂等)。开关/时段/能力判断都在循环内每轮做, 热生效。"""
-        if self._thread is not None and self._thread.is_alive():
-            return True
+        # 先清停止信号再检查存活: stop() 后旧线程可能还在跑一轮, 此时 start()
+        # 若直接 return, 旧线程随后看到 _stop 退出, 就再也不会被重新创建。
+        was_stopping = self._stop.is_set()
         self._stop.clear()
+        if self._thread is not None and self._thread.is_alive():
+            if not was_stopping:
+                return True
+            # 旧线程可能已经执行完 while 判断、正在退出: 短暂 join 等它结束,
+            # 否则 is_alive() 为 True 会让 start() 误判"已有线程"而永久少一个循环。
+            join = getattr(self._thread, "join", None)
+            if callable(join):
+                join(timeout=0.2)
+            if self._thread is not None and self._thread.is_alive():
+                return True
         self._thread = threading.Thread(
             target=self._loop, name="minute-refresh", daemon=True,
         )

@@ -496,6 +496,12 @@ def test_reject_invalid_archives(src_env):
             b"x" * (config_backup.MAX_FILE_BYTES + 1),
             good_manifest,
         ))
+    # manifest.json 本身同样要有解压上限 (正常只有几 KB, 不能先整块读进内存)
+    with pytest.raises(config_backup.ConfigBackupError, match="manifest.json"):
+        config_backup.inspect_archive(_zip_with_manifest(
+            "user_data/monitor_rules/x.json", "{}",
+            b" " * (config_backup.MAX_MANIFEST_BYTES + 1),
+        ))
 
 
 def test_inspect_counts_out_of_scope_entries(src_env):
@@ -848,3 +854,22 @@ def test_sensitive_categories_require_explicit_selection(src_env):
         zf.writestr("paper/accounts/acc1/evil.sh", "x")
     summary = config_backup.inspect_archive(out2.getvalue())
     assert summary["out_of_scope_files"] == 1
+
+
+def test_inspect_flags_executable_extension_bundle():
+    """扩展 bundle.js 无法 AST 校验且会在面板同源执行 — 预览必须显著提示。"""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({
+            "format": config_backup.BACKUP_FORMAT,
+            "version": config_backup.BACKUP_VERSION,
+        }))
+        zf.writestr("ext_pages/demo/bundle.js", "console.log('same-origin')")
+        zf.writestr("ext_pages/demo/page.json", "{}")
+    summary = config_backup.inspect_archive(out.getvalue())
+    assert summary["warnings"] and "前端扩展代码" in summary["warnings"][0]
+
+
+def test_inspect_without_extension_bundle_has_no_warning(src_env):
+    data, _ = config_backup.build_backup(categories=frozenset({"monitor_rules"}))
+    assert config_backup.inspect_archive(data)["warnings"] == []

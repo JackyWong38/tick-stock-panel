@@ -8,12 +8,13 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app import definitions as defs
+from app.api.auth import require_management
 from app.services import resource_bundle
 
 router = APIRouter(prefix="/api/definitions", tags=["definitions"])
@@ -116,7 +117,7 @@ async def inspect_resources(files: list[UploadFile] = _RESOURCE_FILES) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/resources/apply")
+@router.post("/resources/apply", dependencies=[Depends(require_management)])
 async def apply_resources(request: Request, files: list[UploadFile] = _RESOURCE_FILES,
                           selected: str = Form(...), overwrite: str = Form("[]"), revision: str = Form(...)) -> dict:
     try:

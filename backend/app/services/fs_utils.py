@@ -23,13 +23,15 @@ def atomic_write_text(path: Path, text: str, *, mode: int | None = None, durable
     同步失败上抛，替换后的完整文件可能仍存在，调用方应核对提交标记。
     """
     tmp = path.with_suffix(path.suffix + ".tmp")
+    # newline="" 保留调用方文本的原始换行; Windows 默认会把 \n 翻译成 \r\n,
+    # 若 payload 本身已是 CRLF (备份恢复/资源导入) 会写成 \r\r\n。
     if durable:
-        with tmp.open("w", encoding="utf-8") as stream:
+        with tmp.open("w", encoding="utf-8", newline="") as stream:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
     else:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8", newline="")
     if mode is not None:
         try:
             os.chmod(tmp, mode)

@@ -88,6 +88,26 @@ def test_pending_sell_quota_uses_current_day_availability(tmp_path, monkeypatch)
     assert err is not None and "可卖 200" in err and "待成交卖出 200" in err
 
 
+def test_sell_next_open_accepts_shares_bought_today(tmp_path, monkeypatch):
+    """当日买入不能即时卖出, 但 next_open 单在下一交易日开盘撮合, 届时已满足 T+1,
+    下单预检不应按今天的可卖 0 拒绝; 成交侧仍按执行日复核数量。"""
+    _buy_intraday(tmp_path, monkeypatch, 100)
+    sell, err = paper.create_order(
+        tmp_path, SYM, "sell", qty=100, order_type="next_open", ref_price=10.0,
+    )
+    assert err is None and sell["order_type"] == "next_open"
+
+    _, err = paper.create_order(
+        tmp_path, SYM, "sell", qty=200, order_type="next_open", ref_price=10.0,
+    )
+    assert err is not None and "可卖数量不足" in err
+
+    nxt = DAY + timedelta(days=1)
+    _write_daily(tmp_path, [(nxt, 10.5, 10.6)])
+    summary = paper.settle_day(tmp_path, nxt.isoformat())
+    assert summary["filled"] == 1
+
+
 def test_api_sell_next_day_returns_200(tmp_path, monkeypatch):
     """HTTP 层: 持仓接口显示可卖 100, 卖出下单应 200 而非 400「可卖 0」。"""
     _buy_intraday(tmp_path, monkeypatch, 100)

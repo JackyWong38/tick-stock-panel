@@ -1804,26 +1804,29 @@ class StrategyEngine:
     def _basic_filter_expr(df: pl.DataFrame, bf: dict) -> pl.Expr | None:
         """构建基础过滤表达式。回测可复用为买入候选 mask，不删除行情行。"""
         exprs: list[pl.Expr] = []
+        # 价格/市值界按原始现价比较, 与回测矩阵同口径; 复权 close 只作兜底
+        # (分钟策略输出没有 raw_close 时保持原行为)。
+        price = pl.col("raw_close") if "raw_close" in df.columns else pl.col("close")
         if bf.get("price_min") is not None:
-            exprs.append(pl.col("close") >= bf["price_min"])
+            exprs.append(price >= bf["price_min"])
         if bf.get("price_max") is not None:
-            exprs.append(pl.col("close") <= bf["price_max"])
+            exprs.append(price <= bf["price_max"])
         if bf.get("market_cap_min") is not None and "total_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("total_shares") >= bf["market_cap_min"]
+                price * pl.col("total_shares") >= bf["market_cap_min"]
             )
         if bf.get("market_cap_max") is not None and "total_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("total_shares") <= bf["market_cap_max"]
+                price * pl.col("total_shares") <= bf["market_cap_max"]
             )
         # 流通市值
         if bf.get("float_cap_min") is not None and "float_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("float_shares") >= bf["float_cap_min"]
+                price * pl.col("float_shares") >= bf["float_cap_min"]
             )
         if bf.get("float_cap_max") is not None and "float_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("float_shares") <= bf["float_cap_max"]
+                price * pl.col("float_shares") <= bf["float_cap_max"]
             )
         if bf.get("amount_min") is not None:
             exprs.append(pl.col("amount") >= bf["amount_min"])
@@ -1977,7 +1980,16 @@ class StrategyEngine:
         score_expr = score_parts[0]
         for part in score_parts[1:]:
             score_expr = score_expr + part
-        return df.with_columns((score_expr * 100).alias("score"))
+        score_expr = score_expr * 100
+        # 与回测 _apply_score 同口径: NaN/inf/缺失因子记 0 分。Polars 降序排序会
+        # 把 NaN 排在最前, 不处理会让缺因子的股票反而排到候选首位。
+        return df.with_columns(
+            pl.when(score_expr.is_nan() | score_expr.is_infinite())
+              .then(None)
+              .otherwise(score_expr)
+              .fill_null(0.0)
+              .alias("score"),
+        )
 
     @staticmethod
     def _materialize_scoring_frames(

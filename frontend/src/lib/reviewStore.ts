@@ -93,7 +93,7 @@ export async function startReviewGeneration(
   let doneMeta: ReviewMeta | null = null
 
   try {
-    for await (const evt of api.reviewStream(asOf, focus)) {
+    for await (const evt of api.reviewStream(asOf, focus, signal)) {
       if (signal.aborted) break
       if (evt.type === 'meta') {
         doneMeta = evt

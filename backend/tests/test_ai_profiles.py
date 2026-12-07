@@ -119,3 +119,24 @@ def test_ai_scope_pins_credentials_while_other_writers_keep_edits(ai_settings):
     assert secrets_store.get_ai_key() == "independent-backup-key"
     assert ai_provider.current_openai_model() == "backup-model"
     assert secrets_store.load()["some_other_key"] == "kept"
+
+
+def test_legacy_save_requires_key_when_api_host_changes(ai_settings):
+    """旧版 /api/settings/ai 换主机但不填 Key: 拒绝, 不能把旧 Key 发给新端点。"""
+    client, _ = ai_settings
+    base = {"provider": "openai_compat", "model": "m1"}
+    first = client.post("/api/settings/ai", json={**base, "base_url": "https://primary.example/v1", "api_key": "k1"})
+    assert first.status_code == 200, first.text
+
+    # 同主机改模型: 允许沿用旧 Key
+    same = client.post("/api/settings/ai", json={**base, "base_url": "https://primary.example/v1", "model": "m2"})
+    assert same.status_code == 200, same.text
+
+    # 换主机但未提供新 Key: 400
+    moved = client.post("/api/settings/ai", json={**base, "base_url": "https://evil.example/v1"})
+    assert moved.status_code == 400
+    assert "API Key" in moved.json()["detail"]
+
+    # 换主机并显式提供新 Key: 允许
+    moved_ok = client.post("/api/settings/ai", json={**base, "base_url": "https://evil.example/v1", "api_key": "k2"})
+    assert moved_ok.status_code == 200, moved_ok.text

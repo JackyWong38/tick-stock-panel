@@ -49,7 +49,7 @@ import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
 import { MiniIntraday, type MiniIntradayYMode } from '@/components/stock-table/MiniIntraday'
 import { boardLimitRate } from '@/lib/price-limit'
 import { boardTag, renderBuiltinDataCell } from '@/components/stock-table/primitives'
-import { getSignals, signalCls, getSortValue, getIntradaySortValue, UNSORTABLE_KEYS } from '@/lib/stock-table'
+import { getSignals, signalCls, getSortValue, getIntradaySortValue, filterInputScale, UNSORTABLE_KEYS } from '@/lib/stock-table'
 import { resolveCandleConfig, resolveIntradayConfig, resolveChartLink } from '@/lib/list-columns'
 import { useAuctionConfig, useAuctionSeries } from '@/lib/intraday-auction'
 import { useQuoteStatus, useCapabilities, usePreferences } from '@/lib/useSharedQueries'
@@ -1266,8 +1266,10 @@ export function Watchlist() {
           const val = getSortValue(r, col)
           if (val == null) return false
           if (typeof val === 'number') {
-            if (f.min && val < Number(f.min)) return false
-            if (f.max && val > Number(f.max)) return false
+            // 百分比列展示单位是 %, 行数据是小数; 输入 1.23 应筛 >= 1.23%
+            const scale = filterInputScale(col)
+            if (f.min && val < Number(f.min) * scale) return false
+            if (f.max && val > Number(f.max) * scale) return false
           } else {
             if (f.text && !String(val).includes(f.text)) return false
           }
@@ -1713,6 +1715,12 @@ export function Watchlist() {
       {/* 可滚动列表区 — 占满剩余高度，内部独立滚动，表头 sticky 固定 */}
       <div className="flex-1 min-h-0 overflow-y-auto">
         <div className="px-5 py-3">
+          {dailyKVisible && klineBatch.isError && (
+            <div role="alert" className="mb-2 flex items-center gap-2 rounded-btn border border-danger/30 bg-danger/5 px-3 py-1.5 text-[11px] text-danger">
+              日K加载失败
+              <button className="underline hover:no-underline" onClick={() => klineBatch.refetch()}>重试</button>
+            </div>
+          )}
           {/* 列表 */}
           {watchlistContentLoading ? (
             <div className="text-sm text-muted">加载中…</div>

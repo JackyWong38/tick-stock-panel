@@ -12,6 +12,8 @@ import { FRONTEND_EXTENSION_API_VERSION } from './types'
 const ID_RE = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/
 
 const extensions = new Map<string, FrontendExtension>()
+/** 扩展 ID → 加载源 (源码扩展的模块路径; 运行时页为 runtime:<pageId>)。 */
+const extensionSources = new Map<string, string>()
 const routes = new Map<string, FrontendExtensionRoute & { extensionId: string }>()
 const navigation = new Map<string, FrontendExtensionNavigation & { extensionId: string }>()
 const slots = new Map<FrontendSlotName, Array<FrontendSlotRegistration & { extensionId: string }>>()
@@ -106,6 +108,7 @@ export async function loadFrontendExtensions(
       extension = result.value.default
       if (!extension) throw new Error('模块必须 default export FrontendExtension')
       registerExtension(extension)
+      extensionSources.set(extension.id, source)
     } catch (error) {
       loadErrors.push({
         source,
@@ -136,7 +139,8 @@ export function finalizeFrontendExtensions(reservedPaths: ReadonlySet<string>) {
       }
     } catch (error) {
       loadErrors.push({
-        source: extension.id,
+        // 保留加载源 (源码模块路径 / runtime:<pageId>), 否则管理页无法定位问题扩展
+        source: extensionSources.get(extension.id) ?? extension.id,
         extensionId: extension.id,
         error: error instanceof Error ? error.message : String(error),
       })
@@ -151,6 +155,7 @@ export function finalizeFrontendExtensions(reservedPaths: ReadonlySet<string>) {
 
 function removeExtension(extensionId: string) {
   extensions.delete(extensionId)
+  extensionSources.delete(extensionId)
   for (const [id, route] of routes) {
     if (route.extensionId === extensionId) routes.delete(id)
   }
@@ -177,7 +182,12 @@ export function getFrontendExtensionRoutes() {
 export function getFrontendExtensionNavigation() {
   if (!frozen) throw new Error('读取扩展导航前必须冻结注册表')
   return [...navigation.values()]
-    .map(item => ({ ...item, route: routes.get(item.routeId)! }))
+    .map(item => ({
+      ...item,
+      route: routes.get(item.routeId)!,
+      // 管理页删除源码目录时要用模块来源里的命名空间, 不能用扩展 ID
+      source: extensionSources.get(item.extensionId),
+    }))
     .sort((a, b) => (a.order ?? 100) - (b.order ?? 100) || a.id.localeCompare(b.id))
 }
 

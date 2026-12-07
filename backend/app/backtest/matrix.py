@@ -3755,7 +3755,9 @@ def _build_basic_filter_mask_uncached(market: MarketDataMatrix, config: dict) ->
         return np.ones(market.shape, dtype=bool)
 
     mask = np.ones(market.shape, dtype=bool)
-    close = market.field("raw_close") if REPLAY_SCALE in market.fields else market.close
+    # 价格/市值界按用户输入的「现价」口径: 优先原始价, 不能拿复权 close 比较
+    # (长周期 qfq/hfq 会把价格放大/缩小几个数量级, 阈值形同虚设)。
+    close = market.field("raw_close") if "raw_close" in market.fields else market.close
     if config.get("price_min") is not None:
         mask &= close >= float(config["price_min"])
     if config.get("price_max") is not None:

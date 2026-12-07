@@ -80,6 +80,44 @@ def _rate_limit_key(request: Request) -> str:
     return direct if direct and not _is_loopback(direct) else _client_ip(request)
 
 
+def _host_name(host_header: str) -> str:
+    """Host 头/来源 → 纯主机名 (去协议/端口/方括号/末尾点, 小写)。"""
+    raw = (host_header or "").strip().lower()
+    if "://" in raw:
+        raw = urlsplit(raw).hostname or ""
+    raw = raw.rstrip(".")
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end != -1 else raw
+    if raw.count(":") == 1:  # name:port / ipv4:port (裸 IPv6 的分号不止一个)
+        return raw.split(":", 1)[0]
+    return raw
+
+
+def host_header_allowed(host_header: str, allowed_hosts: tuple[str, ...] | list[str] = ()) -> bool:
+    """Host 头是否可信 —— 防 DNS rebinding。
+
+    攻击者把域名解析到 127.0.0.1 后, 浏览器发出的 Origin 与 Host 都是攻击者
+    域名, 仅比较 Origin==Host 会通过。这里只放行本机/内网 IP、localhost、
+    单标签主机名、*.local / *.localhost, 以及显式配置的域名/来源。
+    """
+    host = _host_name(host_header)
+    if not host:
+        return False
+    if host in {"localhost", "testserver"}:
+        return True
+    if host.endswith((".localhost", ".local")):
+        return True
+    # 单标签主机名 (局域网短名, 如 http://nas:8000): 公网 DNS 域名必含点。
+    if "." not in host and ":" not in host:
+        return True
+    if _is_local_network(host):
+        return True
+    return host in {_host_name(h) for h in allowed_hosts if h}
+
+
 def is_cross_origin_request(
     request: Request,
     allowed_origins: tuple[str, ...] | list[str] = (),

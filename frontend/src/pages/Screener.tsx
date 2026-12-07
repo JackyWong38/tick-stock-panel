@@ -1491,6 +1491,10 @@ export function Screener() {
         onSaved={(limit) => {
           if (settingsStrategyId) {
             setStrategyLimits(prev => ({ ...prev, [settingsStrategyId]: limit }))
+            // 名称/描述/参数已改: 让策略详情与各列表卡片立即取新值 (否则最长 30s 仍显示旧名称)
+            void qc.invalidateQueries({ queryKey: QK.strategyDetail(settingsStrategyId) })
+            void qc.invalidateQueries({ queryKey: QK.strategyList().slice(0, 1) })
+            void qc.invalidateQueries({ queryKey: QK.screenerStrategies().slice(0, 1) })
             // 按策略自身周期重跑: 日线用当前 asOf, 分钟实时单跑交后端取最新分区
             const tf = strategyMap.get(settingsStrategyId)?.timeframes?.includes('1m') ? '1m' as const : '1d' as const
             run.mutate({ id: settingsStrategyId, date: tf === '1m' ? '' : asOf, timeframe: tf })

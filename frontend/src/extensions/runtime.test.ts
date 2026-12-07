@@ -38,6 +38,10 @@ describe('packToExtension: 契约校验与转换', () => {
     expect(() => packToExtension({ ...pack(), navigation: [] })).toThrow('navigation')
     expect(() => packToExtension({ ...pack(), routes: [{ id: 'x', path: 'relative', mount: () => {} }] })).toThrow('绝对路径')
     expect(() => packToExtension({ ...pack(), routes: [{ id: 'x', path: '/x' }] as never })).toThrow('mount')
+    // label 直接渲染进侧栏; 对象会让 React 扔 "Objects are not valid as a React child"
+    expect(() => packToExtension(pack({
+      navigation: [{ id: 'hello', routeId: 'hello', label: { zh: '演示' } }] as never,
+    }))).toThrow('navigation')
     expect(() => packToExtension({
       id: 'demo.slot', apiVersion: 1, slots: [{ name: 'invalid.slot' as never, id: 's1', mount: () => {} }],
     })).toThrow('插槽名不受支持')

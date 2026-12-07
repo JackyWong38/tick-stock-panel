@@ -1066,6 +1066,14 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   // (切页不卸载组件,内存中的 result 仍保留,无需靠 localStorage 恢复)。
   const [result, setResult] = useState<StrategyBacktestResult | null>(null)
 
+  // 切换策略后清掉别的策略的结果: 结果按 config.strategy_id 归属, 否则
+  // 「已切到 B、结果还是 A」时保存候选/阅读统计都会张冠李戴。
+  useEffect(() => {
+    if (!result || !selectedStrategy) return
+    const resultStrategy = result.config?.strategy_id
+    if (resultStrategy != null && String(resultStrategy) !== selectedStrategy) setResult(null)
+  }, [result, selectedStrategy])
+
   const resultPriceBasis = readPriceBasis(result?.config?.price_basis)
   const resultPriceBasisLabel = resultPriceBasis === 'hfq' ? '后复权' : '前复权'
 
@@ -1273,6 +1281,10 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   // 当全局回测任务完成时, 把结果写入组件 (切页回来也能恢复)
   useEffect(() => {
     if (backtestTask && !backtestTask.isPending && backtestTask.result) {
+      // 结果属于发起回测时的策略: 用户已切到别的策略时, 迟到/接回的结果
+      // 不能显示在新策略下, 更不能按新策略保存候选。
+      const taskStrategy = backtestTask.result.config?.strategy_id
+      if (taskStrategy != null && selectedStrategy != null && String(taskStrategy) !== selectedStrategy) return
       setResult(backtestTask.result)
       setCandidateFilterVersion(current => current === null ? undefined : current)
       setResultTab('daily')
@@ -1313,7 +1325,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
         result: backtestTask.result,
       })
     }
-  }, [backtestTask])
+  }, [backtestTask, selectedStrategy])
 
   const isMinuteStrategy = strategyDetail.data?.execution_backend === 'minute_filter'
   const dynamicProblem = !dynamicMode ? null

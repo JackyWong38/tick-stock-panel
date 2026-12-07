@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { QK } from '@/lib/queryKeys'
 import { useDashboardLayout } from './useDashboardLayout'
 import { DEFAULT_LAYOUT } from './registry'
 import type { DashboardItem } from './layout'
 
 // api.saveDashboardLayout 打桩捕获 PUT 载荷
-const saveMock = vi.fn((_layout: unknown) => Promise.resolve({ dashboard_layout: null }))
+const saveMock = vi.fn((_layout: unknown): Promise<{ dashboard_layout: unknown }> =>
+  Promise.resolve({ dashboard_layout: null }))
 vi.mock('@/lib/api', () => ({
   api: { saveDashboardLayout: (layout: unknown) => saveMock(layout) },
 }))
@@ -28,13 +31,15 @@ function Harness() {
 
 let root: Root | null = null
 let host: HTMLDivElement | null = null
+let qc: QueryClient
 
 function mountHarness() {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   host = document.createElement('div')
   document.body.appendChild(host)
   root = createRoot(host)
-  act(() => root!.render(<Harness />))
+  act(() => root!.render(<QueryClientProvider client={qc}><Harness /></QueryClientProvider>))
 }
 
 beforeEach(() => {
@@ -122,5 +127,43 @@ describe('useDashboardLayout', () => {
     await act(async () => { await Promise.resolve() })
     expect(saveMock).toHaveBeenCalledTimes(1)
     expect(latest!.items).toEqual(CUSTOM)
+  })
+
+  it('flushes a pending debounce immediately on unmount', () => {
+    prefsData = { dashboard_layout: null }
+    mountHarness()
+    act(() => latest!.setItems(CUSTOM))
+    act(() => vi.advanceTimersByTime(100))
+    act(() => root!.unmount())
+    root = null
+
+    expect(saveMock).toHaveBeenCalledTimes(1)
+    expect((saveMock.mock.calls[0][0] as { items: DashboardItem[] }).items).toHaveLength(2)
+  })
+
+  it('does not repeat the PUT after a successful save', async () => {
+    prefsData = { dashboard_layout: null }
+    mountHarness()
+    act(() => latest!.setItems(CUSTOM))
+    act(() => vi.advanceTimersByTime(1000))
+    await act(async () => { await Promise.resolve() })
+    expect(saveMock).toHaveBeenCalledTimes(1)
+
+    act(() => root!.unmount())
+    root = null
+    expect(saveMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('writes the saved layout back into the preferences cache', async () => {
+    const saved = { v: 1, items: [{ i: 'indices', t: 'indices', x: 0, y: 0, w: 12, h: 2 }] }
+    saveMock.mockResolvedValueOnce({ dashboard_layout: saved })
+    prefsData = { dashboard_layout: null }
+    mountHarness()
+    qc.setQueryData(QK.preferences, { dashboard_layout: null })
+    act(() => latest!.setItems(CUSTOM))
+    act(() => vi.advanceTimersByTime(1000))
+    await act(async () => { await Promise.resolve() })
+
+    expect((qc.getQueryData(QK.preferences) as { dashboard_layout: unknown }).dashboard_layout).toEqual(saved)
   })
 })

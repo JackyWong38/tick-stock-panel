@@ -1,3 +1,4 @@
+import { useEffect } from 'react'
 import { ClipboardCheck, Heart, Shield, Target } from 'lucide-react'
 import { Callout, ChecklistSection, DataTable, Field, RuleCard, SectionCard, Tag } from './components'
 import {
@@ -30,6 +31,13 @@ const BEHAVIOR_LIMITATIONS = [
   '不能消除风险：所有策略都只是提高存活与坚持的概率，不保证收益。',
 ]
 
+/** 问题文本 → 稳定持久化键: 调整题目顺序不会把旧答案映射到新问题。 */
+function stableQuestionKey(text: string): string {
+  let hash = 0
+  for (let i = 0; i < text.length; i += 1) hash = (Math.imul(31, hash) + text.charCodeAt(i)) | 0
+  return `q-${(hash >>> 0).toString(36)}`
+}
+
 function QuestionNotes({
   questions,
   storageKey,
@@ -38,20 +46,40 @@ function QuestionNotes({
   storageKey: string
 }) {
   const [notes, setNotes] = usePersistedState<Record<string, string>>(storageKey, {})
+  // 挂载时把旧版本按数组下标存的答案一次性迁到文本键; 题目顺序变化时
+  // 不再把旧答案映射到新问题 (迁移只在键不存在时发生)。
+  useEffect(() => {
+    setNotes(prev => {
+      let next: Record<string, string> | null = null
+      questions.forEach((question, index) => {
+        const key = stableQuestionKey(question)
+        const legacy = prev[index]
+        if (!(key in prev) && typeof legacy === 'string') {
+          if (!next) next = { ...prev }
+          next[key] = legacy
+          delete next[index]
+        }
+      })
+      return next ?? prev
+    })
+  }, [questions, setNotes])
   return (
     <div className="space-y-3">
-      {questions.map((question, index) => (
-        <label key={question} className="block text-xs text-secondary">
-          <span className="font-medium text-foreground">{index + 1}. {question}</span>
-          <textarea
-            rows={2}
-            value={notes[index] ?? ''}
-            onChange={event => setNotes(prev => ({ ...prev, [index]: event.target.value }))}
-            placeholder="写下你的答案（仅保存在本机浏览器）"
-            className="mt-1.5 w-full resize-y rounded-btn border border-border bg-base px-2.5 py-2 text-xs leading-relaxed text-foreground outline-none transition-colors placeholder:text-muted/70 focus:border-accent"
-          />
-        </label>
-      ))}
+      {questions.map((question, index) => {
+        const key = stableQuestionKey(question)
+        return (
+          <label key={question} className="block text-xs text-secondary">
+            <span className="font-medium text-foreground">{index + 1}. {question}</span>
+            <textarea
+              rows={2}
+              value={notes[key] ?? ''}
+              onChange={event => setNotes(prev => ({ ...prev, [key]: event.target.value }))}
+              placeholder="写下你的答案（仅保存在本机浏览器）"
+              className="mt-1.5 w-full resize-y rounded-btn border border-border bg-base px-2.5 py-2 text-xs leading-relaxed text-foreground outline-none transition-colors placeholder:text-muted/70 focus:border-accent"
+            />
+          </label>
+        )
+      })}
     </div>
   )
 }

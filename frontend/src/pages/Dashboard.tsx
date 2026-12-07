@@ -83,7 +83,10 @@ export function Dashboard() {
     queryFn: () => api.overviewMarket(selectedDate),
     staleTime: 5_000,
     refetchInterval: selectedDate ? false : 30_000,
-    placeholderData: (prev) => prev,
+    // 仅同一天复用上一份数据: 切日期时不显示旧日数据, 请求失败也不会被
+    // 上一日的数据遮住错误 (不同 key 的 placeholder 一律丢弃)。
+    placeholderData: (prev: any, prevQuery: any) =>
+      prevQuery?.queryKey?.[1] === QK.overviewMarket(selectedDate)[1] ? prev : undefined,
   })
   const data = overview.data
   const caps = useCapabilities()

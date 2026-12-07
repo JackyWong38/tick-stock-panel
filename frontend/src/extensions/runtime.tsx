@@ -134,6 +134,30 @@ function createMountComponent(mount: PagePackRoute['mount']): ComponentType {
   return RuntimePackPage
 }
 
+// 函数 props 的稳定身份: 同一回调引用签名不变; 新闭包才会触发 update/重挂。
+const slotFunctionIds = new WeakMap<object, number>()
+let slotFunctionSeq = 0
+
+function slotPropsKey(props: Record<string, unknown>): string {
+  try {
+    return JSON.stringify(props, (_key, value) => {
+      if (typeof value === 'function') {
+        let id = slotFunctionIds.get(value as object)
+        if (id === undefined) {
+          id = ++slotFunctionSeq
+          slotFunctionIds.set(value as object, id)
+        }
+        return `fn:${id}`
+      }
+      if (typeof value === 'bigint') return `bigint:${value.toString()}`
+      return value
+    })
+  } catch {
+    // 循环引用等无法序列化: 退回只挂载一次, 不让渲染抛错
+    return ''
+  }
+}
+
 function cleanupSlotHandle(handle: PagePackSlotHandle): void {
   if (typeof handle === 'function') {
     handle()
@@ -165,22 +189,26 @@ function createSlotMountComponent(mount: PagePackSlot['mount']): ComponentType<R
       }
     }, [])
 
+    // 依赖按内容签名而非 props 引用: 宿主每次渲染都会新建对象, 引用依赖会让
+    // 没有 update 句柄的插件每个 tick 都卸载重建 (图表闪烁/丢交互状态)。
+    const propsKey = slotPropsKey(props)
     useEffect(() => {
       if (skipInitialUpdateRef.current) {
         skipInitialUpdateRef.current = false
         return
       }
-      const current = handleRef.current
-      if (current && typeof current === 'object' && typeof current.update === 'function') {
-        current.update(props)
+      const currentHandle = handleRef.current
+      const currentProps = latestPropsRef.current
+      if (currentHandle && typeof currentHandle === 'object' && typeof currentHandle.update === 'function') {
+        currentHandle.update(currentProps)
         return
       }
       const el = ref.current
       const bridge = (window as unknown as { __TSP_EXT__?: PagePackCtx }).__TSP_EXT__
       if (!el || !bridge) return
-      cleanupSlotHandle(current)
-      handleRef.current = mount(el, bridge, props)
-    }, [props])
+      cleanupSlotHandle(currentHandle)
+      handleRef.current = mount(el, bridge, currentProps)
+    }, [propsKey])
 
     return <div ref={ref} />
   }
@@ -207,6 +235,13 @@ export function packToExtension(pack: unknown): FrontendExtension {
       throw new Error(`路由 ${r?.id} 的 path 必须是非根绝对路径`)
     }
     if (typeof r?.mount !== 'function') throw new Error(`路由 ${r.id} 缺少 mount(el, ctx) 函数`)
+  }
+  for (const n of navigation) {
+    // label 直接渲染进侧栏; 对象/数字会让 React 抛 "Objects are not valid as a React child"
+    if (typeof n?.id !== 'string' || typeof n?.routeId !== 'string'
+      || typeof n?.label !== 'string' || !n.label.trim()) {
+      throw new Error('navigation 每项都需要字符串 id、routeId 与非空 label')
+    }
   }
   const resolvedSlots: FrontendSlotRegistration[] = []
   for (const s of slots) {

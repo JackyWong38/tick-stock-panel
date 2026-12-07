@@ -65,6 +65,9 @@ import { focusSymbols } from './quote-focus'
  *
  * 应在顶层 Layout 中调用一次。
  */
+/** SSE 中重拉代价大的前缀: 合并到 5s 节流器, 不再每个 tick 立即刷新。 */
+const THROTTLED_SSE_PREFIXES = new Set(['watchlist-enriched', 'overview-market', 'market-snapshot'])
+
 export function useQuoteStream(
   enabled: boolean,
   sseRefreshPages: Record<string, boolean> | undefined,
@@ -76,8 +79,10 @@ export function useQuoteStream(
   const retryRef = useRef<ReturnType<typeof setTimeout>>()
   const pagesRef = useRef(sseRefreshPages)
   pagesRef.current = sseRefreshPages
-  // watchlist-enriched 单独节流 5s: SSE 每秒到达, 该前缀整表重拉代价最大
+  // 重前缀单独节流 5s: SSE 每秒到达, 自选整表/总览聚合/板块快照重拉代价大,
+  // 且后端总览本身有 5s TTL — 每 tick 立即重取只会打满请求而去重命中缓存。
   const enrichedThrottlerRef = useRef(createEnrichedThrottler())
+  const pendingThrottledRef = useRef(new Set<string>())
   const strategyThrottlerRef = useRef(createEnrichedThrottler(6000))
 
   const handleAlerts = useCallback((alerts: StrategyAlertEvent[]) => {
@@ -129,10 +134,11 @@ export function useQuoteStream(
       })
     }
 
-    // 分组 invalidation: watchlist-enriched 走 5s 节流 (整表 N 行×64 字段重拉,
-    // 大自选时每秒一拍代价最大), 其余前缀立即。节流 leading 立即 + trailing 兜底。
+    // 分组 invalidation: 重前缀走 5s 节流 (自选整表 N 行×64 字段、总览聚合、
+    // 板块全市场快照), 其余前缀立即。节流 leading 立即 + trailing 兜底;
+    // 多轮到达的前缀累积到同一个 trailing, 不会互相覆盖。
     const invalidatePrefixes = (prefixes: readonly string[]) => {
-      const immediate = prefixes.filter(p => p !== 'watchlist-enriched')
+      const immediate = prefixes.filter(p => !THROTTLED_SSE_PREFIXES.has(p))
       if (immediate.length) {
         qc.invalidateQueries({
           refetchType: refetchType(),
@@ -140,12 +146,17 @@ export function useQuoteStream(
             immediate.some(prefix => String(query.queryKey[0]).startsWith(prefix)),
         })
       }
-      if (prefixes.includes('watchlist-enriched')) {
+      const throttled = prefixes.filter(p => THROTTLED_SSE_PREFIXES.has(p))
+      if (throttled.length) {
+        for (const prefix of throttled) pendingThrottledRef.current.add(prefix)
         enrichedThrottlerRef.current.fire(() => {
+          const pending = [...pendingThrottledRef.current]
+          pendingThrottledRef.current.clear()
+          if (!pending.length) return
           qc.invalidateQueries({
             refetchType: refetchType(),
             predicate: query =>
-              String(query.queryKey[0]).startsWith('watchlist-enriched'),
+              pending.some(prefix => String(query.queryKey[0]).startsWith(prefix)),
           })
         })
       }
@@ -300,6 +311,7 @@ export function useQuoteStream(
     return () => {
       clearTimeout(retryRef.current)
       enrichedThrottlerRef.current.cancel()
+      pendingThrottledRef.current.clear()
       strategyThrottlerRef.current.cancel()
       document.removeEventListener('visibilitychange', onVisibility)
       if (esRef.current) {

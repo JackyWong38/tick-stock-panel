@@ -37,6 +37,7 @@ MAX_ARCHIVE_BYTES = 128 * 1024 * 1024   # 上传压缩包上限
 MAX_ENTRIES = 2_000                     # 条目数上限
 MAX_FILE_BYTES = 10 * 1024 * 1024       # 单文件解压上限
 MAX_TOTAL_BYTES = 64 * 1024 * 1024      # 全包解压总量上限
+MAX_MANIFEST_BYTES = 1 * 1024 * 1024    # manifest.json 解压上限 (正常只有几 KB)
 
 # 导出默认脱敏的偏好键 — webhook URL 本身含 token, 与 secret 同级处理。
 SENSITIVE_PREFERENCE_KEYS = (
@@ -442,9 +443,23 @@ def _parse_archive(data: bytes) -> _ParsedArchive:
         if len(infos) > MAX_ENTRIES:
             raise ConfigBackupError(f"备份条目数超过上限 ({len(infos)} > {MAX_ENTRIES})")
         try:
-            manifest = json.loads(zf.read("manifest.json"))
+            manifest_info = zf.getinfo("manifest.json")
         except KeyError as e:
             raise ConfigBackupError("备份缺少 manifest.json") from e
+        # 解压前先按 central directory 拒绝, 读取时再按实际字节截断 ——
+        # 两者都可能被压缩炸弹伪造 (声明小尺寸, 实际解压巨大), 必须都校验。
+        if manifest_info.file_size > MAX_MANIFEST_BYTES:
+            raise ConfigBackupError(
+                f"manifest.json 超过 {MAX_MANIFEST_BYTES // 1024}KB 上限"
+            )
+        try:
+            with zf.open("manifest.json") as stream:
+                raw_manifest = stream.read(MAX_MANIFEST_BYTES + 1)
+            if len(raw_manifest) > MAX_MANIFEST_BYTES:
+                raise ConfigBackupError(
+                    f"manifest.json 实际解压超过 {MAX_MANIFEST_BYTES // 1024}KB 上限"
+                )
+            manifest = json.loads(raw_manifest)
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             raise ConfigBackupError(f"manifest.json 解析失败: {e}") from e
         if not isinstance(manifest, dict) or manifest.get("format") != BACKUP_FORMAT:
@@ -500,6 +515,10 @@ def inspect_archive(data: bytes) -> dict[str, Any]:
         # 偏好/密钥是 merge 语义, 不存在冲突概念。
         if entry.category not in ("preferences", "secrets") and entry.target.exists():
             c["conflicts"] += 1
+    warnings: list[str] = []
+    if any(e.category == "ext_pages" and e.name.lower().endswith(".js") for e in parsed.entries):
+        # 编译产物无法 AST 校验, 导入后会在面板同源执行 — 预览阶段必须显式提示。
+        warnings.append("备份包含可执行前端扩展代码 (.js), 导入并在面板启用后拥有与本面板相同的权限, 请确认来源可信")
     return {
         "created_at": parsed.manifest.get("created_at", ""),
         "app_version": str(parsed.manifest.get("app_version", "")),
@@ -509,6 +528,7 @@ def inspect_archive(data: bytes) -> dict[str, Any]:
         "total_files": len(parsed.entries),
         "conflict_files": sum(c["conflicts"] for c in cats.values()),
         "out_of_scope_files": len(parsed.out_of_scope),
+        "warnings": warnings,
     }
 
 

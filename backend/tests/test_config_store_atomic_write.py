@@ -226,6 +226,18 @@ def test_a_normal_save_still_writes_what_it_was_given(data_dir: Path) -> None:
     assert written == {"theme": "dark", "kline_compress": True}
 
 
+def test_atomic_write_text_preserves_crlf_payload(tmp_path: Path) -> None:
+    """备份恢复/资源导入的文本可能已含 CRLF, Windows 不能再翻译成 CRCRLF。"""
+    from app.services.fs_utils import atomic_write_text
+
+    target = tmp_path / "payload.py"
+    atomic_write_text(target, "a\r\nb", durable=False)
+    assert target.read_bytes() == b"a\r\nb"
+
+    atomic_write_text(target, "c\r\nd", durable=True)
+    assert target.read_bytes() == b"c\r\nd"
+
+
 def test_no_tmp_file_is_left_behind(data_dir: Path) -> None:
     preferences.save({"theme": "dark"})
     secrets_store.save({"a": "1"})

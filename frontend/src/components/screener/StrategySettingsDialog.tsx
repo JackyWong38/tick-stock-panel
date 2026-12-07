@@ -407,14 +407,19 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
   // 加载策略详情
   useEffect(() => {
     if (!strategyId) return
+    // 快速切换策略时, 上一个请求可能晚于新请求返回; 不丢弃会把 A 的配置
+    // 载入成 B 的编辑态, 保存后直接写坏 B。
+    let cancelled = false
     setEditingChildId(null)
+    setDetail(null)
     setLoading(true)
     api.strategyGet(strategyId)
       .then(d => {
-        loadIntoState(d)
+        if (!cancelled) loadIntoState(d)
       })
-      .catch(() => setDetail(null))
-      .finally(() => setLoading(false))
+      .catch(() => { if (!cancelled) setDetail(null) })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
   }, [strategyId, loadIntoState])
 
   // ===== 未保存改动检测 (分区维度) =====

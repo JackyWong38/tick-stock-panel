@@ -53,6 +53,21 @@ export function signalCls(type: SignalType): string {
 export const UNSORTABLE_KEYS = new Set(['signals', 'candle', 'intraday', 'strategies'])
 
 /**
+ * 展示为百分比、但行数据是小数 (0.0123 = 1.23%) 的内置列。
+ * 筛选输入框按展示单位填写 (用户看到 +1.23% 会输入 1.23), 比较前需 /100;
+ * 换手率是唯一的例外 —— turnover_rate 本身已是百分数。
+ */
+export const PERCENT_FILTER_KEYS = new Set([
+  'pct', 'amplitude', 'annual_vol', 'pct_since_added',
+  'momentum_5d', 'momentum_10d', 'momentum_20d', 'momentum_30d', 'momentum_60d',
+])
+
+/** 筛选输入值 → 行数据单位的缩放系数 (百分比列 0.01, 其余 1)。 */
+export function filterInputScale(col: ColumnConfig): number {
+  return col.source.type === 'builtin' && PERCENT_FILTER_KEYS.has(col.source.key) ? 0.01 : 1
+}
+
+/**
  * 取一列在某行上的排序标量值。builtin 列按 key 映射到行字段；ext 列走
  * `${configId}__${fieldName}`；不可排序列返回 null。
  */

@@ -55,6 +55,30 @@ function sinceBySymbol(data: MinuteBatchData, symbols: string[]): (sym: string) 
   return (sym: string) => lastOf.get(sym)
 }
 
+/** 分钟行的交易日 (YYYY-MM-DD); 无日期前缀 (测试简写/异常格式) 返回 null。 */
+function rowDay(row: MinuteKlineRow | undefined): string | null {
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(String(row?.datetime ?? ''))
+  return match ? match[1] : null
+}
+
+/**
+ * 丢弃旧版本已经合并出的跨日脏序列 (首尾日期不一致)。不能直接按「最后一根
+ * 是不是今天」清缓存: 周末/节假日/开盘前后端会回退到最近交易日, 按客户端
+ * 当天判断会导致每轮都丢弃并按 since 全量重取。
+ */
+export function dropContaminatedSeries(data: MinuteBatchData): MinuteBatchData {
+  let out: MinuteBatchData | null = null
+  for (const [sym, rows] of Object.entries(data)) {
+    const first = rowDay(rows[0])
+    const last = rowDay(rows[rows.length - 1])
+    if (first !== null && last !== null && first !== last) {
+      if (!out) out = { ...data }
+      delete out[sym]
+    }
+  }
+  return out ?? data
+}
+
 export function mergeMinuteRows(base: MinuteKlineRow[], patch: MinuteKlineRow[]): MinuteKlineRow[] {
   const byTs = new Map(base.map(row => [row.datetime, row]))
   for (const row of patch) byTs.set(row.datetime, row)
@@ -64,7 +88,16 @@ export function mergeMinuteRows(base: MinuteKlineRow[], patch: MinuteKlineRow[])
 export function mergeInto(base: MinuteBatchData, patch: MinuteBatchData): MinuteBatchData {
   const merged: MinuteBatchData = { ...base }
   for (const [sym, rows] of Object.entries(patch)) {
-    merged[sym] = mergeMinuteRows(merged[sym] ?? [], rows)
+    const baseRows = merged[sym] ?? []
+    const baseDay = rowDay(baseRows[baseRows.length - 1])
+    const patchDay = rowDay(rows[rows.length - 1])
+    if (baseDay && patchDay && patchDay > baseDay) {
+      // 新交易日: 丢弃旧序列; 只保留 patch 里属于新交易日的那部分
+      // (since 指向昨天最后一根时, 响应可能同时带回昨天 15:00 的边界行)。
+      merged[sym] = mergeMinuteRows([], rows.filter(row => rowDay(row) === patchDay))
+    } else {
+      merged[sym] = mergeMinuteRows(baseRows, rows)
+    }
   }
   return merged
 }
@@ -116,7 +149,9 @@ export async function fetchMinuteBatchIncremental(
 ): Promise<{ data: MinuteBatchData }> {
   const cacheKey = QK.minuteBatch()
   const prev = qc.getQueryData<{ data: MinuteBatchData }>(cacheKey)?.data
-  let data: MinuteBatchData = prev ?? {}
+  // 旧版本已合并出的跨日脏序列先整段丢弃; 正常隔夜序列仍可作 since 基数,
+  // 由 mergeInto 在响应出现新交易日时替换 (周末/节假日不会反复全量重取)。
+  let data: MinuteBatchData = prev ? dropContaminatedSeries(prev) : {}
   const sinceOf = sinceBySymbol(data, symbols)
   for (const part of chunk(symbols, getMinuteBatchChunkSize())) {
     // 按 since 分组: 端点单请求只收一个 since, 而块的 symbols 可能混合

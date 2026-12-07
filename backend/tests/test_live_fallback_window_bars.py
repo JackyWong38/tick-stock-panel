@@ -99,3 +99,13 @@ def test_fallback_window_counts_trading_days(tmp_path, monkeypatch, asset_type):
     for column in WINDOW_COLUMNS:
         assert full[column].null_count() == 0
         assert live[column].to_list() == pytest.approx(full[column].to_list(), rel=1e-12), column
+
+
+def test_nonstock_flush_is_throttled_to_3s():
+    """ETF/指数全量回退不能每个 tick 都跑: 3s 内只允许一次, 股票不受限。"""
+    service = QuoteService()
+    assert service._nonstock_flush_allowed("etf") is True
+    assert service._nonstock_flush_allowed("etf") is False
+    assert service._nonstock_flush_allowed("index") is True
+    # 股票走增量路径, 不经过该闸门 (方法只按传入资产记账)
+    assert service._nonstock_flush_allowed("stock") is True

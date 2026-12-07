@@ -11,6 +11,8 @@ export type NavigationEntry = {
   id: string; to: string; label: string; icon: (props: BrandIconProps) => ReactNode
   type: 'builtin' | 'analysis' | 'extension'
   visible: boolean; arch?: 'core' | 'ext'; badge?: string; extensionId?: string
+  /** 源码扩展的加载模块路径 (如 ../custom/demo/extension.ts); 运行时页为 runtime:<id> */
+  extensionSource?: string
 }
 
 export const CORE_NAVIGATION: NavigationEntry[] = [
@@ -37,7 +39,7 @@ export function getNavigationEntries(menus: readonly AnalysisMenu[] = []): Navig
     ...getFrontendExtensionNavigation().map(item => ({
       id: item.route.path, to: item.route.path, label: item.label, icon: item.icon,
       type: 'extension' as const, visible: true, arch: 'ext' as const,
-      badge: item.badge, extensionId: item.extensionId,
+      badge: item.badge, extensionId: item.extensionId, extensionSource: item.source,
     })),
   ]
   return [...new Map(entries.map(x => [x.id, x])).values()]

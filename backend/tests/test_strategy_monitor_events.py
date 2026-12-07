@@ -469,3 +469,33 @@ def test_system_notifications_delivered_off_calling_thread(monkeypatch):
     assert thread_name != threading.current_thread().name
     assert title == "TickFlow · 价格"
     assert "000001.SZ" in body
+
+
+def test_display_limit_does_not_truncate_monitor_candidates():
+    """显示上限只截断 /cached 回显; 监控候选池必须看到全部命中 (含第 3 只)。"""
+    day = date(2026, 7, 24)
+    captured: dict = {}
+
+    class _CapturingEngine(_SequenceStrategyEngine):
+        def run(self, strategy_id, context, **kwargs):
+            captured.update(kwargs)
+            return super().run(strategy_id, context, **kwargs)
+
+    engine = MonitorRuleEngine()
+    fake = _CapturingEngine([
+        _result(day, pool=("A", "B")),
+        _result(day, pool=("A", "B", "C"), buys=("C",)),
+    ])
+    fake.strategy.meta = {"id": "demo", "name": "示例策略", "limit": 2}
+    engine.set_strategy_engine(fake)
+    engine.set_rules([_rule("buy_signal", "pool_entry")])
+
+    with patch("app.strategy.monitor.time.time", side_effect=[100, 101]):
+        assert engine.evaluate(_quotes()) == []   # 首轮建立基线
+        events = engine.evaluate(_quotes())
+
+    assert captured["overrides"]["display_limit"] == 0
+    assert ("buy_signal", "C") in {(e["type"], e["symbol"]) for e in events}
+    cached = engine.latest_strategy_results()["demo"]
+    assert cached["total"] == 3
+    assert [row["symbol"] for row in cached["rows"]] == ["A", "B"]  # 显示仍按 limit=2

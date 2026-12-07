@@ -382,6 +382,8 @@ class KlineRepository:
         # 推到 daemon 线程异步完成。预热期间 get_enriched_latest / get_live_agg
         # 返回空表 (上层优雅降级), 不触发同步重算 (否则会抵消异步化收益)。
         self._enriched_warming: bool = False
+        self._enriched_refreshing: bool = False
+        self._enriched_warmup_attempt_at: float = 0.0
         self._warmup_thread: threading.Thread | None = None
         self._warmup_lock = threading.Lock()
         # 预热完成后的回调 (lifespan 注入, 用于设置 app.state.indicators_ready)
@@ -595,16 +597,21 @@ class KlineRepository:
         """
         from app.services.heavy_job_limiter import shared_heavy_job_limiter
 
-        with shared_heavy_job_limiter.slot("exclusive"):
-            try:
-                self._refresh_enriched_impl()
-            except EnrichedGenerationUnavailableError as e:
-                logger.warning("enriched 历史缓存因数据换代被丢弃 (可重试): %s", e)
-                return True
-            except Exception as e:  # noqa: BLE001
-                logger.warning("enriched 缓存刷新失败: %s", e)
-                return False
-        return False
+        # 刷新期间行情路径必须跳过 (缓存可能只写了一半), 也不能再起一个 warmup。
+        self._enriched_refreshing = True
+        try:
+            with shared_heavy_job_limiter.slot("exclusive"):
+                try:
+                    self._refresh_enriched_impl()
+                except EnrichedGenerationUnavailableError as e:
+                    logger.warning("enriched 历史缓存因数据换代被丢弃 (可重试): %s", e)
+                    return True
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("enriched 缓存刷新失败: %s", e)
+                    return False
+            return False
+        finally:
+            self._enriched_refreshing = False
 
     def _warmup_enriched(self) -> None:
         """仅后台预热线程调用: 世代漂移导致丢弃时以新世代有界重建。
@@ -1450,6 +1457,34 @@ class KlineRepository:
         # 历史缓存与最新日缓存同批写入/清空, end 通常即 _enriched_cache_date;
         # 仅当首次刷新在写 latest 之前中断时缺失, 回退取日期列最大值
         return start, self._enriched_cache_date or cache["date"].max()
+
+    def ensure_enriched_async(self) -> bool:
+        """实时行情路径专用: 冷缓存不在这里同步全量计算。
+
+        保存自定义信号/应用资源包/清数据后只调用了 clear_cache(), 下一次行情
+        轮询会经 get_live_agg()/get_enriched_previous() 在行情线程、持有
+        _fetch_lock 时触发 ~百万行全量刷新, 期间实时行情/监控/模拟盘/SSE 全停。
+        冷缓存时改为后台预热并返回 False, 调用方本轮跳过实时 enriched 即可。
+        """
+        # get_live_agg() 依赖独立的 _live_agg_cache; 三份缓存都就绪才算可用,
+        # 否则 get_live_agg 仍会在行情线程同步触发 _refresh_enriched。
+        if (
+            self._enriched_cache is not None
+            and self._enriched_history_cache is not None
+            and self._live_agg_cache is not None
+        ):
+            return True
+        if self._enriched_refreshing or self._enriched_warming:
+            return False
+        now = time.monotonic()
+        # 无数据/预热失败时不要每个 tick 都新建线程, 30s 后再试。
+        if now - self._enriched_warmup_attempt_at < 30.0:
+            return False
+        self._enriched_warmup_attempt_at = now
+        if not self._enriched_warming:
+            logger.info("enriched 缓存冷 (行情路径), 转后台预热")
+            self._start_enriched_warmup()
+        return False
 
     def get_live_agg(self) -> pl.DataFrame:
         """返回盘中实时指标预计算聚合表。如无缓存则懒加载。

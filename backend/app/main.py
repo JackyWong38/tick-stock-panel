@@ -5,6 +5,7 @@ import logging
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -611,6 +612,11 @@ _CORS_ALLOW_ORIGINS = tuple(
     for origin in settings.cors_allow_origins.split(",")
     if origin.strip() and origin.strip() != "*"
 )
+# Host 白名单: 显式配置 + CORS 外部前端的域名 (能跨域访问面板的前端本身是可信来源)。
+_TRUSTED_HOSTS = tuple(dict.fromkeys(
+    [h.strip() for h in settings.trusted_hosts.split(",") if h.strip()]
+    + [urlsplit(origin).hostname or "" for origin in _CORS_ALLOW_ORIGINS]
+))
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
@@ -671,6 +677,11 @@ async def auth_middleware(request: Request, call_next):
     # CORS 预检不带凭据, 直接放行 (CORSMiddleware 在外层应答)
     if request.method == "OPTIONS":
         return await call_next(request)
+    # DNS rebinding: 攻击者域名解析到本机时, 浏览器发出的 Origin 与 Host 都是
+    # 攻击者域名, 「Origin==Host」的同源比较会通过。Host 只接受本机/内网地址、
+    # 单标签主机名或显式白名单 (TRUSTED_HOSTS / CORS_ALLOW_ORIGINS)。
+    if not auth_api.host_header_allowed(request.headers.get("host", ""), _TRUSTED_HOSTS):
+        return JSONResponse(status_code=403, content={"detail": "Host 不在信任范围, 拒绝访问"})
     # 防跨站写请求 (CSRF / 恶意网页直打本机面板): 非 Bearer 写操作拒绝跨站 Origin / Sec-Fetch-Site
     authz = request.headers.get("authorization", "")
     if (

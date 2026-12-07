@@ -1248,6 +1248,10 @@ class MonitorRuleEngine:
                 overrides = _strategy_config.load_override(self._data_dir, sid)
             except Exception:
                 pass
+        # 显示上限只截断前端列表, 不能把监控/跟单的候选池也截掉, 否则显示前
+        # N 只之外的买卖点永远不会触发。0 = 不限制 (与 paper snapshot 同口径);
+        # 写回 /cached 回显时再按原上限截断。
+        run_overrides = {**overrides, "display_limit": 0}
 
         # 声明 filter_history 的策略 (如反包) 需要多日历史窗口才能判定形态。
         # 旧实现因"实时监控不支持 history loader"直接跳过 → 反包等策略盘中永不触发。
@@ -1342,7 +1346,7 @@ class MonitorRuleEngine:
                 pool=(df["symbol"].cast(pl.Utf8).to_list()
                       if getattr(s, "execution_backend", "polars_expr") == "matrix_native"
                       else None),
-                overrides=overrides,
+                overrides=run_overrides,
                 params=dict(overrides.get("params") or {}),
             )
         except Exception as e:
@@ -1356,13 +1360,22 @@ class MonitorRuleEngine:
         # 避免并发读到半填充状态。
         if at == "stock":
             try:
+                # 结果池/事件已用全量候选; 页面回显仍按原显示上限截断。
+                strategy_meta = getattr(s, "meta", None) or {}
+                display_limit = (
+                    overrides.get("display_limit") if "display_limit" in overrides
+                    else strategy_meta.get("limit", 100)
+                )
+                display_rows = result.rows
+                if display_limit not in (None, 0):
+                    display_rows = display_rows[:max(0, int(display_limit))]
                 self._building_strategy_results[sid] = {
                     "total": result.total,
                     "as_of": str(cn_today()),
                     "rows": [
                         {k: (None if isinstance(v, float) and not math.isfinite(v) else v)
                          for k, v in row.items()}
-                        for row in result.rows
+                        for row in display_rows
                     ],
                 }
                 self._latest_strategy_result_ids.add(sid)
@@ -1682,9 +1695,18 @@ class MonitorRuleEngine:
             cmp_expr = pl.col("_sealed_vol")
             unit = "手"
 
-        # 命中: 封单 > 0 (有数据) 且 比较值 <= 阈值
+        # _sealed_vol 合并了涨停买一量与跌停卖一量; 必须按规则的 direction 只取
+        # 同方向标的, 否则跌停股的封单变化会被当成炸板 (或反之) 误报。
+        direction_col = "signal_limit_up" if direction == "up" else "signal_limit_down"
+        if direction_col not in scoped.columns:
+            logger.debug(
+                "ladder 规则 %s 缺少 %s, 跳过 (无法区分封单方向)", rule.get("id"), direction_col,
+            )
+            return []
+        # 命中: 同方向涨跌停 + 封单 > 0 (有数据) 且 比较值 <= 阈值
         hit = scoped.filter(
-            pl.col("_sealed_vol").is_not_null()
+            pl.col(direction_col).fill_null(False)
+            & pl.col("_sealed_vol").is_not_null()
             & (pl.col("_sealed_vol") > 0)
             & (cmp_expr <= threshold)
         )

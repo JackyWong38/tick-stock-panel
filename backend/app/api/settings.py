@@ -449,6 +449,17 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
     if updates and (secrets_store.load().get("ai_profile_active") or updates.get("ai_api_key") == ""):
         _profile_response(ai_profiles.patch_active, updates)
     elif updates:
+        old = secrets_store.load()
+        new_base = updates.get("ai_base_url")
+        # 只改 API 主机而不重新填 Key 时, 旧 Key 会被发送到新端点 (可能是第三方
+        # 代理)。与 ai_profiles.patch_active 同口径: 要求显式提供新 Key。
+        if (
+            new_base is not None
+            and "ai_api_key" not in updates
+            and old.get("ai_api_key")
+            and ai_profiles._origin(str(new_base)) != ai_profiles._origin(str(old.get("ai_base_url") or ""))
+        ):
+            raise HTTPException(status_code=400, detail="更换 API 主机时请填写该服务商的 API Key")
         secrets_store.save(updates)
 
     provider = current_ai_provider()
@@ -2518,11 +2529,11 @@ async def sound_packs_upload(request: Request, file: UploadFile = File(...)) -> 
     stem = re.sub(r"[^\w\-.()\u4e00-\u9fff]", "_", Path(raw).stem).strip("._")[:40] or "pack"
     name = f"{stem}{suffix}"
 
-    data = await file.read()
+    data = await file.read(_SOUND_PACK_MAX_BYTES + 1)
     if len(data) > _SOUND_PACK_MAX_BYTES:
         raise HTTPException(
             status_code=400,
-            detail=f"文件超过 {_SOUND_PACK_MAX_BYTES // 1024 // 1024}MB 上限 (当前 {len(data) / 1024 / 1024:.1f}MB)",
+            detail=f"文件超过 {_SOUND_PACK_MAX_BYTES // 1024 // 1024}MB 上限",
         )
     if not data:
         raise HTTPException(status_code=400, detail="空文件")

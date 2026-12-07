@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import stat
 import zipfile
 from pathlib import Path
@@ -205,7 +206,7 @@ def test_identical_definitions_reuse_and_different_content_requires_explicit_rep
     assert not (dest / "strategies/custom/custom_a.py").exists()
     result = apply(blob, preview, overwrite=["factor:uf_shared"])
     assert result["reused"] == 1
-    assert json.loads((dest / "user_data/custom_factors/uf_shared.json").read_text())["formula"] == "close"
+    assert json.loads((dest / "user_data/custom_factors/uf_shared.json").read_text(encoding="utf-8"))["formula"] == "close"
     assert registry.get_factor("uf_shared").formula_text == "close"
 
 
@@ -235,7 +236,7 @@ def test_write_failure_rolls_back_the_entire_selected_batch(env, tmp_path, monke
     monkeypatch.setattr(resource_bundle.config_backup, "_write_payload", fail_signal)
     with pytest.raises(resource_bundle.ResourceBundleError, match="回滚"):
         apply(blob, preview, overwrite=["factor:uf_shared"])
-    assert json.loads((dest / "user_data/custom_factors/uf_shared.json").read_text()) == original
+    assert json.loads((dest / "user_data/custom_factors/uf_shared.json").read_text(encoding="utf-8")) == original
     assert not (dest / "strategies/custom/custom_a.py").exists()
     assert not (dest / "user_data/custom_signals/shared.json").exists()
 
@@ -316,7 +317,7 @@ def test_plain_zip_preserves_exported_paths_and_saved_settings(env, tmp_path, mo
     dest = fresh(tmp_path, monkeypatch)
     preview = inspect(blob)
     apply(blob, preview, selected=["strategy:custom_a"])
-    assert json.loads((dest / "user_data/strategy_overrides/custom_a.json").read_text()) == {"params": {"n": 5}}
+    assert json.loads((dest / "user_data/strategy_overrides/custom_a.json").read_text(encoding="utf-8")) == {"params": {"n": 5}}
     assert (dest / "strategies/custom/_helper.py").exists()
     assert not (dest / "strategies/custom/custom_b.py").exists()
 
@@ -330,7 +331,12 @@ def test_plain_zip_can_supply_dependencies_for_separately_uploaded_strategy(env,
     assert result["imported"] == 3
 
 
-@pytest.mark.parametrize("name", ["../策略.py", "/策略.py", "包/../策略.py", "包\\策略.py"])
+@pytest.mark.parametrize("name", [
+    "../策略.py", "/策略.py", "包/../策略.py",
+    # Windows 的 zipfile.writestr 会把反斜杠规范成 /, 这个输入在本平台无法
+    # 构造出真正的反斜杠条目; _safe_rel 的拒绝逻辑在 Linux/macOS CI 覆盖。
+    pytest.param("包\\策略.py", marks=pytest.mark.skipif(os.name == "nt", reason="zipfile 在 Windows 规范反斜杠")),
+])
 def test_plain_zip_rejects_unsafe_paths(env, name):
     with pytest.raises(resource_bundle.ResourceBundleError, match=r"路径|条目"):
         inspect(loose_zip({name: strategy("custom_a").encode()}))
@@ -393,7 +399,8 @@ def test_api_bulk_export_inspect_and_apply(env, tmp_path, monkeypatch, without_m
     app = FastAPI()
     app.include_router(definitions_api.router)
     app.state.strategy_engine = env[1]
-    client = TestClient(app)
+    # apply 走管理门禁: 未设密码时仅回环直连可用, 与真实本机访问同口径
+    client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 12345))
     catalog = client.get("/api/definitions/resources").json()["items"]
     assert {i["id"] for i in catalog} >= {"custom_a", "custom_b", "shared", "uf_shared"}
     response = client.post("/api/definitions/resources/export", json={"resources": ROOTS})
@@ -455,7 +462,7 @@ def test_disabled_signal_can_be_imported_without_enabling_it(env, tmp_path, monk
     uploads = [("factor.json", json.dumps(FACTOR).encode()), ("signal.json", json.dumps({**SIGNAL, "enabled": False}).encode())]
     preview = resource_bundle.inspect_resources(uploads)
     resource_bundle.apply_resources(uploads, selected=["signal:shared"], overwrite=[], revision=preview["revision"])
-    assert json.loads((settings.data_dir / "user_data/custom_signals/shared.json").read_text())["enabled"] is False
+    assert json.loads((settings.data_dir / "user_data/custom_signals/shared.json").read_text(encoding="utf-8"))["enabled"] is False
 
 
 @pytest.mark.parametrize("name", ["../escape.json", "/tmp/escape.json", "user_data/custom_factors/../escape.json", "user_data/preferences.json"])
@@ -587,7 +594,7 @@ def test_user_ai_drafts_can_be_exported_and_remain_drafts_after_import(env, tmp_
     preview = inspect(blob)
     result = apply(blob, preview)
     assert result["drafts"] == ["ai_draft"]
-    assert AIStrategyGenerator._extract_meta((dest / "strategies/ai/ai_draft.py").read_text())["research_only"] is True
+    assert AIStrategyGenerator._extract_meta((dest / "strategies/ai/ai_draft.py").read_text(encoding="utf-8"))["research_only"] is True
 
 
 def test_loose_ai_file_without_publish_state_defaults_to_draft(env, tmp_path, monkeypatch):
@@ -595,7 +602,7 @@ def test_loose_ai_file_without_publish_state_defaults_to_draft(env, tmp_path, mo
     uploads = [("ai_loose.py", strategy("ai_loose").encode()), ("factor.json", json.dumps(FACTOR).encode()), ("signal.json", json.dumps(SIGNAL).encode())]
     preview = resource_bundle.inspect_resources(uploads)
     resource_bundle.apply_resources(uploads, selected=["strategy:ai_loose"], overwrite=[], revision=preview["revision"])
-    assert AIStrategyGenerator._extract_meta((dest / "strategies/ai/ai_loose.py").read_text())["research_only"] is True
+    assert AIStrategyGenerator._extract_meta((dest / "strategies/ai/ai_loose.py").read_text(encoding="utf-8"))["research_only"] is True
 
 
 def test_inspect_never_executes_source_and_runtime_failure_rolls_back(env, tmp_path, monkeypatch):
@@ -654,7 +661,7 @@ def test_changed_manifest_invalidates_a_previously_inspected_upload(env, tmp_pat
 def test_apply_without_inspect_still_returns_400_for_malformed_files(env, filename, payload):
     app = FastAPI()
     app.include_router(definitions_api.router)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 12345))
     response = client.post("/api/definitions/resources/apply", files=[("files", (filename, payload))],
                            data={"selected": '["strategy:custom_a"]', "overwrite": "[]", "revision": "invalid"})
     assert response.status_code == 400

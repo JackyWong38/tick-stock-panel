@@ -561,6 +561,13 @@ def _basic_filter_dependencies(config: dict) -> set[str]:
     if not config or not config.get("enabled", True):
         return set()
     dependencies = {"symbol", "close"}
+    if (
+        any(config.get(key) is not None for key in ("price_min", "price_max"))
+        or any(config.get(key) is not None for key in ("market_cap_min", "market_cap_max"))
+        or any(config.get(key) is not None for key in ("float_cap_min", "float_cap_max"))
+    ):
+        # 价格/市值界按原始价比较 (与 matrix 基础筛选同口径); 复权 close 只作兜底。
+        dependencies.add("raw_close")
     if any(config.get(key) is not None for key in ("amount_min", "amount_max")):
         dependencies.add("amount")
     if any(config.get(key) is not None for key in ("turnover_min", "turnover_max")):

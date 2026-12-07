@@ -2635,6 +2635,8 @@ export interface ConfigBackupInspect {
   total_files: number
   conflict_files: number
   out_of_scope_files: number
+  /** 导入前必须显式确认的风险提示 (如包含同源可执行的前端扩展代码) */
+  warnings?: string[]
 }
 
 export interface ConfigBackupApplyCategory {
@@ -5178,7 +5180,7 @@ export const api = {
    * AI 大盘复盘 — 流式调用(NDJSON,与个股/财务分析同协议)。
    * meta 里带 as_of / emotion_score / emotion_label / summary,供前端先渲染信号灯。
    */
-  async *reviewStream(asOf?: string, focus?: string): AsyncGenerator<{
+  async *reviewStream(asOf?: string, focus?: string, signal?: AbortSignal): AsyncGenerator<{
     type: 'meta' | 'delta' | 'error' | 'done' | 'ping'
     as_of?: string
     emotion_score?: number
@@ -5191,6 +5193,8 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ as_of: asOf ?? null, focus: focus ?? '' }),
+      // 取消时中断 HTTP 连接, 让服务端停止生成 (仅停止消费会让后端继续跑完整流)
+      signal,
     })
     if (!res.ok) {
       let detail = ''

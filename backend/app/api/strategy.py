@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.auth import require_management
 from app.backtest.minute_trigger import MINUTE_EXIT_TRIGGER_SIGNALS
-from app.services import strategy_pool
+from app.services import config_backup, strategy_pool
 from app.services.ndjson_heartbeat import with_heartbeat
 from app.strategy import config as strategy_config
 from app.strategy.ai_generator import (
@@ -1075,6 +1075,17 @@ def get_strategy_source(strategy_id: str, request: Request):
 _BUNDLE_FILE = File(...)  # 模块级单例, 与 config_backup._UPLOAD_FILE 同模式
 
 
+async def _read_bundle_upload(file: UploadFile) -> bytes:
+    """策略包上传按上限截断读取, 超限不先整块进内存。"""
+    data = await file.read(config_backup.MAX_ARCHIVE_BYTES + 1)
+    if len(data) > config_backup.MAX_ARCHIVE_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"策略包超过 {config_backup.MAX_ARCHIVE_BYTES // 1024 // 1024}MB 上限",
+        )
+    return data
+
+
 def _bundle_service():
     from app.services import strategy_bundle
 
@@ -1106,7 +1117,7 @@ def export_strategy_bundle(strategy_id: str, request: Request):
 @router.post("/bundle/inspect")
 async def inspect_strategy_bundle(file: UploadFile = _BUNDLE_FILE):
     """导入预览: 条目清单 (create/conflict) + 缺失依赖预警, 不落盘。"""
-    data = await file.read()
+    data = await _read_bundle_upload(file)
     try:
         return await run_in_threadpool(_bundle_service().inspect_bundle, data)
     except _bundle_service().StrategyBundleError as e:
@@ -1118,7 +1129,7 @@ async def apply_strategy_bundle(
     request: Request, file: UploadFile = _BUNDLE_FILE, allow_overwrite: bool = Form(False)
 ):
     """导入策略包: 复用配置备份的校验/写盘/导入即冒烟/热重载管线。"""
-    data = await file.read()
+    data = await _read_bundle_upload(file)
     return await run_in_threadpool(_apply_strategy_bundle, request, data, allow_overwrite)
 
 

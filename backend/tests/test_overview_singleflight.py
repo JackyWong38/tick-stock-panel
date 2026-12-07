@@ -108,3 +108,16 @@ def test_slow_build_does_not_extend_existing_freshness_window(monkeypatch):
     assert overview.market_overview(None) == {"build": 1}
     now[0] = 105.0
     assert overview.market_overview(None) == {"build": 2}
+
+
+def test_quote_broadcast_keeps_overview_ttl_cache():
+    """行情 tick 只推进 SSE 版本, 不再无条件清空总览缓存。
+
+    每个 tick invalidate 会让 5s TTL 与 in-flight 去重完全失效, 分析页每次
+    SSE 都重算完整总览; 刷新后最多 5s 陈旧由 TTL 自行兜底。
+    """
+    from app.services.quote_service import QuoteService
+
+    generation = overview._cache_generation
+    QuoteService()._broadcast_quote_updated()
+    assert overview._cache_generation == generation

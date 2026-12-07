@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -46,6 +47,7 @@ def enriched_history_days(data_dir, asset_type: str = "stock", as_of: date | Non
 
 # ── 进程级历史数据缓存 (避免 run_all 每次重新扫描 parquet + 计算指标) ──
 _history_cache: dict[tuple[str, date, int], tuple[float, pl.DataFrame]] = {}
+_history_cache_lock = threading.Lock()
 _HISTORY_CACHE_TTL = 120.0  # 秒
 
 # load_prior_consecutive 最多回看多少个已存在的日分区 (缺列时继续往前找的上限)
@@ -100,12 +102,13 @@ class ScreenerService:
 
         清除数据后调用, 避免内存里的旧历史窗口残留导致策略/看板仍命中旧数据。
         """
-        if asset_type is None:
-            _history_cache.clear()
-        else:
-            for key in list(_history_cache):
-                if key[0] == asset_type:
-                    _history_cache.pop(key, None)
+        with _history_cache_lock:
+            if asset_type is None:
+                _history_cache.clear()
+            else:
+                for key in list(_history_cache):
+                    if key[0] == asset_type:
+                        _history_cache.pop(key, None)
 
     def _assert_integrity(self, end: date, *, enriched_only=False) -> None:
         from app.services.daily_health import assert_usable
@@ -301,13 +304,14 @@ class ScreenerService:
         # 优先级 2: 进程级 history_cache (之前的 TTL 缓存)
         cache_key = (self.asset_type, target_date, lookback_days)
         now = time.monotonic()
-        ttl_cached = _history_cache.get(cache_key)
-        if ttl_cached is not None:
-            ts, cached_df = ttl_cached
-            if now - ts < _HISTORY_CACHE_TTL:
-                logger.debug("history TTL cache hit: %s lookback=%d", target_date, lookback_days)
-                return cached_df
-            del _history_cache[cache_key]
+        with _history_cache_lock:
+            ttl_cached = _history_cache.get(cache_key)
+            if ttl_cached is not None:
+                ts, cached_df = ttl_cached
+                if now - ts < _HISTORY_CACHE_TTL:
+                    logger.debug("history TTL cache hit: %s lookback=%d", target_date, lookback_days)
+                    return cached_df
+                _history_cache.pop(cache_key, None)
 
         # 优先级 3: scan_parquet + compute_indicators (慢路径, ~5s)
         logger.warning("_load_enriched_history cache miss, computing indicators (%s, %d)...",
@@ -375,16 +379,17 @@ class ScreenerService:
         logger.info("_load_enriched_history(%s, %d): computed in %.1fms, %d rows",
                     target_date, lookback_days, elapsed, len(df_full))
 
-        _history_cache[cache_key] = (now, df_full)
         # TTL 先清一轮; 仍超上限时按最旧无条件淘汰 — 否则两分钟内出现 >10 个
         # 不同 (asset_type, date, lookback) 键时全部新鲜、零逐出, 数 GB 宽帧驻留
-        if len(_history_cache) > 10:
-            expired = [k for k, (ts, _) in _history_cache.items() if now - ts > _HISTORY_CACHE_TTL]
-            for k in expired:
-                del _history_cache[k]
-            while len(_history_cache) > 10:
-                oldest = min(_history_cache, key=lambda k: _history_cache[k][0])
-                del _history_cache[oldest]
+        with _history_cache_lock:
+            _history_cache[cache_key] = (now, df_full)
+            if len(_history_cache) > 10:
+                expired = [k for k, (ts, _) in _history_cache.items() if now - ts > _HISTORY_CACHE_TTL]
+                for k in expired:
+                    _history_cache.pop(k, None)
+                while len(_history_cache) > 10:
+                    oldest = min(_history_cache, key=lambda k: _history_cache[k][0])
+                    _history_cache.pop(oldest, None)
 
         return df_full
 

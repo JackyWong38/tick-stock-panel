@@ -1996,6 +1996,7 @@ async def rebuild_enriched(request: Request):
                 job_store.fail(job_id, "已有数据任务在运行(或上一次任务卡死未结束),请稍后再试")
                 return
             loop = asyncio.get_event_loop()
+            qs = getattr(request.app.state, "quote_service", None)
 
             def progress(stage: str, pct: int, msg: str,
                          stage_pct: int | None = None, skip_log: bool = False) -> None:
@@ -2012,27 +2013,42 @@ async def rebuild_enriched(request: Request):
                              f"计算指标 批次 {cur}/{tot}",
                              stage_pct=int(100 * cur / tot), skip_log=True)
 
-                written = await loop.run_in_executor(
-                    _long_task_executor, run_with_capacity, job_id,
-                    lambda: run_pipeline(on_batch_done=_batch_progress),
-                )
+                # 重建 + 内存缓存重载期间都暂停实时行情: run_pipeline 写盘时持有
+                # enriched 发布标记, 实时 flush 以 claim_wait_s=0 撞上就直接失败;
+                # 重载阶段缓存被清空重建, 行情线程再触发同步全量刷新会双重停摆。
+                # 与 repair_daily 同口径, 整个窗口由 finally 恢复。
+                if qs is not None:
+                    qs.pause()
+                try:
+                    written = await loop.run_in_executor(
+                        _long_task_executor, run_with_capacity, job_id,
+                        lambda: run_pipeline(on_batch_done=_batch_progress),
+                    )
 
-                enriched_dir = repo.store.data_dir / "kline_daily_enriched"
-                enriched_days = len(list(enriched_dir.glob("date=*"))) if enriched_dir.exists() else 0
+                    enriched_dir = repo.store.data_dir / "kline_daily_enriched"
+                    enriched_days = len(list(enriched_dir.glob("date=*"))) if enriched_dir.exists() else 0
 
-                # 刷新视图
-                repo.refresh_view("kline_enriched", parquet_glob(enriched_dir))
+                    # 刷新视图
+                    repo.refresh_view("kline_enriched", parquet_glob(enriched_dir))
 
-                # 失效内存 enriched 快照: get_enriched_latest 对非空缓存不校验
-                # generation, 只刷 DuckDB 视图不重载内存缓存的话, 重建结果对
-                # 自选/筛选/监控等页面不可见, 直到进程重启 (对照 /api/data/clear
-                # 的同类修复)。clear 无条件清空 (refresh 在磁盘无数据时会提前
-                # return 留下旧缓存), refresh 重建; 在 executor 执行避免阻塞事件循环。
-                def _reload_memory_cache() -> None:
-                    repo.clear_cache()
-                    repo.refresh_cache()
+                    # 失效内存 enriched 快照: get_enriched_latest 对非空缓存不校验
+                    # generation, 只刷 DuckDB 视图不重载内存缓存的话, 重建结果对
+                    # 自选/筛选/监控等页面不可见, 直到进程重启 (对照 /api/data/clear
+                    # 的同类修复)。clear 无条件清空 (refresh 在磁盘无数据时会提前
+                    # return 留下旧缓存), refresh 重建; 在 executor 执行避免阻塞事件循环。
+                    def _reload_memory_cache() -> None:
+                        repo.clear_cache()
+                        repo.refresh_cache()
+                        # 重建后的指标必须让筛选页的进程级历史缓存同步失效,
+                        # 否则最长 120s 内仍按旧指标出结果。
+                        from app.services.screener import ScreenerService
 
-                await loop.run_in_executor(_long_task_executor, _reload_memory_cache)
+                        ScreenerService.clear_history_cache()
+
+                    await loop.run_in_executor(_long_task_executor, _reload_memory_cache)
+                finally:
+                    if qs is not None:
+                        qs.resume()
 
                 progress("rebuild_enriched", 100, f"完成,覆盖 {enriched_days} 天")
                 job_store.succeed(job_id, {

@@ -70,3 +70,66 @@ def test_live_flush_uses_previous_day_and_caches_per_history(monkeypatch):
     assert len(captured) == 2
     assert all(frame.equals(repo.previous_frame) for frame in captured)
     assert len(repo.flushed) == 2
+
+
+def test_live_flush_defers_when_enriched_cache_is_cold(monkeypatch):
+    """缓存冷时行情线程不得同步全量重算: 转后台预热, 本轮直接跳过。"""
+    monkeypatch.setattr(quote_module, "cn_today", lambda: TODAY)
+    repo = _Repo()
+    ensure_calls: list[str] = []
+
+    def _ensure() -> bool:
+        ensure_calls.append("ensure")
+        return False
+
+    repo.ensure_enriched_async = _ensure
+    service = QuoteService()
+    service._repo = repo
+    daily = pl.DataFrame({
+        "symbol": ["600000.SH"], "date": [TODAY],
+        "open": [9.5], "high": [10.2], "low": [9.4], "close": [10.0],
+        "volume": [1000.0], "amount": [10_000.0], "quote_ts": [1_700_000_000_000],
+    })
+
+    service._flush_live_enriched(daily, None, asset_type="stock")
+
+    assert ensure_calls == ["ensure"]
+    assert repo.previous_calls == []
+    assert repo.flushed == []
+
+
+def test_ensure_enriched_async_requires_all_caches_and_warmup_once():
+    """get_live_agg 依赖独立的 _live_agg_cache; 三份缓存齐全才可放行。"""
+    from app.tickflow.repository import KlineRepository
+
+    repo = object.__new__(KlineRepository)
+    repo._enriched_cache = pl.DataFrame()
+    repo._enriched_history_cache = pl.DataFrame()
+    repo._live_agg_cache = None
+    repo._enriched_refreshing = False
+    repo._enriched_warming = False
+    repo._enriched_warmup_attempt_at = 0.0
+    warmups: list[str] = []
+    repo._start_enriched_warmup = lambda: warmups.append("warmup")  # type: ignore[method-assign]
+
+    assert repo.ensure_enriched_async() is False
+    assert warmups == ["warmup"]
+
+    # 30s 冷却内不会重复起线程
+    assert repo.ensure_enriched_async() is False
+    assert warmups == ["warmup"]
+
+    # 刷新中/预热中也不起新线程
+    repo._enriched_refreshing = True
+    repo._enriched_warmup_attempt_at = 0.0
+    assert repo.ensure_enriched_async() is False
+    assert warmups == ["warmup"]
+    repo._enriched_refreshing = False
+    repo._enriched_warming = True
+    repo._enriched_warmup_attempt_at = 0.0
+    assert repo.ensure_enriched_async() is False
+    assert warmups == ["warmup"]
+
+    repo._enriched_warming = False
+    repo._live_agg_cache = pl.DataFrame()
+    assert repo.ensure_enriched_async() is True

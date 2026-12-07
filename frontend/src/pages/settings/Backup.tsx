@@ -155,7 +155,12 @@ export function SettingsBackupPanel({ mode = 'all' }: { mode?: 'all' | 'export' 
     mutationFn: (f: File) => api.configBackupInspect(f),
     onSuccess: (r) => {
       setInspect(r)
-      setImportSel(new Set(r.categories.filter(c => c.key !== 'secrets' && c.key !== 'auth').map(c => c.key)))
+      // ext_pages 含无法 AST 校验的 bundle.js: 有风险提示时默认不勾选,
+      // 必须由用户显式勾选后才导入 (与密钥默认不勾选同一安全口径)。
+      const riskyExt = (r.warnings?.length ?? 0) > 0
+      setImportSel(new Set(r.categories
+        .filter(c => c.key !== 'secrets' && c.key !== 'auth' && !(riskyExt && c.key === 'ext_pages'))
+        .map(c => c.key)))
       setApplyResult(null)
     },
     onError: () => setFile(null),  // 错误提示由 request 层统一 toast
@@ -371,6 +376,13 @@ export function SettingsBackupPanel({ mode = 'all' }: { mode?: 'all' | 'export' 
                 共 {inspect.total_files} 个文件
               </span>
             </div>
+
+            {(inspect.warnings?.length ?? 0) > 0 && (
+              <div role="alert" className="rounded-btn border border-warning/40 bg-warning/[0.08] px-3 py-2 text-[11px] leading-relaxed text-warning">
+                {inspect.warnings!.map(w => <p key={w}>{w}</p>)}
+                <p className="mt-1">「扩展页面」已默认取消勾选，确认来源可信后再手动勾选。</p>
+              </div>
+            )}
 
             <table className="w-full text-[11px]">
               <thead>

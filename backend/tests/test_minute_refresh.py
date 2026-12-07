@@ -14,6 +14,7 @@ monkeypatch 替换; 自定义源侧用内存 fake provider 走真实边界包装
 """
 from __future__ import annotations
 
+import threading
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -513,6 +514,22 @@ def test_realtime_monitor_config_owns_refresh_keys(tmp_path, monkeypatch):
     assert saved["minute_refresh_interval"] == 6
 
 
+def test_start_clears_stop_before_alive_check():
+    """stop() 后旧线程仍在跑时, start() 必须先清停止信号, 否则永久停掉刷新。"""
+    svc = MinuteRefreshService(_FakeRepo([]))
+
+    class _Alive:
+        @staticmethod
+        def is_alive() -> bool:
+            return True
+
+    svc._thread = _Alive()  # type: ignore[assignment]
+    svc._stop.set()
+
+    assert svc.start() is True
+    assert not svc._stop.is_set()
+
+
 def test_status_endpoint_without_service():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -525,3 +542,26 @@ def test_status_endpoint_without_service():
     resp = client.get("/api/settings/minute-refresh/status")
     assert resp.status_code == 200
     assert resp.json() == {"available": False}
+
+
+def test_start_replaces_thread_that_finishes_between_stop_and_start():
+    """旧线程已通过 while 判断、正在退出时, start() 要等它结束并新建线程。"""
+    svc = MinuteRefreshService(_FakeRepo([]))
+
+    class _Dying:
+        def __init__(self) -> None:
+            self.alive = True
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def join(self, timeout: float | None = None) -> None:
+            self.alive = False
+
+    svc._thread = _Dying()  # type: ignore[assignment]
+    svc._stop.set()
+    svc._loop = lambda: None  # type: ignore[method-assign]
+
+    assert svc.start() is True
+    assert isinstance(svc._thread, threading.Thread)
+    svc._stop.set()

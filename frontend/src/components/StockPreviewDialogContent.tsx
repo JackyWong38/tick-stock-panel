@@ -226,11 +226,17 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   useEffect(() => {
     if (!symbol) return
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !priceAlertDraft && settingsDialog === null) onCloseRef.current()
+      if (e.key !== 'Escape') return
+      // 子对话框打开时 Esc 只关最上层, 不能把整个详情一起关掉。
+      if (showMonitorEditor) {
+        setShowMonitorEditor(false)
+        return
+      }
+      if (!priceAlertDraft && settingsDialog === null) onCloseRef.current()
     }
     document.addEventListener('keydown', handler)
     return () => document.removeEventListener('keydown', handler)
-  }, [symbol, priceAlertDraft, settingsDialog])
+  }, [symbol, priceAlertDraft, settingsDialog, showMonitorEditor])
 
   // 弹窗内切股时保留当前视图 (分时 tab 下切股不应跳回日K);
   // 仅当弹窗首次打开 (symbol 从 null 变非空) 时重置为日K。

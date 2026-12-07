@@ -550,6 +550,13 @@ def create_order(
             if held is None:
                 return None, f"无 {symbol} 持仓, 不能卖出"
             available, pending_sell = held
+            if order_type == "next_open":
+                # 次开单在下一交易日开盘撮合, 当日买入的批次届时已满足 T+1,
+                # 按今天的可卖数 (0) 拒绝会让「次日开盘卖出昨日/今日买入」无法下单。
+                # 这里改用总持仓做快速失败校验; 成交侧 _fill_order 仍按执行日复核。
+                pos = load_positions(data_dir, account_id).get(symbol)
+                if pos is not None:
+                    available = int(pos["qty"])
             if qty > available:
                 return None, f"可卖数量不足 (T+1): 可卖 {available}, 请求数量 {qty}"
             if pending_sell + qty > available:

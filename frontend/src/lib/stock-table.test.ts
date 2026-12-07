@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { getSortValue } from './stock-table'
+import { filterInputScale, getSortValue } from './stock-table'
 import { resolveIntradayConfig, hasAuctionVolumeField, mergeColumns, resolveCandleConfig, resolveChartLink, refreshExtColumns, restoreColumnsFromBaseline } from './list-columns'
 import type { ColumnConfig } from './list-columns'
 
@@ -26,6 +26,28 @@ describe('getSortValue: 自选加入信息列', () => {
     expect(getSortValue({ pct_since_added: -0.05 }, builtinCol('pct_since_added'))).toBe(-0.05)
     expect(getSortValue({ pct_since_added: 0 }, builtinCol('pct_since_added'))).toBe(0)
     expect(getSortValue({}, builtinCol('pct_since_added'))).toBe(undefined)
+  })
+})
+
+describe('filterInputScale: 百分比列输入按 % 换算', () => {
+  it('展示为百分比的列 (行数据是小数) 缩放 0.01', () => {
+    for (const key of ['pct', 'amplitude', 'annual_vol', 'pct_since_added', 'momentum_20d']) {
+      expect(filterInputScale(builtinCol(key))).toBe(0.01)
+    }
+  })
+
+  it('换手率本身已是百分数、价格等普通列缩放 1', () => {
+    for (const key of ['turnover', 'price', 'vol_ratio', 'rsi14']) {
+      expect(filterInputScale(builtinCol(key))).toBe(1)
+    }
+  })
+
+  it('ext 列用用户配置的原始字段单位, 不缩放', () => {
+    const ext: ColumnConfig = {
+      id: 'ext:t1:pop', source: { type: 'ext', configId: 't1', fieldName: 'pop' },
+      label: '人气', visible: true, align: 'center',
+    }
+    expect(filterInputScale(ext)).toBe(1)
   })
 })
 

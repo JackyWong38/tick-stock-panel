@@ -125,6 +125,57 @@ describe('fetchMinuteBatchIncremental', () => {
     expect(out.data.a).toHaveLength(3)
   })
 
+  it('隔夜后响应出现新交易日: 旧序列整段替换, 不合并成两个交易日', async () => {
+    const qc = new QueryClient()
+    qc.setQueryData(QK.minuteBatch(), {
+      data: { a: bars(['2026-12-04 14:59:00', '2026-12-04 15:00:00']) },
+    })
+    const mock = vi.mocked(api.klineMinuteBatch)
+    // since 指向昨天 15:00, 响应可能同时带回该边界行 + 今天的新行
+    mock.mockResolvedValue({
+      data: { a: bars(['2026-12-04 15:00:00', '2026-12-05 09:31:00']) }, incremental: true,
+    } as any)
+
+    const out = await fetchMinuteBatchIncremental(qc, ['a'], true)
+
+    expect(mock.mock.calls[0][3]).toBe('2026-12-04 15:00:00')
+    expect(out.data.a.map(r => r.datetime)).toEqual(['2026-12-05 09:31:00'])
+  })
+
+  it('周末/节假日回退最近交易日时不反复全量重取 (同一天继续增量)', async () => {
+    const qc = new QueryClient()
+    qc.setQueryData(QK.minuteBatch(), {
+      data: { a: bars(['2026-12-04 14:59:00', '2026-12-04 15:00:00']) },
+    })
+    const mock = vi.mocked(api.klineMinuteBatch)
+    mock.mockResolvedValue({ data: { a: bars(['2026-12-04 15:00:00']) }, incremental: true } as any)
+
+    const out = await fetchMinuteBatchIncremental(qc, ['a'], true)
+
+    expect(mock.mock.calls[0][3]).toBe('2026-12-04 15:00:00')
+    expect(out.data.a.map(r => r.datetime)).toEqual(['2026-12-04 14:59:00', '2026-12-04 15:00:00'])
+  })
+
+  it('旧版本已合并出的跨日脏序列 (首尾日期不同) 也要整段丢弃', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-05T10:00:00+08:00'))
+    try {
+      const qc = new QueryClient()
+      qc.setQueryData(QK.minuteBatch(), {
+        data: { a: bars(['2026-12-04 15:00:00', '2026-12-05 09:31:00']) },
+      })
+      const mock = vi.mocked(api.klineMinuteBatch)
+      mock.mockResolvedValue({ data: { a: bars(['2026-12-05 09:31:00', '2026-12-05 09:32:00']) }, incremental: false } as any)
+
+      const out = await fetchMinuteBatchIncremental(qc, ['a'], true)
+
+      expect(mock.mock.calls[0][3]).toBeUndefined()
+      expect(out.data.a.map(r => r.datetime)).toEqual(['2026-12-05 09:31:00', '2026-12-05 09:32:00'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('已缓存与未缓存 symbol 混合时按 since 拆成两请求 — 新 symbol 不能被裁成新增 (回归)', async () => {
     // 真实 bug: 整块共用最旧末根作 since, 未缓存的新 symbol 只回 1 根
     // → 分时图空白, 且手动点刷新也永远凑不满 2 根
