@@ -341,6 +341,7 @@ class FuyaoProvider:
     def __init__(self) -> None:
         self.config = _FuyaoConfig()
         self._client: FuyaoClient | None = None
+        self._quote_client: FuyaoClient | None = None
         self._dump_memo: dict[str, pl.DataFrame] = {}
         self._dump_path_memo: dict[str, Path] = {}
 
@@ -349,6 +350,10 @@ class FuyaoProvider:
             with contextlib.suppress(Exception):
                 self._client.close()
             self._client = None
+        if self._quote_client is not None:
+            with contextlib.suppress(Exception):
+                self._quote_client.close()
+            self._quote_client = None
         self._dump_memo.clear()
         self._dump_path_memo.clear()
 
@@ -356,6 +361,12 @@ class FuyaoProvider:
         if self._client is None:
             self._client = fuyao_client.FuyaoClient(api_key=get_api_key())
         return self._client
+
+    def _get_quote_client(self) -> FuyaoClient:
+        if self._quote_client is None:
+            # Quote polls need a short deadline; historical downloads keep their normal budget.
+            self._quote_client = fuyao_client.FuyaoClient(api_key=get_api_key(), timeout=6.0)
+        return self._quote_client
 
     def get_stock_valuation(self, symbol: str) -> dict:
         """返回单只股票的上游估值快照及其上海日期。"""
@@ -410,9 +421,11 @@ class FuyaoProvider:
         for tag, fetch in feeds.items():
             try:
                 items = fetch()
-            except (FuyaoError, KeyError):
+            except (FuyaoError, KeyError) as exc:
                 logger.warning("扶摇 %s 目录读取失败 (%s)", asset_type, tag)
                 complete = False
+                if isinstance(exc, FuyaoError) and exc.transport:
+                    break  # Other catalog tags share this connection; hand back local/partial data.
                 continue
             for item in items:
                 symbol = str(item.get("thscode") or "").strip().upper()
@@ -534,7 +547,7 @@ class FuyaoProvider:
     def get_realtime(self) -> list[dict]:
         """全市场实时快照 → 内部 realtime records。失败软返回空列表(不阻断轮询)。"""
         try:
-            rows, server_ts = self._get_client().snapshot_all()
+            rows, server_ts = self._get_quote_client().snapshot_all()
         except FuyaoError as e:
             logger.warning("扶摇实时行情拉取失败: %s", e)
             return []
@@ -568,7 +581,7 @@ class FuyaoProvider:
         if not wanted:
             return []
         try:
-            rows, server_ts = self._get_client().index_snapshot(wanted)
+            rows, server_ts = self._get_quote_client().index_snapshot(wanted)
         except FuyaoError as e:
             logger.warning("扶摇指数行情拉取失败: %s", e)
             return None

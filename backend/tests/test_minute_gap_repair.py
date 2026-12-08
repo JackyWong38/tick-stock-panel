@@ -13,7 +13,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import kline
-from app.services import heavy_job_limiter, pipeline_jobs, preferences
+from app.data_providers.base import ProviderRequestError
+from app.services import heavy_job_limiter, kline_sync, minute_adjust, pipeline_jobs, preferences
 from app.services.heavy_job_limiter import HeavyJobLimiter
 from app.services.kline_sync import sync_and_persist_minute
 from app.services.pipeline_jobs import JobStore
@@ -80,6 +81,55 @@ def test_repair_deduplicates_symbols_and_forces_historical_window(repair_env):
     env.pool.assert_not_called()
     env.refresh.assert_called_once_with(env.repo, "kline_minute")
     env.invalidate.assert_called()
+
+
+def test_dated_repair_uses_configured_full_source_when_history_source_fails(repair_env, monkeypatch):
+    env = repair_env
+    day = date(2026, 12, 7)
+    symbol = "920020.BJ"
+    monkeypatch.setattr(kline, "cn_today", lambda: day)
+    env.sync.side_effect = ProviderRequestError("source down")
+    monkeypatch.setattr(kline.minute_gaps, "count_remaining_gaps", MagicMock(side_effect=[1, 0]))
+    recover = MagicMock(return_value=4)
+    monkeypatch.setattr(kline_sync, "repair_today_stock_minutes_from_full_source", recover)
+    response = env.client.post("/api/kline/repair_minute_gaps", json={
+        "targets": [{"symbol": symbol, "date": day.isoformat()}],
+    })
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    wait_for(lambda: env.store.get(job_id)["status"] == "succeeded")
+    recover.assert_called_once_with(env.repo, day, [symbol])
+    assert env.store.get(job_id)["result"]["minute_rows"] == 4
+    assert env.store.get(job_id)["result"]["remaining_gaps"] == 0
+
+
+def test_full_source_repair_fills_missing_bars_only(tmp_path, monkeypatch):
+    day = date(2026, 12, 7)
+    symbol = "920020.BJ"
+    existing_stamp = datetime(2026, 12, 7, 9, 31)
+    new_stamp = datetime(2026, 12, 7, 9, 32)
+    minute_dir = tmp_path / "kline_minute"
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), _write_lock=threading.Lock())
+    monkeypatch.setattr(kline_sync, "cn_now", lambda: datetime(2026, 12, 7, 16, tzinfo=kline_sync.CN_TZ))
+    monkeypatch.setattr(preferences, "get_full_minute_data_provider", lambda: "raw_source")
+    source = SimpleNamespace(full_minute_requires_raw_basis=True)
+    monkeypatch.setattr(kline_sync, "_resolve_full_minute_provider", lambda _: (source, False, None))
+
+    def bars(stamps, prices):
+        return pl.DataFrame({
+            "symbol": [symbol] * len(stamps), "datetime": stamps, "volume": [100.] * len(stamps),
+            **dict.fromkeys(("open", "high", "low", "close"), prices),
+        })
+
+    fetch = MagicMock(return_value=(bars([existing_stamp, new_stamp], [15., 16.]), 1))
+    monkeypatch.setattr(kline_sync, "fetch_intraday_custom_batch", fetch)
+    assert kline_sync.repair_today_stock_minutes_from_full_source(repo, day, [symbol]) == 0
+    fetch.assert_not_called()
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    kline_sync._write_minute_partition(bars([existing_stamp], [10.]), minute_dir)
+    assert kline_sync.repair_today_stock_minutes_from_full_source(repo, day, [symbol]) == 1
+    frame = pl.read_parquet(minute_dir / f"date={day}" / "part.parquet", glob=False)
+    assert frame["close"].to_list() == [10., 16.]
 
 
 def test_manual_minute_range_runs_the_market_pool_for_the_requested_dates(repair_env, monkeypatch):

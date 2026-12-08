@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
+from datetime import date as _date
 from pathlib import Path
 
 import polars as pl
@@ -23,7 +25,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.config import settings
 from app.data_providers.base import ProviderRequestError
 from app.indicators.pipeline import filter_halt_days, run_pipeline
-from app.market_time import cn_today
+from app.market_time import cn_now, cn_today
 from app.parquet import parquet_glob
 from app.services import index_sync, instrument_sync, kline_sync, market_events
 from app.services import preferences as _prefs
@@ -227,7 +229,6 @@ def run_now(
     #   付费档 + 今天有数据 → 实时行情接口拉一次覆写（1请求全市场）
     #   有历史数据 → batch K-line API 补齐缺口
     #   无任何数据 → batch K-line API 拉首次 1 年
-    from datetime import date as _date
     from datetime import datetime as _dt
     from datetime import timedelta as _td
     latest_daily = repo.latest_daily_date()
@@ -674,6 +675,7 @@ def run_now(
     minute_on = preferences.get_minute_sync_enabled()
     minute_days = preferences.get_minute_sync_days()
     written_minute = 0
+    history_written = 0
     # 门控口径与 api/kline._minute_allowed 一致: TickFlow 需 KLINE_MINUTE_BATCH
     # 能力; 自定义源声明 minute 数据集即放行 (resolver 异常按降级 TickFlow 处理)。
     _, minute_fallback, _minute_resolve_err = kline_sync._resolve_minute_provider(
@@ -682,27 +684,199 @@ def run_now(
     minute_allowed = (not minute_fallback) or capset.has(Cap.KLINE_MINUTE_BATCH)
     if minute_on and minute_allowed:
         minute_start = today - _td(days=minute_days)
-        emit("sync_minute", 90, f"获取分钟K [{minute_start} ~ {today}]…")
+        emit("sync_minute", 90, f"核验分钟K [{minute_start} ~ {today}]…")
         logger.info("sync_minute: [%s ~ %s] start", minute_start, today)
         minute_symbols = _resolve_minute_symbols(capset, repo)
+
+        def _gap_label(
+            gaps: dict[str, set[str]] | None, unverified: dict[str, set[str]] | None = None,
+        ) -> str:
+            if gaps is None:
+                return "本地覆盖无法核验"
+            count = sum(len(items) for items in gaps.values())
+            by_date = ", ".join(f"{day}:{len(items)}" for day, items in sorted(gaps.items()))
+            details = [f"仍有 {count} 个标的日不完整" + (f"（{by_date}）" if by_date else "")]
+            if unverified:
+                details.append("无法核验 " + ", ".join(
+                    f"{table}:{len(items)}只" for table, items in sorted(unverified.items())
+                ))
+            return "；".join(details)
+
         def _minute_chunk_progress(cur: int, tot: int, seg_label: str = "") -> None:
             emit("sync_minute", 90 + int(3 * cur / tot),
                  f"分钟K 批次 {cur}/{tot}" + (f" [{seg_label}]" if seg_label else ""),
                  stage_pct=int(100 * cur / tot), skip_log=True)
+
+        minute_gaps, checked_minute_symbol_days, unverified_minute_tables = _local_minute_range_gaps(
+            repo, minute_symbols, minute_start, today, cn_now(),
+        )
+        today_full_source_error: str | None = None
+        if minute_gaps is not None and today.isoformat() in minute_gaps:
+            try:
+                today_stock_gaps = sorted(
+                    minute_gaps[today.isoformat()] - set(repo.get_etf_symbol_set())
+                )
+            except Exception as e:  # noqa: BLE001
+                today_stock_gaps = []
+                logger.warning("sync_minute full-source fallback scope unavailable: %s", e)
+            if today_stock_gaps:
+                try:
+                    fallback_written = kline_sync.repair_today_stock_minutes_from_full_source(
+                        repo, today, today_stock_gaps,
+                    )
+                    written_minute += int(fallback_written or 0)
+                    minute_gaps, checked_minute_symbol_days, unverified_minute_tables = (
+                        _local_minute_range_gaps(repo, minute_symbols, minute_start, today, cn_now())
+                    )
+                    logger.info(
+                        "sync_minute full-market fallback: requested %d today gaps, wrote %d rows; %s",
+                        len(today_stock_gaps), int(fallback_written or 0),
+                        _gap_label(minute_gaps, unverified_minute_tables),
+                    )
+                except ProviderRequestError as exc:
+                    today_full_source_error = str(exc)
+                    logger.warning("sync_minute full-market fallback failed: %s", exc)
+                    emit("sync_minute", 90, f"全量分钟今日补缺未完成，继续处理剩余缺口：{exc}")
         try:
-            written_minute = kline_sync.sync_and_persist_minute(
-                minute_symbols, repo, capset, days=minute_days,
-                on_chunk_done=_minute_chunk_progress,
-            )
+            if minute_gaps is not None and not minute_gaps and not unverified_minute_tables:
+                emit(
+                    "sync_minute", 93,
+                    f"本地分钟K覆盖完整，已核验 {checked_minute_symbol_days} 个标的日，跳过重复请求",
+                )
+                logger.info(
+                    "sync_minute: local coverage verified, %d symbol-days; request skipped",
+                    checked_minute_symbol_days,
+                )
+            else:
+                unverified_symbols = {
+                    symbol for table_symbols in unverified_minute_tables.values()
+                    for symbol in table_symbols
+                }
+                repair_symbols = (
+                    sorted(
+                        {symbol for day_symbols in minute_gaps.values() for symbol in day_symbols}
+                        | unverified_symbols
+                    )
+                    if minute_gaps is not None else minute_symbols
+                )
+                if minute_gaps is None:
+                    emit("sync_minute", 90, "本地覆盖无法核验，获取配置区间分钟K…")
+                    logger.warning("sync_minute: local coverage unavailable; sync configured range")
+                else:
+                    emit(
+                        "sync_minute", 90,
+                        f"发现 {_gap_label(minute_gaps, unverified_minute_tables)}，定向补齐…",
+                    )
+                    logger.info(
+                        "sync_minute: repair %d symbols across [%s ~ %s], %s",
+                        len(repair_symbols), minute_start, today,
+                        _gap_label(minute_gaps, unverified_minute_tables),
+                    )
+
+                try:
+                    if minute_gaps is None:
+                        history_written = kline_sync.sync_and_persist_minute(
+                            repair_symbols, repo, capset,
+                            date_range=(minute_start, today),
+                            on_chunk_done=_minute_chunk_progress,
+                        )
+                        written_minute += history_written
+                    else:
+                        repair_days = sorted(minute_gaps.items())
+                        for index, (day_str, day_symbols) in enumerate(repair_days):
+                            def _day_chunk_progress(cur: int, tot: int, seg_label: str = "", *,
+                                                    _index=index, _day=day_str) -> None:
+                                stage_pct = int(100 * (_index + cur / max(tot, 1)) / max(len(repair_days), 1))
+                                emit(
+                                    "sync_minute", 90 + int(3 * stage_pct / 100),
+                                    f"分钟K补缺 {_day} 批次 {cur}/{tot}"
+                                    + (f" [{seg_label}]" if seg_label else ""),
+                                    stage_pct=stage_pct, skip_log=True,
+                                )
+
+                            day_written = kline_sync.sync_and_persist_minute(
+                                sorted(day_symbols), repo, capset,
+                                repair_date=_date.fromisoformat(day_str),
+                                on_chunk_done=_day_chunk_progress,
+                            )
+                            history_written += day_written
+                            written_minute += day_written
+                        if unverified_symbols:
+                            unverified_written = kline_sync.sync_and_persist_minute(
+                                sorted(unverified_symbols), repo, capset,
+                                date_range=(minute_start, today),
+                                on_chunk_done=_minute_chunk_progress,
+                            )
+                            history_written += unverified_written
+                            written_minute += unverified_written
+                except ProviderRequestError as exc:
+                    remaining_gaps, _, remaining_unverified = _local_minute_range_gaps(
+                        repo, minute_symbols, minute_start, today, cn_now(),
+                    )
+                    if remaining_gaps is not None and not remaining_gaps and not remaining_unverified:
+                        logger.warning(
+                            "sync_minute provider stopped after local range became complete: %s", exc,
+                        )
+                        emit(
+                            "sync_minute", 93,
+                            f"本地覆盖已完整；历史源新增 {history_written} 行，"
+                            f"全量分钟合计新增 {written_minute} 行；公共源后续请求中断：{exc}",
+                        )
+                    else:
+                        detail = _gap_label(remaining_gaps, remaining_unverified)
+                        if today_full_source_error:
+                            detail += f"；全量分钟当日补缺失败：{today_full_source_error}"
+                        detail += (
+                            f"；历史源新增 {history_written} 行，全量分钟合计新增 {written_minute} 行"
+                        )
+                        logger.warning("sync_minute provider failed: %s; %s", exc, detail)
+                        emit("sync_minute", 93, f"分钟K补齐失败，{detail}：{exc}")
+                        stage_errors.append(f"sync_minute: {exc}; {detail}")
+                else:
+                    remaining_gaps, checked_minute_symbol_days, remaining_unverified = _local_minute_range_gaps(
+                        repo, minute_symbols, minute_start, today, cn_now(),
+                    )
+                    if remaining_gaps is None:
+                        emit(
+                            "sync_minute", 93,
+                            f"历史分钟源写入 {history_written} 行；全量分钟新增 {written_minute - history_written} 行，"
+                            "本地覆盖无法核验",
+                        )
+                        logger.warning(
+                            "sync_minute: history wrote %d rows; total wrote %d, local coverage remains unverifiable",
+                            history_written, written_minute,
+                        )
+                    elif remaining_gaps or remaining_unverified:
+                        detail = _gap_label(remaining_gaps, remaining_unverified)
+                        if today_full_source_error:
+                            detail += f"；全量分钟当日补缺失败：{today_full_source_error}"
+                        detail += (
+                            f"；历史源新增 {history_written} 行，全量分钟合计新增 {written_minute} 行"
+                        )
+                        emit("sync_minute", 93, f"分钟K补齐后仍有缺口，{detail}")
+                        logger.warning(
+                            "sync_minute: %s after historical rows %d, total rows %d",
+                            detail, history_written, written_minute,
+                        )
+                        if remaining_gaps:
+                            stage_errors.append(f"sync_minute: {detail} after writing {written_minute} rows")
+                    else:
+                        emit(
+                            "sync_minute", 93,
+                            f"分钟K覆盖校验通过 {checked_minute_symbol_days} 个标的日，"
+                            f"历史源新增 {history_written} 行，全量分钟合计新增 {written_minute - history_written} 行",
+                        )
+                        logger.info(
+                            "sync_minute: range verified, %d symbol-days, history wrote %d rows, "
+                            "full-market wrote %d rows, total=%d",
+                            checked_minute_symbol_days, history_written,
+                            written_minute - history_written, written_minute,
+                        )
         except ProviderRequestError as exc:
-            logger.warning("sync_minute provider failed: %s", exc)
+            # ProviderRequestError is handled alongside the post-sync coverage check above.
+            logger.warning("sync_minute local verification failed before request: %s", exc)
             emit("sync_minute", 93, f"分钟K同步失败：{exc}")
             stage_errors.append(f"sync_minute: {exc}")
-        else:
-            minute_dir = repo.store.data_dir / "kline_minute"
-            minute_cover_days = len(list(minute_dir.glob("date=*"))) if minute_dir.exists() else 0
-            emit("sync_minute", 93, f"分钟K完成,覆盖 {minute_cover_days} 天")
-            logger.info("sync_minute: [%s ~ %s] done, %d days", minute_start, today, minute_cover_days)
         finally:
             _invalidate("minute")
     else:
@@ -1003,6 +1177,141 @@ def _refresh_single_view(repo: KlineRepository, name: str) -> None:
 def _resolve_minute_symbols(capset: CapabilitySet, repo=None) -> list[str]:
     """分钟 K 同步标的 — 与日K共用同一标的池。"""
     return _resolve_universe(capset, repo)
+
+
+def _local_minute_range_gaps(
+    repo: KlineRepository,
+    symbols: list[str],
+    start_day,
+    end_day,
+    now,
+) -> tuple[dict[str, set[str]] | None, int, dict[str, set[str]]]:
+    """按同日有成交的股票/ETF与分钟缺口口径核验本地区间覆盖。
+
+    缺少交易日或日线活动证据时记录无法核验的资产表，调用方只同步该类标的；
+    缺口以交易日为键、需要补齐的标的为值。None 表示连日期范围都无法核验。
+    """
+    from datetime import date as _date
+
+    from app.services.minute_gaps import COMPLETE_RATIO, _daily_active_symbols, _expected_bars_for
+
+    if not symbols:
+        return None, 0, {}
+
+    data_dir = repo.store.data_dir
+    try:
+        etf_symbols = set(repo.get_etf_symbol_set())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("sync_minute local coverage unavailable (ETF universe): %s", e)
+        return None, 0, {"kline_minute": set(symbols)}
+
+    selected = set(symbols)
+    tables = (
+        ("kline_daily", "kline_minute", selected - etf_symbols),
+        ("kline_etf_daily", "kline_etf_minute", selected & etf_symbols),
+    )
+    date_parts: dict[tuple[str, str], Path] = {}
+    expected_dates: set[str] = set()
+    for daily_table, _, table_symbols in tables:
+        if not table_symbols:
+            continue
+        for part in (data_dir / daily_table).glob("date=*/part.parquet"):
+            date_str = part.parent.name.removeprefix("date=")
+            try:
+                trade_date = _date.fromisoformat(date_str)
+            except ValueError:
+                continue
+            if start_day <= trade_date <= end_day:
+                date_parts[(daily_table, date_str)] = part
+                expected_dates.add(date_str)
+    if not expected_dates:
+        return None, 0, {
+            minute_table: table_symbols
+            for _, minute_table, table_symbols in tables if table_symbols
+        }
+
+    unverified: dict[str, set[str]] = {}
+
+    # A minute-only date has no daily activity record to distinguish a true gap
+    # from an inactive symbol day, so it cannot justify skipping a sync.
+    for _, minute_table, table_symbols in tables:
+        if not table_symbols:
+            continue
+        for part in (data_dir / minute_table).glob("date=*/part.parquet"):
+            date_str = part.parent.name.removeprefix("date=")
+            try:
+                trade_date = _date.fromisoformat(date_str)
+            except ValueError:
+                continue
+            if start_day <= trade_date <= end_day and date_str not in expected_dates:
+                unverified[minute_table] = set(table_symbols)
+
+    gaps: dict[str, set[str]] = {}
+    checked_symbol_days = 0
+    for daily_table, minute_table, table_symbols in tables:
+        if not table_symbols:
+            continue
+        daily_dir = data_dir / daily_table
+        minute_dir = data_dir / minute_table
+        for date_str in sorted(expected_dates):
+            daily_part = date_parts.get((daily_table, date_str))
+            if daily_part is None:
+                # Use the known market dates from the other asset class, but treat
+                # all selected symbols here as unverified and fetch them explicitly.
+                unverified[minute_table] = set(table_symbols)
+                continue
+            active_symbols = _daily_active_symbols(daily_dir, date_str)
+            if active_symbols is None:
+                unverified[minute_table] = set(table_symbols)
+                continue
+            if not active_symbols:
+                continue
+
+            trade_date = _date.fromisoformat(date_str)
+            expected = _expected_bars_for(trade_date, now.date(), (now.hour, now.minute))
+            if expected <= 0:
+                continue
+            checked_symbol_days += len(active_symbols)
+
+            minute_part = minute_dir / f"date={date_str}" / "part.parquet"
+            counts: dict[str, int] = {}
+            if minute_part.exists():
+                try:
+                    schema = pl.scan_parquet(minute_part, glob=False).collect_schema()
+                    if not {"symbol", "datetime"}.issubset(schema.names()):
+                        unverified[minute_table] = set(table_symbols)
+                        continue
+                    frame = pl.read_parquet(minute_part, glob=False, columns=["symbol", "datetime"])
+                    clock = pl.col("datetime").dt.time()
+                    in_session = (
+                        clock.is_between(pl.time(9, 30), pl.time(11, 30))
+                        | clock.is_between(pl.time(13), pl.time(15))
+                    )
+                    frame = frame.filter(
+                        pl.col("symbol").is_in(active_symbols)
+                        & pl.col("datetime").is_not_null()
+                        & (pl.col("datetime").dt.date() == trade_date)
+                        & in_session
+                    )
+                    counts = dict(
+                        frame.group_by("symbol")
+                        .agg(pl.col("datetime").dt.truncate("1m").n_unique().alias("bars"))
+                        .select("symbol", "bars")
+                        .iter_rows()
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("sync_minute local coverage read failed %s: %s", minute_part, e)
+                    unverified[minute_table] = set(table_symbols)
+                    continue
+
+            bad_symbols = {
+                symbol for symbol in active_symbols
+                if counts.get(symbol, 0) < expected * COMPLETE_RATIO
+            }
+            if bad_symbols:
+                gaps[date_str] = bad_symbols
+
+    return gaps, checked_symbol_days, unverified
 
 
 def _refresh_instruments_view(repo: KlineRepository) -> None:
@@ -1384,19 +1693,13 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         # 旧 capset —— 否则 Key 中途过期/续费后, 调度管道仍按旧档位打端点。
         app_state = _get_app_state()
         capset_live = getattr(app_state, "capabilities", None) or capset
-        # 管道运行期间暂停实时行情取数, 防止覆写同一批 parquet 竞态
+        # 管道拥有历史分区写入权，行情轮询继续提供内存价格。
         qs = getattr(app_state, "quote_service", None)
-        try:
-            if qs:
-                with qs.paused():
-                    result = run_now(repo, capset_live, on_progress=on_progress)
-            else:
+        with qs.suspend_persistence() if qs else nullcontext():
+            try:
                 result = run_now(repo, capset_live, on_progress=on_progress)
-        finally:
-            # 即便有阶段软失败(run_now 末尾抛 PipelineStageError), 已落盘的日K/enriched
-            # 仍需刷进内存缓存, 否则 live_agg 基准列停留在旧交易日。放 finally 保证部分
-            # 成功也生效; 随后异常继续上抛, 由 _run_tracked 标记任务 failed。
-            repo.refresh_cache()
+            finally:
+                repo.refresh_cache()
         return result
 
     scheduler.add_job(

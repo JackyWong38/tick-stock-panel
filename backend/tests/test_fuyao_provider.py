@@ -332,6 +332,22 @@ def test_client_requires_api_key():
         fc.FuyaoClient(api_key="")
 
 
+def test_realtime_client_has_separate_short_deadline(monkeypatch):
+    options = []
+
+    def build(**kwargs):
+        options.append(kwargs)
+        return _FakeClient([[_row()]], 1)
+
+    monkeypatch.setattr(fc, "FuyaoClient", build)
+    monkeypatch.setattr(fp, "get_api_key", lambda: "test-key")
+    provider = FuyaoProvider()
+    provider._get_client()
+    assert provider.get_realtime()
+    assert provider.get_realtime()
+    assert [entry.get("timeout") for entry in options] == [None, 6.0]
+
+
 # ---- 能力声明与注册 ----
 
 

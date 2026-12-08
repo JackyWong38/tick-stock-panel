@@ -224,6 +224,37 @@ def test_paused_worker_cannot_be_forced_to_write_by_refresh(market, monkeypatch)
     fetch.assert_not_called()
 
 
+def test_sync_keeps_quote_display_live_without_publishing_daily_or_signal_inputs(market, monkeypatch):
+    service, _, _ = market
+    del service._process_full_market_records
+    publish = Mock()
+    monkeypatch.setattr(service, "_publish_quote_partitions", publish)
+    monkeypatch.setattr(service, "_is_continuous_trading", lambda: True)
+    monkeypatch.setattr(quote_service, "_persist_last_fetch", lambda *_: None)
+    rows = [{"symbol": "600519.SH", "last_price": 10., "open": 9., "high": 11., "low": 8.,
+             "volume": 100., "change_pct": 0.04}]
+    with service.suspend_persistence():
+        with service.suspend_persistence():
+            assert service._process_full_market_records(rows, t0=0., now_ts=0.) is None
+        assert not service.is_paused()
+        quotes, day = service.get_display_enriched("stock")
+        assert day == quote_service.cn_today()
+        assert quotes.select("raw_close", "change_pct").row(0) == (10., 0.04)
+        publish.assert_not_called()
+    assert not service._display_quotes
+    service._process_full_market_records(rows, t0=0., now_ts=0.)
+    publish.assert_called_once()
+
+
+def test_manual_refresh_does_not_wait_behind_running_poll(market, monkeypatch):
+    service, _, _ = market
+    fetch = Mock()
+    monkeypatch.setattr(service, "_fetch_full_market_quotes", fetch)
+    with service._fetch_lock:
+        assert isinstance(service.refresh(), dict)
+    fetch.assert_not_called()
+
+
 def test_last_fetch_persistence_does_not_change_source_version(monkeypatch, tmp_path):
     monkeypatch.setattr("app.config.settings.data_dir", tmp_path)
     monkeypatch.setattr(preferences, "load", lambda: {"daily_data_provider": "tickflow", "last_fetch_ms": 100})

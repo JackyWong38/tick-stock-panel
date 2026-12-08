@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -16,6 +17,7 @@ from pathlib import Path
 import polars as pl
 
 from app.parquet import parquet_glob, scan_enriched_parquet
+from app.services.shared_work import SharedWork, WorkBusyError
 from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
@@ -44,9 +46,98 @@ def enriched_history_days(data_dir, asset_type: str = "stock", as_of: date | Non
     return len(days)
 
 
-# ── 进程级历史数据缓存 (避免 run_all 每次重新扫描 parquet + 计算指标) ──
-_history_cache: dict[tuple[str, date, int], tuple[float, pl.DataFrame]] = {}
+# ── 进程级历史窗口共享 (避免重复扫描 parquet + 计算指标) ──
 _HISTORY_CACHE_TTL = 120.0  # 秒
+_HISTORY_CACHE_MAX_ENTRIES = 10
+_HISTORY_CACHE_MAX_BYTES = 256 * 1024**2
+_HISTORY_CACHE_RETRIES = 3
+_history_epoch_lock = threading.Lock()
+_history_epochs = {asset_type: 0 for asset_type in ("stock", "etf", "index")}
+_other_history_epoch = 0
+
+
+def _history_frame_size(frame: pl.DataFrame) -> int:
+    if frame.is_empty() or "date" not in frame.columns:
+        return _HISTORY_CACHE_MAX_BYTES + 1
+    try:
+        return int(frame.estimated_size())
+    except Exception:  # noqa: BLE001
+        return _HISTORY_CACHE_MAX_BYTES + 1
+
+
+def _new_history_work() -> SharedWork:
+    return SharedWork(
+        "screener.custom",
+        max_pending=64,
+        max_entries=_HISTORY_CACHE_MAX_ENTRIES,
+        max_bytes=_HISTORY_CACHE_MAX_BYTES,
+        size_of=_history_frame_size,
+        wait_timeout_s=60,
+    )
+
+
+_history_work = {asset_type: _new_history_work() for asset_type in ("stock", "etf", "index")}
+# Unknown asset types preserve exact-key coalescing, but never retain a result.
+_other_history_work = SharedWork(
+    "screener.custom", max_pending=64, max_entries=0, max_bytes=0,
+    size_of=lambda _frame: 1, wait_timeout_s=60,
+)
+
+
+class _HistoryCacheInvalidatedError(RuntimeError):
+    """The source generation or cache epoch changed while a window was loading."""
+
+
+def _history_generation(repo, asset_type: str, target_date: date) -> tuple[str | None, object | None]:
+    snapshot_getter = getattr(repo, "get_enriched_generation_snapshot", None)
+    if callable(snapshot_getter):
+        snapshot = snapshot_getter(asset_type)
+        through = getattr(snapshot, "through", None)
+        if callable(through):
+            return through(target_date), snapshot
+        generation = getattr(snapshot, "generation", None)
+        return generation, snapshot
+    generation_getter = getattr(repo, "get_matrix_data_generation", None)
+    if callable(generation_getter):
+        return generation_getter(asset_type), None
+    return None, None
+
+
+def _history_epoch(asset_type: str) -> int:
+    with _history_epoch_lock:
+        return _history_epochs.get(asset_type, _other_history_epoch)
+
+
+def _history_context_is_current(
+    repo, asset_type: str, target_date: date, generation: str | None, epoch: int,
+) -> bool:
+    if _history_epoch(asset_type) != epoch:
+        return False
+    current, _ = _history_generation(repo, asset_type, target_date)
+    return current == generation
+
+
+def _history_repo_key(repo) -> str:
+    data_dir = getattr(getattr(repo, "store", None), "data_dir", None)
+    return str(Path(data_dir).resolve()) if data_dir is not None else f"repo:{id(repo)}"
+
+
+def _repo_history_cache_matches(repo, target_date: date, generation: str | None, snapshot) -> bool:
+    """Use KlineRepository's warm window only when its retained generation is current."""
+    cached_frame = getattr(repo, "_enriched_history_cache", None)
+    cached_snapshot = getattr(repo, "_enriched_history_snapshot", None)
+    if (cached_snapshot is not None and len(cached_snapshot) == 2
+            and cached_snapshot[0] is cached_frame):
+        through = getattr(cached_snapshot[1], "through", None)
+        if callable(through):
+            return through(target_date) == generation
+    cached_generation = getattr(repo, "_enriched_history_generation", None)
+    if cached_generation is not None and snapshot is not None:
+        # Older warm-cache snapshots have no range metadata; invalidate conservatively.
+        return cached_generation == getattr(snapshot, "generation", None)
+    # Lightweight repos and tests may provide an unversioned warm frame. The caller
+    # still brackets the read with the current generation and cache epoch checks.
+    return True
 
 # load_prior_consecutive 最多回看多少个已存在的日分区 (缺列时继续往前找的上限)
 _PRIOR_PARTITION_SCAN = 10
@@ -96,16 +187,26 @@ class ScreenerService:
 
     @staticmethod
     def clear_history_cache(asset_type: str | None = None) -> None:
-        """清空进程级 _history_cache (TTL 缓存)。
+        """清空进程级历史窗口缓存并使对应的在途计算失效。
 
         清除数据后调用, 避免内存里的旧历史窗口残留导致策略/看板仍命中旧数据。
         """
+        global _other_history_epoch
         if asset_type is None:
-            _history_cache.clear()
-        else:
-            for key in list(_history_cache):
-                if key[0] == asset_type:
-                    _history_cache.pop(key, None)
+            with _history_epoch_lock:
+                for key in _history_epochs:
+                    _history_epochs[key] += 1
+                _other_history_epoch += 1
+            for work in _history_work.values():
+                work.clear()
+            _other_history_work.clear()
+            return
+        with _history_epoch_lock:
+            if asset_type in _history_epochs:
+                _history_epochs[asset_type] += 1
+            else:
+                _other_history_epoch += 1
+        _history_work.get(asset_type, _other_history_work).clear()
 
     def _assert_integrity(self, end: date, *, enriched_only=False) -> None:
         from app.services.daily_health import assert_usable
@@ -278,38 +379,76 @@ class ScreenerService:
     def _load_enriched_history(self, target_date: date, lookback_days: int) -> pl.DataFrame:
         """读取目标日期之前的基础行情数据, 供历史窗口策略使用。
 
-        优先从 repo 内存缓存获取 (启动时已预计算), 命中时 0ms。
-        缓存 miss 时走 scan_parquet + compute_indicators 慢路径。
+        保留 repo 的预计算窗口语义; 相同冷窗口由 SharedWork 合并, 并按
+        repo、市场、日期、数据世代和 lookback 独立缓存。
         """
-        self._assert_integrity(target_date, enriched_only=True)
-        # 优先级 1: repo 级预计算缓存 (启动时 _refresh_enriched 已计算完整历史; 仅 stock)
-        t0 = time.perf_counter()
-        if self.asset_type == "stock":
-            cached = self.repo.get_enriched_history(target_date, lookback_days)
+        for _ in range(_HISTORY_CACHE_RETRIES):
+            self._assert_integrity(target_date, enriched_only=True)
+            generation, snapshot = _history_generation(self.repo, self.asset_type, target_date)
+            epoch = _history_epoch(self.asset_type)
+            cache_key = (
+                _history_repo_key(self.repo), self.asset_type, target_date, generation, lookback_days,
+            )
+
+            repo_cache_started = time.perf_counter()
+            cached = self._load_repo_history_cache(target_date, lookback_days, generation, snapshot)
             if cached is not None and not cached.is_empty():
-                # JOIN instruments (repo 缓存不含 name 等列)
-                instruments = self.repo.get_instruments_asset(self.asset_type)
-                if instruments is not None and not instruments.is_empty() and "name" not in cached.columns:
-                    inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"]
-                                 if c in instruments.columns]
-                    cached = cached.join(instruments.select(inst_cols), on="symbol", how="left")
-                elapsed = (time.perf_counter() - t0) * 1000
+                if not _history_context_is_current(
+                    self.repo, self.asset_type, target_date, generation, epoch,
+                ):
+                    continue
+                elapsed = (time.perf_counter() - repo_cache_started) * 1000
                 logger.info("_load_enriched_history(%s, %d): repo cache hit, %.1fms, %d rows",
                             target_date, lookback_days, elapsed, len(cached))
                 return cached
 
-        # 优先级 2: 进程级 history_cache (之前的 TTL 缓存)
-        cache_key = (self.asset_type, target_date, lookback_days)
-        now = time.monotonic()
-        ttl_cached = _history_cache.get(cache_key)
-        if ttl_cached is not None:
-            ts, cached_df = ttl_cached
-            if now - ts < _HISTORY_CACHE_TTL:
-                logger.debug("history TTL cache hit: %s lookback=%d", target_date, lookback_days)
-                return cached_df
-            del _history_cache[cache_key]
+            def compute_window(
+                generation=generation, epoch=epoch, target_date=target_date,
+                lookback_days=lookback_days,
+            ) -> pl.DataFrame:
+                frame = self._compute_enriched_history(target_date, lookback_days)
+                if not _history_context_is_current(
+                    self.repo, self.asset_type, target_date, generation, epoch,
+                ):
+                    raise _HistoryCacheInvalidatedError
+                return frame
 
-        # 优先级 3: scan_parquet + compute_indicators (慢路径, ~5s)
+            try:
+                worker = _history_work.get(self.asset_type, _other_history_work)
+                result = worker.run(cache_key, compute_window, ttl_s=_HISTORY_CACHE_TTL)
+            except _HistoryCacheInvalidatedError:
+                continue
+            if _history_context_is_current(
+                self.repo, self.asset_type, target_date, generation, epoch,
+            ):
+                return result
+        raise WorkBusyError("历史行情正在更新，请稍后重试")
+
+    def _load_repo_history_cache(
+        self, target_date: date, lookback_days: int, generation: str | None, snapshot,
+    ) -> pl.DataFrame | None:
+        """Keep the original repo warm-cache window semantics, with a generation guard."""
+        if self.asset_type != "stock":
+            return None
+        getter = getattr(self.repo, "get_enriched_history", None)
+        if not callable(getter) or not _repo_history_cache_matches(
+            self.repo, target_date, generation, snapshot,
+        ):
+            return None
+        cached = getter(target_date, lookback_days)
+        if cached is None or cached.is_empty():
+            return None
+
+        instruments = self.repo.get_instruments_asset(self.asset_type)
+        if instruments is not None and not instruments.is_empty() and "name" not in cached.columns:
+            inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"]
+                         if c in instruments.columns]
+            cached = cached.join(instruments.select(inst_cols), on="symbol", how="left")
+        return cached
+
+    def _compute_enriched_history(self, target_date: date, lookback_days: int) -> pl.DataFrame:
+        """Cold path: scan source partitions, compute indicators, and trim the window."""
+        t0 = time.perf_counter()
         logger.warning("_load_enriched_history cache miss, computing indicators (%s, %d)...",
                        target_date, lookback_days)
         from app.indicators.pipeline import (
@@ -358,9 +497,7 @@ class ScreenerService:
             if "name" not in df_full.columns:
                 df_full = df_full.join(instruments.select(inst_cols), on="symbol", how="left")
 
-        # 裁剪掉 warmup 部分, 只保留 lookback 范围 (减少 group_by 开销)。
-        # 按交易日计数: 从数据里实际存在的交易日序列取最后 lookback_days 个交易日,
-        # 不能用 timedelta(days=N) (自然日), 否则周末/节假日会让窗口偏少, 与回测不一致。
+        # 按真实交易日裁剪为 lookback 窗口, 保持策略所需的 as-of 语义。
         if "date" in df_full.columns:
             trading_dates = df_full["date"].unique().sort()
             if len(trading_dates) > lookback_days:
@@ -368,24 +505,11 @@ class ScreenerService:
             else:
                 lookback_start = trading_dates[0]
             df_full = df_full.filter(pl.col("date") >= lookback_start)
-
         df_full = df_full.sort(["symbol", "date"])
 
         elapsed = (time.perf_counter() - t0) * 1000
         logger.info("_load_enriched_history(%s, %d): computed in %.1fms, %d rows",
                     target_date, lookback_days, elapsed, len(df_full))
-
-        _history_cache[cache_key] = (now, df_full)
-        # TTL 先清一轮; 仍超上限时按最旧无条件淘汰 — 否则两分钟内出现 >10 个
-        # 不同 (asset_type, date, lookback) 键时全部新鲜、零逐出, 数 GB 宽帧驻留
-        if len(_history_cache) > 10:
-            expired = [k for k, (ts, _) in _history_cache.items() if now - ts > _HISTORY_CACHE_TTL]
-            for k in expired:
-                del _history_cache[k]
-            while len(_history_cache) > 10:
-                oldest = min(_history_cache, key=lambda k: _history_cache[k][0])
-                del _history_cache[oldest]
-
         return df_full
 
     def run(

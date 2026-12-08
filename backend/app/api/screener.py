@@ -308,17 +308,21 @@ _LIVE_QUOTE_FIELDS: tuple[str, ...] = (
 )
 
 
-def _live_quote_overlay(repo) -> tuple[dict[str, dict[str, Any]], str | None]:
+def _live_quote_overlay(repo, quote_service=None) -> tuple[dict[str, dict[str, Any]], str | None]:
     """当前实时 enriched 快照的展示字段: ({symbol: row}, 日期字符串)。
 
     缓存为空 (启动预热中) 或 repo 不支持该接口时返回空映射, 调用方原样返回
     策略结果 —— 拿不到实时数据时不能伪造新价格。
     """
-    loader = getattr(repo, "get_enriched_latest", None)
-    if not callable(loader):
-        return {}, None
+    display = getattr(quote_service, "get_display_enriched", None)
     try:
-        frame, cache_date = loader()
+        if callable(display):
+            frame, cache_date = display("stock")
+        else:
+            loader = getattr(repo, "get_enriched_latest", None)
+            if not callable(loader):
+                return {}, None
+            frame, cache_date = loader()
     except Exception:  # noqa: BLE001 — 展示层增强绝不打断缓存读取
         logger.debug("live quote overlay unavailable", exc_info=True)
         return {}, None
@@ -389,7 +393,7 @@ def _cached_with_live_quotes(request: Request) -> dict:
     if not results and not ever_rows:
         return cached
 
-    overlay, live_date = _live_quote_overlay(request.app.state.repo)
+    overlay, live_date = _live_quote_overlay(request.app.state.repo, getattr(request.app.state, "quote_service", None))
     if not overlay:
         return cached
 
@@ -690,7 +694,7 @@ def get_cached(
 
         # Preserve the daily endpoint's same-date live quote display, while minute rows
         # retain their strategy-computed bar values.
-        overlay, live_date = _live_quote_overlay(request.app.state.repo)
+        overlay, live_date = _live_quote_overlay(request.app.state.repo, getattr(request.app.state, "quote_service", None))
         ordered: dict[str, dict] = {}
         for sid, (_, result) in sorted(
             candidates.items(), key=lambda item: (item[1][0], item[0]), reverse=True,

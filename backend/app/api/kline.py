@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import anyio
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
+from app.data_providers.base import ProviderRequestError
 from app.db_safe import is_valid_ext_ident
 from app.indicators.pipeline import compute_enriched_single
 from app.market_time import cn_now, cn_today, in_continuous_session
@@ -618,8 +619,11 @@ def _latest_live_candle(
 ) -> dict | None:
     """从内存缓存读取单只标的的当日实时 enriched 行。"""
 
-    if asset_type == "stock":
-        qs = getattr(request.app.state, "quote_service", None)
+    qs = getattr(request.app.state, "quote_service", None)
+    display_quotes = getattr(qs, "get_display_enriched", None)
+    if asset_type in {"stock", "etf", "index"} and display_quotes:
+        df_today, enriched_date = display_quotes(asset_type, refresh=refresh_asset)
+    elif asset_type == "stock":
         if not qs:
             return None
         df_today, enriched_date = qs.get_enriched_today()
@@ -1451,8 +1455,10 @@ async def repair_minute_gaps(request: Request, body: dict):
     repo = request.app.state.repo
     if any(repo.resolve_asset_type(symbol) != "stock" for symbol in symbols):
         raise HTTPException(status_code=400, detail="分钟缺口补拉仅支持股票, ETF 和指数请使用各自的数据入口")
+    quotes = getattr(request.app.state, "quote_service", None)
     return await trigger_minute_sync(
         repo, request.app.state.capabilities, override_days=10, repair_symbols=symbols, repair_targets=repair_targets or None,
+        on_minute_updated=getattr(quotes, "notify_data_updated", None),
     )
 
 
@@ -1585,13 +1591,24 @@ async def trigger_minute_sync(
                         for group_index, (day, group) in enumerate(repair_targets.items()):
                             on_chunk = partial(_on_chunk, group_index=group_index)
                             on_chunk(0, 1, day.isoformat())
-                            added += kline_sync.sync_and_persist_minute(
-                                group, repo, capset, repair_date=day, asset_type="stock", on_chunk_done=on_chunk,
-                                expected_source=source,
-                            )
-                            remaining += minute_gaps.count_remaining_gaps(
-                                repo.store.data_dir / "kline_minute", day, group, cn_now(),
-                            )
+                            minute_dir = repo.store.data_dir / "kline_minute"
+                            provider_error = None
+                            try:
+                                added += kline_sync.sync_and_persist_minute(
+                                    group, repo, capset, repair_date=day, asset_type="stock", on_chunk_done=on_chunk,
+                                    expected_source=source,
+                                )
+                            except ProviderRequestError as exc:
+                                provider_error = exc
+                            gap_count = minute_gaps.count_remaining_gaps(minute_dir, day, group, cn_now())
+                            if gap_count:
+                                recovered = kline_sync.repair_today_stock_minutes_from_full_source(repo, day, group)
+                                if recovered:
+                                    added += recovered
+                                    gap_count = minute_gaps.count_remaining_gaps(minute_dir, day, group, cn_now())
+                            if provider_error and gap_count:
+                                raise provider_error
+                            remaining += gap_count
                         return {"minute_rows": added, "remaining_gaps": remaining,
                                 "requested_gaps": sum(map(len, repair_targets.values()))}
                     if date_range is not None:
@@ -1631,6 +1648,8 @@ async def trigger_minute_sync(
                     message = f"分钟数据源没有返回 {day} 的有效记录，预计仍缺 {result['minute_missing']} 根"
             elif repair_targets:
                 message = f"新增 {written} 根分钟 K，复查 {result['requested_gaps']} 条，仍有 {result['remaining_gaps']} 条缺口"
+                if written and on_minute_updated is not None:
+                    on_minute_updated("minute")
             elif repair_symbols is not None:
                 message = f"缺口分钟补拉完成, 写入 {written} 行; 是否补齐以体检结果为准"
             elif date_range is not None:

@@ -1752,6 +1752,33 @@ def _valid_reload_minutes(
     )
 
 
+def repair_today_stock_minutes_from_full_source(repo: KlineRepository, trade_date: date, symbols: list[str]) -> int:
+    """Fill only missing stock minutes using the configured, raw-price full-market source."""
+    data_dir = repo.store.data_dir
+    now = cn_now()
+    if not symbols or trade_date != now.date() or not minute_adjust.minute_basis_is_raw(data_dir):
+        return 0
+    provider_name = preferences.get_full_minute_data_provider()
+    provider, _, error = _resolve_full_minute_provider(provider_name)
+    if error or not getattr(provider, "full_minute_requires_raw_basis", False):
+        return 0
+
+    frame, _ = fetch_intraday_custom_batch(provider, provider_name, symbols)
+    start, end = _minute_date_window(trade_date, trade_date, now)
+    frame = _valid_reload_minutes(frame, symbols, start, end)
+    if frame.is_empty():
+        return 0
+    with repo._write_lock:
+        if (
+            preferences.get_full_minute_data_provider() != provider_name
+            or not minute_adjust.minute_basis_is_raw(data_dir)
+        ):
+            return 0
+        written = _write_minute_partition(frame, data_dir / "kline_minute", missing_only=True)
+    logger.info("当日分钟线备用源 %s 补齐 %d 根 (%d 只)", provider_name, written, len(symbols))
+    return written
+
+
 def _merge_reloaded_minute_day(existing: pl.DataFrame, incoming: pl.DataFrame) -> tuple[pl.DataFrame, int, int]:
     """只更新源返回且确有变化的分钟，保留缺省成交额和已有扩展列。"""
     if incoming.is_empty():

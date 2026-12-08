@@ -46,6 +46,23 @@ def test_complete_etf_catalog_does_not_include_local_subscription_codes(monkeypa
     assert market_catalog.read_catalog(repo, "etf") == {"rows": [official], "complete": True}
 
 
+def test_index_catalog_keeps_partial_results_without_stacking_transport_timeouts():
+    provider = FuyaoProvider()
+    calls = []
+
+    def tag_catalog(tag):
+        calls.append(tag)
+        raise FuyaoError("transport error", transport=True)
+
+    provider._client = SimpleNamespace(
+        ticker_catalog=lambda asset_type: [{"thscode": "000001.SH", "name": "上证指数"}],
+        index_catalog=tag_catalog,
+    )
+    rows, complete = provider.get_market_catalog("index")
+    assert not complete and [row["symbol"] for row in rows] == ["000001.SH"]
+    assert calls == ["cn_concept"]
+
+
 def test_catalog_snapshot_isolates_bad_symbols_and_supports_bse():
     provider = FuyaoProvider()
     calls = []

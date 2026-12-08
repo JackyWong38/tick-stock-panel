@@ -6,7 +6,7 @@
   - 后台线程轮询 TickFlow get_by_universes(["CN_Equity_A", "CN_ETF"]) + 核心指数按码拉取
     (自定义源走 provider.get_realtime() + 可选 get_realtime_indices() 指数补充)
   - 拉取行情 → 写 kline_daily (不复权) + 增量计算 enriched → 写盘 + 更新缓存
-  - _enriched_cache 是唯一的盘中数据源 (OHLCV + 全套技术指标)
+  - 盘中指标使用 _enriched_cache；批量同步接管分区期间，展示端读取独立的内存报价
   - _live_agg_cache 是递推状态 (只加载一次, 盘中不变)
 
 数据流 (每轮 ~15s):
@@ -307,6 +307,9 @@ class QuoteService:
         # 与 _enabled 不同 — pause 不改 preferences、不 stop 线程, 仅让轮询循环跳过取数;
         # 进程重启后 _paused 归零, 从 preferences 恢复真实开关态, 无"假关闭"副作用。
         self._paused = False
+        self._publication_lock = threading.Lock()
+        self._persistence_holds = 0
+        self._display_quotes: dict[str, tuple[pl.DataFrame, date]] = {}
         self._interval = self.DEFAULT_INTERVAL
         self._thread: threading.Thread | None = None
         self._repo = None          # 延迟注入, 避免循环导入
@@ -460,6 +463,20 @@ class QuoteService:
             yield
         finally:
             self.resume()
+
+    @contextmanager
+    def suspend_persistence(self):
+        """Keep quote polling available while a pipeline owns historical partitions."""
+        with self._publication_lock:
+            self._persistence_holds += 1
+        try:
+            yield
+        finally:
+            with self._publication_lock:
+                self._persistence_holds -= 1
+                if not self._persistence_holds:
+                    with self._lock:
+                        self._display_quotes.clear()
 
     def boot_check(self) -> None:
         """启动时检查 preferences，若 enabled 则自动启动。
@@ -661,13 +678,25 @@ class QuoteService:
             return pl.DataFrame(), None
         return self._repo.get_enriched_latest()
 
+    def get_display_enriched(self, asset_type: str, *, refresh: bool = True) -> tuple[pl.DataFrame, date | None]:
+        """Display current raw quotes during historical writes; don't publish indicators from them."""
+        with self._lock:
+            snapshot = self._display_quotes.get(asset_type)
+        if snapshot is not None and snapshot[1] == cn_today() and self._is_continuous_trading():
+            return snapshot
+        if asset_type == "stock":
+            return self.get_enriched_today()
+        if not self._repo:
+            return pl.DataFrame(), None
+        return self._repo.get_enriched_latest_asset(asset_type, refresh=refresh)
+
     def get_quotes_compat(self) -> pl.DataFrame:
         """兼容接口: 返回行情 DataFrame (用于盘中策略等需要 last_price/prev_close 的场景)。
 
         从 _enriched_cache 取 today 的数据, 只选行情基础列, 补上 last_price 别名。
         不返回指标列, 避免 JOIN live_agg 时列名冲突。
         """
-        df, _ = self.get_enriched_today()
+        df, _ = self.get_display_enriched("stock")
         if df.is_empty():
             return df
 
@@ -752,6 +781,7 @@ class QuoteService:
         self._fetch_quotes(
             final=is_final,
             final_boundary_ms=self._final_boundary_ms(phase) if is_final else None,
+            wait_for_current=False,
         )
         return self.status()
 
@@ -765,7 +795,7 @@ class QuoteService:
         # _thread 指向新线程/None 时, 老循环在下一轮检查点自行退出。
         while self._running and self._enabled and self._thread is threading.current_thread():
             try:
-                # 管道/数据修正运行期间临时暂停取数, 防止与管道写同一批 parquet 竞态。
+                # 切换源与独占修复可暂停取数。普通管道同步期间继续轮询并更新展示。
                 # 线程继续存活 + 分片 sleep, resume() 后即时恢复, 无需重启线程。
                 if not self._paused:
                     phase = self._market_phase()
@@ -824,14 +854,18 @@ class QuoteService:
         if self._final_sync_failed and any(k[0] != today for k in self._final_sync_failed):
             self._final_sync_failed = {k: v for k, v in self._final_sync_failed.items() if k[0] == today}
 
-    def _fetch_quotes(self, *, final: bool = False, final_boundary_ms: int | None = None) -> bool:
+    def _fetch_quotes(
+        self, *, final: bool = False, final_boundary_ms: int | None = None, wait_for_current: bool = True,
+    ) -> bool:
         """拉取行情。加锁串行化 (后台轮询 vs 手动 refresh)。返回本轮是否成功更新。
 
         final_boundary_ms: final 定版的边界时间戳 (ms)。传入时快照时间戳未达边界
         的本轮不落盘 (见 _process_full_market_records)。
         """
         self._cleanup_day_scoped_state()
-        with self._fetch_lock:
+        if not self._fetch_lock.acquire(blocking=wait_for_current):
+            return False
+        try:
             if self._paused:
                 return False
             from app.services import preferences
@@ -850,6 +884,8 @@ class QuoteService:
             self._last_quote_key = key
             self._last_quote_outcome = updated
             self._last_quote_completed = time.perf_counter()
+        finally:
+            self._fetch_lock.release()
         # 监控评估移出取数锁执行: 评估输入是本轮快照 (daily_df/quote_extra),
         # 离锁执行结果不变; 时序不变式 (enriched 替换后才评估) 仍由调用顺序保证。
         if snapshot is not None:
@@ -1103,7 +1139,6 @@ class QuoteService:
         只更新展示缓存, 不写 daily/enriched、不评估监控 —— 防止收盘后数据源仍
         返回竞价前旧价时把陈旧收盘价固化到当日分区。
         """
-        from app.services import preferences
         all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
         core_index_symbols = set(CORE_INDEX_SYMBOLS)
         all_index_symbols.update(core_index_symbols)
@@ -1167,6 +1202,32 @@ class QuoteService:
             self._broadcast_quote_updated()
             return
 
+        with self._publication_lock:
+            if self._persistence_holds:
+                self._publish_display_quotes(stock_records, etf_records, index_records)
+                if confirmed_final:
+                    self._last_final_confirmed = False
+                return None
+            return self._publish_quote_partitions(stock_records, etf_records, index_records, fetched_at, partial_assets)
+
+    def _publish_display_quotes(self, stocks: list[dict], etfs: list[dict], indices: list[dict]) -> None:
+        for asset, records in (("stock", stocks), ("etf", etfs), ("index", indices)):
+            bars = self._build_daily(records)
+            if bars.is_empty():
+                continue
+            raw = [pl.col(col).alias(f"raw_{col}") for col in ("close", "high", "low") if col in bars.columns]
+            bars = bars.with_columns(raw)
+            extra = self._build_quote_extra(records)
+            if not extra.is_empty():
+                bars = bars.join(extra, on="symbol", how="left")
+            with self._lock:
+                previous = self._display_quotes.get(asset)
+                if previous is not None and previous[1] == cn_today():
+                    bars = pl.concat([previous[0], bars], how="diagonal_relaxed").unique("symbol", keep="last")
+                self._display_quotes[asset] = (bars, cn_today())
+        self._broadcast_quote_updated()
+
+    def _publish_quote_partitions(self, stock_records, etf_records, index_records, fetched_at, partial_assets):
         # 轮询放量状态更新 (volume_delta 规则的差值来源)
         self._update_volume_delta(stock_records, fetched_at)
 

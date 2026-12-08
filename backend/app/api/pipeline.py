@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures as _cf
 import logging
+from contextlib import nullcontext
 
 from fastapi import APIRouter, HTTPException, Request
 
+from app.api.data import invalidate_storage_cache
 from app.jobs import daily_pipeline
 from app.services.pipeline_jobs import (
     JobCancelledError,
@@ -15,8 +17,6 @@ from app.services.pipeline_jobs import (
     run_with_capacity,
     try_acquire_run_slot,
 )
-from app.api.data import invalidate_storage_cache
-
 # 长时间任务专用线程池（隔离于 FastAPI 默认线程池，防止阻塞请求处理）
 _long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="long-task")
 
@@ -48,7 +48,7 @@ async def trigger_pipeline_job(repo, capset, quote_service=None) -> dict:
 
 
 async def _submit_job(repo, quote_service, make_run) -> dict:
-    """任务化执行公共机制: 单飞 create → 重任务槽 → 行情暂停 → 缓存失效。
+    """任务化执行公共机制: 单飞 create → 重任务槽 → 隔离写盘 → 缓存失效。
 
     make_run(progress) 返回实际执行闭包(阻塞 IO + CPU, 在 executor 里跑)。
     盘后管道与独立除权因子同步共用 —— 两者写同一批 parquet, 必须共享
@@ -75,19 +75,16 @@ async def _submit_job(repo, quote_service, make_run) -> dict:
         if not try_acquire_run_slot(job_id):
             job_store.fail(job_id, "已有数据任务在运行(或上一次任务卡死未结束),请稍后再试")
             return
-        # 任务运行期间暂停实时行情取数, 防止覆写同一批 parquet 竞态
         qs = quote_service
         try:
             loop = asyncio.get_event_loop()
 
             def _run() -> dict:
-                try:
-                    if qs:
-                        with qs.paused():
-                            return run()
-                    return run()
-                finally:
-                    repo.refresh_cache()
+                with qs.suspend_persistence() if qs else nullcontext():
+                    try:
+                        return run()
+                    finally:
+                        repo.refresh_cache()
 
             result = await loop.run_in_executor(_long_task_executor, run_with_capacity, job_id, _run)
             job_store.succeed(job_id, result)

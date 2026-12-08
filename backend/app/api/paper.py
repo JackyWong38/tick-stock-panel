@@ -159,7 +159,8 @@ def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     qs = getattr(request.app.state, "quote_service", None)
     if qs is not None and acc.get("status") == "active":
         try:
-            enriched, enriched_date = qs.get_enriched_today()
+            display = getattr(qs, "get_display_enriched", None)
+            enriched, enriched_date = display("stock") if callable(display) else qs.get_enriched_today()
             from app.market_time import cn_today
             if not enriched.is_empty() and enriched_date == cn_today() and ov.get("holdings"):
                 snapshot = dict(zip(enriched["symbol"].to_list(), enriched["raw_close"].to_list(), strict=False))
@@ -284,7 +285,8 @@ def compare_accounts(request: Request):
     qs = getattr(request.app.state, "quote_service", None)
     if qs is not None:
         try:
-            enriched, enriched_date = qs.get_enriched_today()
+            display = getattr(qs, "get_display_enriched", None)
+            enriched, enriched_date = display("stock") if callable(display) else qs.get_enriched_today()
             from app.market_time import cn_today
             if not enriched.is_empty() and enriched_date == cn_today():
                 live_snapshot = dict(
