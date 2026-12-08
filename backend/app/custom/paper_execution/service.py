@@ -14,8 +14,11 @@ from pathlib import Path
 
 import polars as pl
 
+from app.enriched_generation import EnrichedGenerationUnavailableError
 from app.market_time import CN_TZ, cn_now, in_continuous_session
+from app.services.daily_health import DailyIntegrityError
 from app.services.fs_utils import atomic_write_text
+from app.services.shared_work import WorkBusyError
 from app.strategy import paper, paper_auto
 from app.strategy.paper import STRATEGY_EXECUTION_SOURCE_PREFIX
 
@@ -567,16 +570,25 @@ class ExecutionService:
                     last_bar=day.isoformat(), status="running", message="当日逐股信号已处理"
                 )
         except Exception as exc:  # noqa: BLE001 — 金融计算无法确定时停用该绑定
-            logger.warning(
-                "paper execution paused for %s: %s", state["account"], type(exc).__name__, exc_info=True
+            retryable = (
+                isinstance(exc, (EnrichedGenerationUnavailableError, WorkBusyError))
+                and not isinstance(exc, DailyIntegrityError)
             )
-            state.update(
-                enabled=False,
-                status="blocked",
-                message=str(exc)
-                if isinstance(exc, ValueError)
-                else "策略跟单计算或存储失败，请检查数据与后端日志后恢复",
-            )
+            if retryable:
+                # The next tick rebuilds the input from current data and repeats execution checks.
+                logger.debug("paper execution waiting for fresh data for %s: %s", state["account"], exc)
+                state.update(status="waiting", message="行情指标正在更新或暂不可读，等待下一轮重新评估")
+            else:
+                logger.warning(
+                    "paper execution paused for %s: %s", state["account"], type(exc).__name__, exc_info=True
+                )
+                state.update(
+                    enabled=False,
+                    status="blocked",
+                    message=str(exc)
+                    if isinstance(exc, (ValueError, DailyIntegrityError))
+                    else "策略跟单计算或存储失败，请检查数据与后端日志后恢复",
+                )
         state["checked_at"] = now.isoformat()
         self._save(state)
 

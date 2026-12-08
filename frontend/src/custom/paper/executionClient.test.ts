@@ -1,9 +1,16 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { executionApi } from './executionClient'
+import { executionApi, executionStatusLabel } from './executionClient'
 import { ApiError } from '@/lib/api'
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('distinguishes a system block, a manual pause and an enabled binding waiting for data', () => {
+  expect(executionStatusLabel({ enabled: false, status: 'blocked' })).toBe('已阻止执行')
+  expect(executionStatusLabel({ enabled: false, status: 'paused' })).toBe('已暂停')
+  expect(executionStatusLabel({ enabled: true, status: 'waiting' })).toBe('等待评估')
+})
+
 it('uses account-scoped extension requests and preserves authentication status', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: '认证失败' }), { status: 401 }))
   vi.stubGlobal('fetch', fetcher)

@@ -9,8 +9,11 @@ import pytest
 
 from app.custom.paper_execution.service import ExecutionService
 from app.data_providers.base import ProviderRequestError
+from app.enriched_generation import EnrichedGenerationUnavailableError
 from app.market_time import CN_TZ
 from app.services import kline_sync
+from app.services.daily_health import DailyIntegrityError
+from app.services.shared_work import WorkBusyError
 from app.strategy import config, paper, paper_auto
 from app.strategy.engine import StrategyDataContext, StrategyEngine
 
@@ -207,6 +210,49 @@ def test_intraday_waits_for_stale_or_missing_symbol_quotes(env):
 
     assert paper.load_orders(env.root) == []
     assert env.service.get("default")["status"] == "waiting"
+
+
+@pytest.mark.parametrize("error", [EnrichedGenerationUnavailableError, WorkBusyError])
+def test_transient_history_conflict_waits_then_retries_on_next_quote(env, monkeypatch, error):
+    now = NOW.replace(hour=10, minute=15)
+    set_intraday_quotes(env, now)
+    bind_intraday(env)
+    load_context = env.screener.build_strategy_context
+
+    def during_publication(*_args, **_kwargs):
+        raise error("test history update in progress")
+
+    monkeypatch.setattr(env.screener, "build_strategy_context", during_publication)
+    env.service.tick(now)
+    binding = env.service.get("default")
+    assert binding["enabled"] is True
+    assert binding["status"] == "waiting"
+    assert binding["last_bar"] is None
+    assert paper.load_orders(env.root) == []
+
+    monkeypatch.setattr(env.screener, "build_strategy_context", load_context)
+    next_tick = now + timedelta(seconds=15)
+    set_intraday_quotes(env, next_tick)
+    env.service.tick(next_tick)
+    assert env.service.get("default")["status"] == "running"
+    assert len(paper.load_orders(env.root)) == 2
+
+
+def test_known_daily_integrity_issue_still_blocks_execution(env, monkeypatch):
+    now = NOW.replace(hour=10, minute=15)
+    set_intraday_quotes(env, now)
+    bind_intraday(env)
+
+    def corrupted_history(*_args, **_kwargs):
+        raise DailyIntegrityError("日K缺少需要修复的分区")
+
+    monkeypatch.setattr(env.screener, "build_strategy_context", corrupted_history)
+    env.service.tick(now)
+    binding = env.service.get("default")
+    assert binding["enabled"] is False
+    assert binding["status"] == "blocked"
+    assert "需要修复" in binding["message"]
+    assert paper.load_orders(env.root) == []
 
 
 def test_minute_filter_can_only_be_previewed_for_intraday_execution(env):

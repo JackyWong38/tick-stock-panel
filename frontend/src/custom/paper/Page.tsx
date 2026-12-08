@@ -33,7 +33,7 @@ import { toast } from '@/components/Toast'
 import { FeishuPushModal } from './FeishuPushModal'
 import { GroupBatchModal } from './GroupBatchModal'
 import { StrategyExecutionPanel } from './StrategyExecutionPanel'
-import { executionApi, executionListKey } from './executionClient'
+import { executionApi, executionListKey, executionStatusLabel } from './executionClient'
 import { fillPoint, orderPoint, PaperExecutionLine, PaperStockButton, roundPoints, tradeReasonText } from './tradeDetails'
 
 const ORDER_TYPE_LABEL: Record<string, string> = {
@@ -1729,6 +1729,7 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                   <tbody>
                     {sorted.map((r, i) => {
                       const open = expanded === r.account
+                      const binding = executionByAccount.get(r.account)
                       return (
                         <Fragment key={r.account}>
                           <tr
@@ -1743,8 +1744,8 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                             <td className="py-2">
                               <div className="flex items-center gap-1.5">
                                 <span className="max-w-44 truncate text-xs font-medium">{r.name}</span>
-                                {executionByAccount.has(r.account) && <span className="max-w-36 truncate rounded-full bg-accent/10 px-1.5 py-px text-[9px] leading-4 text-accent" title={executionByAccount.get(r.account)!.message}>
-                                  {executionByAccount.get(r.account)!.name} · {executionByAccount.get(r.account)!.enabled ? '参数跟单' : '已暂停'}
+                                {binding && <span className={cn('max-w-36 truncate rounded-full px-1.5 py-px text-[9px] leading-4', binding.status === 'blocked' ? 'bg-warning/15 text-warning' : 'bg-accent/10 text-accent')} title={binding.message}>
+                                  {binding.name} · {executionStatusLabel(binding)}
                                 </span>}
                                 {r.status === 'frozen' && <span className="rounded-full bg-warning/15 px-1.5 py-px text-[9px] leading-4 text-warning">冻结</span>}
                                 {(r.auto_rules ?? []).slice(0, 2).map((ar, j) => (

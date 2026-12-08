@@ -6,7 +6,7 @@ import { QK } from '@/lib/queryKeys'
 import { StrategyOptions } from '@/components/StrategyOptions'
 import { useBacktestTask } from '@/lib/backtestTask'
 import { Modal } from '@/components/Modal'
-import { executionApi, executionKey, executionListKey, sourceFromReport, type ExecutionBinding, type ExecutionPreview, type ExecutionSource } from './executionClient'
+import { executionApi, executionKey, executionListKey, executionStatusLabel, sourceFromReport, type ExecutionBinding, type ExecutionPreview, type ExecutionSource } from './executionClient'
 
 const input = 'mt-1 w-full rounded-btn border border-border bg-base px-3 py-2 text-xs outline-none focus:border-accent/50'
 const button = 'rounded-btn border border-border px-3 py-1.5 text-xs hover:bg-elevated disabled:opacity-40'
@@ -150,7 +150,7 @@ export function StrategyExecutionPanel({ account }: { account: string }) {
     {query.isError && <div role="alert" className="text-xs text-danger">{query.error.message}<button className={`${button} ml-2`} onClick={() => query.refetch()}>重试</button></div>}
     {!query.isPending && !query.isError && !binding && <p className="text-[11px] leading-relaxed text-muted">绑定回测配置，按策略买点开仓、卖点平仓。直接读取逐股信号，支持多标的同时触发，运行不依赖页面保持打开。</p>}
     {binding && <>
-      <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="truncate text-xs font-medium">{binding.snapshot.name} · {binding.enabled ? '已启用' : binding.status === 'blocked' ? '已阻止执行' : '已暂停'}</div><p className="mt-1 text-[11px] leading-relaxed text-muted">{binding.message}</p>{binding.risk_message && <p className="mt-1 text-[11px] text-muted">{binding.risk_message}</p>}</div><button className={`${button} flex shrink-0 items-center gap-1`} disabled={toggle.isPending} onClick={() => toggle.mutate()}>{binding.enabled ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}{binding.enabled ? '暂停' : '恢复'}</button></div>
+      <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="truncate text-xs font-medium">{binding.snapshot.name} · {executionStatusLabel(binding)}</div><p className="mt-1 text-[11px] leading-relaxed text-muted">{binding.message}</p>{binding.risk_message && <p className="mt-1 text-[11px] text-muted">{binding.risk_message}</p>}</div><button className={`${button} flex shrink-0 items-center gap-1`} disabled={toggle.isPending} onClick={() => toggle.mutate()}>{binding.enabled ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}{binding.enabled ? '暂停' : '恢复'}</button></div>
       <div className="text-[10px] text-muted">最近处理信号日：{binding.last_bar || '尚未处理'} · 快照 {binding.revision.slice(0, 10)}</div>
       <details><summary className="cursor-pointer text-xs text-accent">参数与差异</summary><div className="mt-2"><SnapshotDetails preview={binding} /></div></details>
       <p className="text-[10px] leading-relaxed text-muted">请勿在本账户手动下单或启用旧规则；检测到其他来源委托会暂停跟单。暂停不撤销已有委托，请在订单列表处理。</p>

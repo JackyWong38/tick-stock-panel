@@ -59,7 +59,7 @@ it('previews the selected candidate and binds exactly the reviewed revision', as
   await click('确认参数并启用跟单')
   expect(executionApi.bind).toHaveBeenCalledWith('account-a', { candidate_id: 'candidate' }, preview.revision, false)
   expect(document.querySelector('[role="dialog"]')).toBeNull()
-  expect(host.textContent).toContain('示例策略 · 已启用')
+  expect(host.textContent).toContain('示例策略 · 等待评估')
 })
 
 it('clears a reviewed snapshot when source changes and resets the dialog when reopened', async () => {

@@ -76,6 +76,12 @@ export interface ExecutionBinding extends ExecutionPreview {
   events: Array<{ at: string; symbol: string; side: string; reason: string; message: string; order_id?: string }>
 }
 
+export function executionStatusLabel({ enabled, status }: Pick<ExecutionBinding, 'enabled' | 'status'>): string {
+  if (status === 'blocked') return '已阻止执行'
+  if (!enabled) return '已暂停'
+  return status === 'waiting' ? '等待评估' : '已启用'
+}
+
 export const executionListKey = ['custom', 'paper-execution', 'bindings'] as const
 
 export const executionKey = (account: string) => ['custom', 'paper-execution', 'state', account] as const
@@ -105,7 +111,7 @@ async function request<T>(account: string | null, endpoint: string, method = 'GE
 }
 
 export const executionApi = {
-  list: () => request<{ bindings: Array<{ account: string; name: string; enabled: boolean; status: string; message: string }> }>('default', 'bindings'),
+  list: () => request<{ bindings: Array<{ account: string; name: string } & Pick<ExecutionBinding, 'enabled' | 'status' | 'message'>> }>('default', 'bindings'),
   state: (account: string) => request<{ binding: ExecutionBinding | null }>(account, 'state'),
   preview: (account: string, source: ExecutionSource) => request<ExecutionPreview>(account, 'preview', 'POST', source),
   bind: (account: string, source: ExecutionSource, revision: string, disableLegacy: boolean) =>
