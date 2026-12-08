@@ -464,23 +464,25 @@ class ExecutionService:
         return acc, paper.load_positions(self.data_dir, account), orders
 
     def tick(self, now: datetime | None = None) -> None:
-        now = (now or cn_now()).astimezone(CN_TZ)
+        fixed_now = now.astimezone(CN_TZ) if now is not None else None
         if self.stopping.is_set():
             return
-        with self.lock:
-            # 只在有绑定时读行情；同快照同日策略执行一次，账户间扇出。
-            results: dict = {}
-            for path in sorted(self.root.glob("*.json")):
+        # Reuse matching results within this batch, but let status reads and user changes
+        # enter between accounts instead of blocking behind the full batch.
+        results: dict = {}
+        for path in sorted(self.root.glob("*.json")):
+            with self.lock:
                 if self.stopping.is_set():
                     break
                 try:
                     state = self._load(path.stem)
                     if state and state["enabled"]:
-                        self._tick_account(state, now, results)
+                        self._tick_account(state, fixed_now, results)
                 except Exception:
                     logger.exception("paper execution failed for account %s", path.stem)
 
-    def _tick_account(self, state: dict, now: datetime, results: dict) -> None:
+    def _tick_account(self, state: dict, fixed_now: datetime | None, results: dict) -> None:
+        now = fixed_now or cn_now()
         intraday = state["snapshot"].get("execution_mode") == "intraday"
         if intraday and not in_continuous_session(now):
             waiting = "等待下一个连续竞价时段"
@@ -502,12 +504,13 @@ class ExecutionService:
                         {s: i.get("price") for s, i in state["exits"].items()},
                         attempt_day=now.date().isoformat(),
                     )
-            self._risk_tick(state, now)
+            self._risk_tick(state, fixed_now)
             if intraday:
-                self._intraday_orders(state, now, results)
-                state["checked_at"] = now.isoformat()
+                self._intraday_orders(state, fixed_now, results)
+                state["checked_at"] = (fixed_now or cn_now()).isoformat()
                 self._save(state)
                 return
+            now = fixed_now or cn_now()
             day = now.date()
             if now.time() < time(15, 5) or now.weekday() >= 5:
                 state.update(status="waiting", message="等待交易日收盘确认；盘中仅检查保护性风控")
@@ -589,7 +592,7 @@ class ExecutionService:
                     if isinstance(exc, (ValueError, DailyIntegrityError))
                     else "策略跟单计算或存储失败，请检查数据与后端日志后恢复",
                 )
-        state["checked_at"] = now.isoformat()
+        state["checked_at"] = (fixed_now or cn_now()).isoformat()
         self._save(state)
 
     def _event(
@@ -922,9 +925,9 @@ class ExecutionService:
             fresh_strategy_snapshot=prices,
         )
 
-    def _intraday_orders(self, state: dict, now: datetime, results: dict) -> None:
+    def _intraday_orders(self, state: dict, fixed_now: datetime | None, results: dict) -> None:
         """Evaluate frozen strategies on fresh intraday quotes and, for minute rules, bars."""
-        if not in_continuous_session(now) or not self.quotes:
+        if not self.quotes or not in_continuous_session(fixed_now or cn_now()):
             state.update(status="waiting", message="盘中模式仅在连续竞价时段评估")
             return
         status = self.quotes.status()
@@ -936,6 +939,11 @@ class ExecutionService:
         strategy = self.engine.get(snapshot["strategy_id"])
         minute_strategy = strategy.execution_backend == "minute_filter"
         frame, frame_date = self.quotes.get_enriched_today()
+        # Quotes may advance during the batch or while the repository returns the frame.
+        now = fixed_now or cn_now()
+        if not in_continuous_session(now):
+            state.update(status="waiting", message="等待下一个连续竞价时段")
+            return
         if frame_date != now.date() or frame.is_empty():
             state.update(status="waiting", message="当日实时行情尚未就绪")
             return
@@ -950,26 +958,14 @@ class ExecutionService:
         now_ms = now.timestamp() * 1000
         today_text = now.date().isoformat()
         fresh = frame.filter(
-            pl.col("raw_close").is_not_null()
-            & pl.col("quote_ts").is_not_null()
-            & (pl.col("quote_ts") <= now_ms + (0 if minute_strategy else 5_000))
-            & (pl.col("quote_ts") >= now_ms - 90_000)
-            & (pl.col("quote_ts") >= datetime.combine(now.date(), time.min, tzinfo=CN_TZ).timestamp() * 1000)
+            pl.col("raw_close").is_finite()
+            & (pl.col("raw_close") > 0)
+            & pl.col("quote_ts").is_between(now_ms - 90_000, now_ms)
         )
         if fresh.is_empty():
             state.update(status="waiting", message="没有满足新鲜度要求的当日行情")
             return
-        fresh_rows = [
-            row
-            for row in fresh.select("symbol", "raw_close", "quote_ts").to_dicts()
-            if _price(row["raw_close"]) is not None
-            and isinstance(row["quote_ts"], (int, float))
-            and 0 <= now_ms - row["quote_ts"] <= 90_000
-        ]
-        prices = {row["symbol"]: float(row["raw_close"]) for row in fresh_rows}
-        if not prices:
-            state.update(status="waiting", message="策略结果没有新鲜有效行情")
-            return
+        prices = dict(fresh.select("symbol", "raw_close").iter_rows())
         quote_stamp = int(fresh["quote_ts"].max())
         quote_revision = digest(
             fresh.select("symbol", "raw_close", "quote_ts").sort("symbol").to_dicts()
@@ -1121,7 +1117,7 @@ class ExecutionService:
                     params=snapshot["params"], overrides=snapshot["overrides"],
                 )
                 results[key] = (result, context.current, None, None)
-        result, current, _last_minute, fresh_minute_symbols = results[key]
+        result, current, last_minute, fresh_minute_symbols = results[key]
         if not result or current is None or current.is_empty():
             state.update(status="waiting", message="当前快照未产生可评估结果")
             return
@@ -1135,6 +1131,23 @@ class ExecutionService:
         hold_days = self._holding_days(initial_positions, today_text, observed_today=True) if max_hold_days else {}
         with paper.PAPER_LOCK:
             acc, positions, orders = self._check_account(state)
+            decision_time = fixed_now or cn_now()
+            if decision_time.date() != now.date() or not in_continuous_session(decision_time):
+                state.update(status="waiting", message="等待下一个连续竞价时段")
+                return
+            decision_ms = decision_time.timestamp() * 1000
+            prices = dict(
+                fresh.filter(pl.col("quote_ts").is_between(decision_ms - 90_000, decision_ms))
+                .select("symbol", "raw_close").iter_rows()
+            )
+            if not prices:
+                state.update(status="waiting", message="本轮评估期间报价已过期，等待新鲜行情")
+                return
+            if last_minute is not None and not 0 <= (
+                decision_time.replace(tzinfo=None) - last_minute
+            ).total_seconds() <= 90:
+                state.update(status="waiting", message="本轮评估期间分钟K已过期，等待新鲜行情")
+                return
             held = {symbol for symbol, pos in positions.items() if pos["qty"] > 0}
             pending_buys = {
                 order["symbol"] for order in orders
@@ -1156,7 +1169,7 @@ class ExecutionService:
                         raise ValueError("分钟策略结果缺少 last_datetime，已停止执行")
                     if stamp.tzinfo is not None:
                         stamp = stamp.astimezone(CN_TZ).replace(tzinfo=None)
-                    age_ms = (now.replace(tzinfo=None) - stamp).total_seconds() * 1000
+                    age_ms = (decision_time.replace(tzinfo=None) - stamp).total_seconds() * 1000
                     if 0 <= age_ms <= 90_000 and symbol in fresh_minute_bar_symbols:
                         fresh_minute_result_symbols.add(symbol)
             exit_hits = {row["symbol"] for row in result.exit_signal_hits}
@@ -1348,8 +1361,8 @@ class ExecutionService:
                     signals=intent.get("signals"),
                 )
 
-    def _risk_tick(self, state: dict, now: datetime) -> None:
-        if not in_continuous_session(now) or not self.quotes:
+    def _risk_tick(self, state: dict, fixed_now: datetime | None) -> None:
+        if not self.quotes or not in_continuous_session(fixed_now or cn_now()):
             return
         risk = state["snapshot"]["overrides"]
         if not state["exits"] and not any(
@@ -1363,6 +1376,9 @@ class ExecutionService:
             state["risk_message"] = "实时快照过期，保护性风控等待新鲜行情"
             return
         frame, day = self.quotes.get_enriched_today()
+        now = fixed_now or cn_now()
+        if not in_continuous_session(now):
+            return
         if day != now.date() or frame.is_empty() or "raw_close" not in frame.columns:
             return
         if "quote_ts" not in frame.columns:

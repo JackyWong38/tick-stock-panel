@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import polars as pl
 import pytest
 
+from app.custom.paper_execution import service as execution_module
 from app.custom.paper_execution.service import ExecutionService
 from app.data_providers.base import ProviderRequestError
 from app.enriched_generation import EnrichedGenerationUnavailableError
@@ -200,13 +201,79 @@ def test_intraday_uses_fresh_quotes_caps_positions_and_fills_market_orders(env):
     assert len(paper.load_orders(env.root)) == 2
 
 
-def test_intraday_waits_for_stale_or_missing_symbol_quotes(env):
+@pytest.mark.parametrize("offset_seconds", [-120, 1])
+def test_intraday_waits_for_stale_or_future_symbol_quotes(env, offset_seconds):
     now = NOW.replace(hour=10, minute=15)
-    old = int((now.timestamp() - 120) * 1000)
-    set_intraday_quotes(env, now, timestamps=[old] * env.screener.frame.height)
+    invalid = int((now.timestamp() + offset_seconds) * 1000)
+    set_intraday_quotes(env, now, timestamps=[invalid] * env.screener.frame.height)
     bind_intraday(env)
 
     env.service.tick(now)
+
+    assert paper.load_orders(env.root) == []
+    assert env.service.get("default")["status"] == "waiting"
+
+
+def test_live_tick_uses_the_clock_after_each_account_reads_quotes(env, monkeypatch):
+    clock = [NOW.replace(hour=13, minute=10)]
+    monkeypatch.setattr(execution_module, "cn_now", lambda: clock[0])
+    paper.create_account(env.root, 100_000, account_id="later")
+    source = {
+        "strategy_id": "demo", "execution_mode": "intraday", "max_positions": 1,
+        "entry_pct_equity": 10, "cooldown_days": 0,
+    }
+    for account in ("default", "later"):
+        preview = env.service.preview(source, account)
+        env.service.bind(account, source, preview["revision"], now=NOW)
+
+    # Simulate a status request as soon as the worker releases its first lock.
+    original_lock = env.service.lock
+    visible_states = []
+
+    class ObservedLock:
+        def __enter__(self):
+            original_lock.acquire()
+
+        def __exit__(self, *_args):
+            original_lock.release()
+            if not visible_states:
+                visible_states.append({})
+                visible_states[0].update({
+                    row["account"]: row["status"] for row in env.service.list_bindings()
+                })
+
+    monkeypatch.setattr(env.service, "lock", ObservedLock())
+
+    def next_snapshot():
+        clock[0] += timedelta(seconds=8)
+        frame = env.screener.frame.with_columns(pl.lit(int(clock[0].timestamp() * 1000)).alias("quote_ts"))
+        return frame, DAY
+
+    env.service.quotes.status = lambda: {"quote_age_ms": 0}
+    env.service.quotes.get_enriched_today = next_snapshot
+    env.service.tick()
+
+    assert visible_states == [{"default": "running", "later": "waiting"}]
+    for account in ("default", "later"):
+        assert env.service.get(account)["status"] == "running"
+        assert len(paper.load_orders(env.root, account)) == 1
+
+
+@pytest.mark.parametrize(("minute", "seconds"), [(58, 91), (59, 61)])
+def test_live_tick_rechecks_quote_age_and_trading_session_before_orders(env, monkeypatch, minute, seconds):
+    clock = [NOW.replace(hour=14, minute=minute)]
+    set_intraday_quotes(env, clock[0])
+    bind_intraday(env)
+    monkeypatch.setattr(execution_module, "cn_now", lambda: clock[0])
+    run = env.engine.run
+
+    def slow_run(*args, **kwargs):
+        result = run(*args, **kwargs)
+        clock[0] += timedelta(seconds=seconds)
+        return result
+
+    monkeypatch.setattr(env.engine, "run", slow_run)
+    env.service.tick()
 
     assert paper.load_orders(env.root) == []
     assert env.service.get("default")["status"] == "waiting"
