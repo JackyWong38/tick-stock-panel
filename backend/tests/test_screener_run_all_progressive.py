@@ -105,7 +105,11 @@ def test_run_all_returns_fast_first_then_background_fills_cache(
     assert set(results) == {"fast_a", "fast_b", "slow_c"}
     assert all(r.get("computed_at") for r in results.values())
 
-    # 耗时已记录 → 下次按耗时升序 (快策略先算)
+    # 单项结果先落缓存，整批任务收尾后才记录耗时。
+    deadline = time.monotonic() + 8
+    while not (strategy_run_queue.MANAGER.task_status(resp["task_id"]) or {}).get("complete"):
+        assert time.monotonic() < deadline, "策略批次未完成收尾"
+        time.sleep(0.05)
     timings = strategy_run_queue.load_run_timings(tmp_path)
     assert set(timings) == {"fast_a", "fast_b", "slow_c"}
     assert timings["slow_c"] > timings["fast_a"]
