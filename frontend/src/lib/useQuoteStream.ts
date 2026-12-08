@@ -79,6 +79,7 @@ export function useQuoteStream(
   // watchlist-enriched 单独节流 5s: SSE 每秒到达, 该前缀整表重拉代价最大
   const enrichedThrottlerRef = useRef(createEnrichedThrottler())
   const strategyThrottlerRef = useRef(createEnrichedThrottler(6000))
+  const paperLiveThrottlerRef = useRef(createEnrichedThrottler(6000))
 
   const handleAlerts = useCallback((alerts: StrategyAlertEvent[]) => {
     // depth 系统接管通知: 单独处理, 不走 strategy 回调
@@ -129,10 +130,26 @@ export function useQuoteStream(
       })
     }
 
+    const invalidatePaperLive = (accountIds?: ReadonlySet<string>) => {
+      if (document.visibilityState === 'hidden' || pagesRef.current?.['paper-live-valuations'] === false) return
+      void qc.invalidateQueries({
+        refetchType: 'active',
+        predicate: query => (
+          (query.queryKey[0] === QK.paperLiveValuations[0] && query.queryKey[1] === QK.paperLiveValuations[1])
+          || (
+            query.queryKey[0] === 'paper'
+            && query.queryKey[1] === 'overview'
+            && (!accountIds || accountIds.has(String(query.queryKey[2])))
+            && query.isActive()
+          )
+        ),
+      }, { cancelRefetch: false })
+    }
+
     // 分组 invalidation: watchlist-enriched 走 5s 节流 (整表 N 行×64 字段重拉,
     // 大自选时每秒一拍代价最大), 其余前缀立即。节流 leading 立即 + trailing 兜底。
     const invalidatePrefixes = (prefixes: readonly string[]) => {
-      const immediate = prefixes.filter(p => p !== 'watchlist-enriched')
+      const immediate = prefixes.filter(p => p !== 'watchlist-enriched' && p !== 'paper-live-valuations')
       if (immediate.length) {
         qc.invalidateQueries({
           refetchType: refetchType(),
@@ -148,6 +165,9 @@ export function useQuoteStream(
               String(query.queryKey[0]).startsWith('watchlist-enriched'),
           })
         })
+      }
+      if (prefixes.includes('paper-live-valuations')) {
+        paperLiveThrottlerRef.current.fire(invalidatePaperLive)
       }
     }
 
@@ -247,6 +267,18 @@ export function useQuoteStream(
             const alerts: StrategyAlertEvent[] = data.alerts || []
             if (alerts.length > 0) {
               handleAlerts(alerts)
+              // 真成交可能清仓，轻量估值会省略该账户；刷新定版基线和当前账户总览。
+              const paperFillAccounts = new Set(alerts
+                .filter(alert => alert.source === 'paper' && alert.type === 'fill' && typeof alert.account_id === 'string')
+                .map(alert => alert.account_id as string))
+              if (paperFillAccounts.size > 0 && pagesRef.current?.['paper-live-valuations'] !== false) {
+                void qc.invalidateQueries({
+                  queryKey: QK.paperCompare,
+                  exact: true,
+                  refetchType: refetchType(),
+                }, { cancelRefetch: false })
+                invalidatePaperLive(paperFillAccounts)
+              }
               // 实时刷新触发记录列表 + 监控中心徽标
               qc.invalidateQueries({ queryKey: ['alerts'] })
               qc.invalidateQueries({ queryKey: ['alerts-total'] })
@@ -301,6 +333,7 @@ export function useQuoteStream(
       clearTimeout(retryRef.current)
       enrichedThrottlerRef.current.cancel()
       strategyThrottlerRef.current.cancel()
+      paperLiveThrottlerRef.current.cancel()
       document.removeEventListener('visibilitychange', onVisibility)
       if (esRef.current) {
         esRef.current.close()

@@ -33,6 +33,7 @@ const PAGE_LABELS: Record<string, string> = {
   watchlist: '自选页',
   'limit-ladder': '连板梯队',
   'market-snapshot': '概念/行业分析',
+  'paper-live-valuations': '模拟盘',
 }
 
 const EMPTY_EMAIL_SMTP: EmailSmtpConfig = {

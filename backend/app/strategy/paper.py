@@ -40,7 +40,7 @@ from pathlib import Path
 
 import polars as pl
 
-from app.market_time import CN_TZ, cn_now, cn_today
+from app.market_time import CN_TZ, cn_now, cn_today, in_continuous_session
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.services.fs_utils import atomic_write_text
 
@@ -1321,6 +1321,46 @@ def load_nav(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]
     return out
 
 
+def intraday_quote_marks(quote_service, holdings: dict[str, str]) -> dict[str, tuple[float, int]]:
+    """Read a recent unadjusted quote per held symbol from the shared quote cache."""
+    now = cn_now()
+    if quote_service is None or not holdings or not in_continuous_session(now):
+        return {}
+    by_asset: dict[str, list[str]] = {}
+    for symbol, asset in holdings.items():
+        by_asset.setdefault(asset, []).append(symbol)
+    now_ms = int(now.timestamp() * 1000)
+    # Use the same freshness window as the intraday follow engine.
+    earliest = now_ms - 90_000
+    marks: dict[str, tuple[float, int]] = {}
+    for asset, symbols in by_asset.items():
+        try:
+            display = getattr(quote_service, "get_display_enriched", None)
+            if callable(display):
+                frame, trade_date = display(asset, refresh=False)
+            elif asset == "stock":
+                frame, trade_date = quote_service.get_enriched_today()
+            else:
+                continue
+            if trade_date != now.date() or not {"symbol", "raw_close", "quote_ts"}.issubset(frame.columns):
+                continue
+            fresh = (
+                frame.select("symbol", pl.col("raw_close").cast(pl.Float64, strict=False),
+                             pl.col("quote_ts").cast(pl.Int64, strict=False))
+                .filter(
+                    pl.col("symbol").is_in(symbols)
+                    & pl.col("raw_close").is_finite()
+                    & (pl.col("raw_close") > 0)
+                    & pl.col("quote_ts").is_between(earliest, now_ms)
+                )
+                .sort("quote_ts")
+            )
+            marks.update({symbol: (price, stamp) for symbol, price, stamp in fresh.iter_rows()})
+        except (AttributeError, OSError, RuntimeError, ValueError, pl.exceptions.PolarsError) as exc:
+            logger.debug("paper realtime cache unavailable for %s: %s", asset, exc)
+    return marks
+
+
 def overview(
     data_dir: Path,
     price_map: dict[str, float] | None = None,
@@ -1333,13 +1373,31 @@ def overview(
     if acc is None:
         return {"initialized": False}
     positions = load_positions(data_dir, account_id)
+    return portfolio_view(account_id, acc, positions, price_map, estimating=estimating)
+
+
+def portfolio_view(
+    account_id: str,
+    acc: dict,
+    positions: dict[str, dict],
+    price_map: dict[str, float] | None = None,
+    *,
+    estimating: bool | None = None,
+    live_quotes: dict[str, tuple[float, int]] | None = None,
+) -> dict:
+    """Value one loaded portfolio using live marks and per-symbol fallback prices."""
     today = cn_today().isoformat()
     holdings = []
     mv = 0.0
+    last_quote_at = None
     for symbol, pos in sorted(positions.items()):
         if pos["qty"] <= 0:
             continue
         price = (price_map or {}).get(symbol)
+        mark = (live_quotes or {}).get(symbol) if acc.get("status") == "active" else None
+        if mark is not None:
+            price, stamp = mark
+            last_quote_at = max(last_quote_at or stamp, stamp)
         last = price if price is not None else pos["avg_cost"]
         mv += pos["qty"] * last
         holdings.append({
@@ -1352,6 +1410,7 @@ def overview(
             "pnl": round(pos["qty"] * (last - pos["avg_cost"]), 2),
             "pnl_pct": round((last / pos["avg_cost"] - 1) * 100, 2) if pos["avg_cost"] else 0.0,
             "available_qty": _available_of(pos, today),
+            **({"quote_at_ms": mark[1]} if mark is not None else {}),
         })
     return {
         "initialized": True,
@@ -1364,7 +1423,10 @@ def overview(
         "total": round(float(acc["cash"]) + mv, 2),
         "total_pnl": round(float(acc["cash"]) + mv - float(acc["initial_cash"]), 2),
         "initial_cash": float(acc["initial_cash"]),
-        "estimating": (price_map is not None) if estimating is None else bool(estimating),
+        "estimating": last_quote_at is not None if live_quotes is not None else (
+            (price_map is not None) if estimating is None else bool(estimating)
+        ),
+        **({"live_quote_at_ms": last_quote_at} if last_quote_at is not None else {}),
         "holdings": holdings,
     }
 

@@ -205,6 +205,7 @@ export const QK = {
   paperStats:           (acc: string) => ['paper', 'stats', acc] as const,
   paperRounds:          (acc: string) => ['paper', 'rounds', acc] as const,
   paperCompare:         ['paper', 'compare'] as const,
+  paperLiveValuations:  ['paper', 'live-valuations'] as const,
   paperAutoRules:       (acc: string) => ['paper', 'auto-rules', acc] as const,
   alerts:               (source?: string) => ['alerts', source ?? ''] as const,
 
@@ -269,4 +270,5 @@ export const SSE_INVALIDATE_PREFIXES = [
   // 概念/行业分析的全市场快照 (#419): 后端读最新日内缓存, 行情更新后需重取,
   // 否则停留页面时板块聚合数值一直停留旧值。仅两页打开时才实际发请求。
   'market-snapshot',
+  'paper-live-valuations',
 ] as const

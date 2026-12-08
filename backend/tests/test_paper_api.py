@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import polars as pl
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -197,3 +199,77 @@ def test_compare_accounts(client: TestClient):
     # 字段完整性 (对比表依赖)
     for key in ("cash", "market_value", "total_pnl", "profit_loss_ratio", "max_drawdown", "avg_holding_days", "realized_pnl"):
         assert key in row
+
+
+def test_live_valuations_share_stock_and_etf_marks_and_fall_back_per_holding(client, monkeypatch, tmp_path):
+    now = datetime(2026, 12, 8, 10, tzinfo=paper.CN_TZ)
+    stamp = int(now.timestamp() * 1000) - 5_000
+    monkeypatch.setattr(paper, "cn_now", lambda: now)
+    client.post("/api/paper/account", json={"initial_cash": 100_000})
+    client.post("/api/paper/account", json={"initial_cash": 100_000, "account_id": "empty"})
+    marks = [
+        ("600000.SH", "stock", 20.0),
+        ("510300.SH", "etf", 5.0),
+        ("600001.SH", "stock", 30.0),
+        ("600002.SH", "stock", 10.0),
+        ("600003.SH", "stock", 10.0),
+    ]
+    for seq, (symbol, asset, cost) in enumerate(marks, start=1):
+        paper._append_fill(tmp_path, {
+            "seq": seq, "date": "2026-12-07", "symbol": symbol, "asset_type": asset,
+            "side": "buy", "qty": 100, "price": cost, "fee": 0.0, "kind": "fill",
+        })
+    paper.rebuild_positions(tmp_path)
+
+    def display(asset, *, refresh):
+        assert refresh is False
+        columns = (
+            {
+                "symbol": ["600000.SH", "600001.SH", "600002.SH", "600003.SH"],
+                "raw_close": [22.5, 99.0, 70.0, float("nan")],
+                "quote_ts": [stamp, stamp - 600_000, None, stamp],
+            } if asset == "stock" else {"symbol": ["510300.SH"], "raw_close": [5.125], "quote_ts": [stamp - 1_000]}
+        )
+        return pl.DataFrame(columns), now.date()
+
+    client.app.state.quote_service = SimpleNamespace(get_display_enriched=display)
+    closes = {
+        "600000.SH": 20.0, "510300.SH": 5.0, "600001.SH": 31.0,
+        "600002.SH": 11.0, "600003.SH": 10.0,
+    }
+    monkeypatch.setattr(paper, "latest_close_prices", lambda _dir, symbols: {s: closes[s] for s in symbols})
+
+    overview = client.get("/api/paper/overview").json()
+    assert overview["estimating"] is True and overview["live_quote_at_ms"] == stamp
+    holdings = {row["symbol"]: row for row in overview["holdings"]}
+    assert holdings["600000.SH"]["last_price"] == 22.5
+    assert holdings["510300.SH"]["last_price"] == 5.125
+    assert holdings["510300.SH"]["quote_at_ms"] == stamp - 1_000
+    assert holdings["600001.SH"]["last_price"] == 31.0
+    assert holdings["600002.SH"]["last_price"] == 11.0
+    assert holdings["600003.SH"]["last_price"] == 10.0
+    assert "quote_at_ms" not in holdings["600001.SH"]
+    assert client.get("/api/paper/positions").json()["holdings"] == overview["holdings"]
+
+    compare = client.get("/api/paper/compare").json()["accounts"]
+    assert compare[0]["live_total"] == overview["total"]
+    assert compare[0]["day_change_pct"] is None
+    assert compare[1]["estimating"] is False
+
+    def no_history(*_args, **_kwargs):
+        raise AssertionError("the intraday request must not scan performance history")
+
+    monkeypatch.setattr(paper, "stats", no_history)
+    monkeypatch.setattr(paper, "load_nav", no_history)
+    assert client.get("/api/paper/valuations").json() == {"accounts": [{
+        "account": "default", "live_total": overview["total"],
+        "live_pnl_pct": round(overview["total_pnl"] / overview["initial_cash"] * 100, 2),
+        "live_quote_at_ms": stamp,
+    }]}
+
+
+def test_live_valuations_are_empty_outside_session(client, monkeypatch):
+    client.post("/api/paper/account", json={"initial_cash": 100_000})
+    monkeypatch.setattr(paper, "cn_now", lambda: datetime(2026, 12, 8, 12, tzinfo=paper.CN_TZ))
+    assert client.get("/api/paper/valuations").json() == {"accounts": []}
+    assert client.get("/api/paper/overview").json()["estimating"] is False

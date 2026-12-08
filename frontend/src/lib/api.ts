@@ -1426,7 +1426,16 @@ export interface PaperCompareRow {
   /** 盘中实时估算 (后端增量, 当日快照就绪才有): live_* 为快照价口径 */
   live_total?: number | null
   live_pnl_pct?: number | null
+  live_quote_at_ms?: number | null
   estimating?: boolean
+}
+
+/** 轻量盘中估值 (GET /api/paper/valuations), 不包含统计或历史净值。 */
+export interface PaperLiveValuation {
+  account: string
+  live_total: number
+  live_pnl_pct: number | null
+  live_quote_at_ms: number
 }
 
 export type PaperExecutionTimeKind = 'intraday' | 'open' | 'close' | 'unknown'
@@ -1494,6 +1503,7 @@ export interface PaperHolding {
   pnl: number
   pnl_pct: number
   available_qty: number
+  quote_at_ms?: number | null
 }
 
 export interface PaperNavItem {
@@ -1516,6 +1526,7 @@ export interface PaperOverview {
   total_pnl?: number
   initial_cash?: number
   estimating?: boolean
+  live_quote_at_ms?: number | null
   holdings?: PaperHolding[]
   fees?: { commission_pct: number; stamp_tax_pct: number; slippage_bps: number }
 }
@@ -2819,8 +2830,9 @@ export interface MonitorExtFieldItem {
   hiddenIndices?: number[]
 }
 export interface StrategyAlertEvent {
-  source: 'strategy' | 'depth'
+  source: 'strategy' | 'depth' | 'paper'
   type: string
+  account_id?: string
   strategy_id?: string
   symbol?: string
   name?: string | null
@@ -5591,6 +5603,9 @@ export const api = {
 
   paperCompare: () =>
     request<{ accounts: PaperCompareRow[] }>('/api/paper/compare'),
+
+  paperLiveValuations: () =>
+    request<{ accounts: PaperLiveValuation[] }>('/api/paper/valuations', { quiet: true }),
 
   paperFreeze: (frozen: boolean, account?: string) =>
     request<{ account: PaperAccount }>(accUrl('/api/paper/freeze?frozen=' + frozen, account), { method: 'POST' }),

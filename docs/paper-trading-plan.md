@@ -87,7 +87,8 @@ data/paper/
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET / PUT | `/api/paper/account` | 账户详情/费用参数(初始化向导) |
-| GET | `/api/paper/overview` | 现金 + 持仓(实时估值) + 今日订单/成交 + 盘中估算净值 |
+| GET | `/api/paper/overview` | 现金、持仓现价与浮盈亏、盘中估算总资产 |
+| GET | `/api/paper/valuations` | 对比榜单的盘中估值更新，返回有新鲜持仓行情的账户及其估算总资产、累计收益率、行情时间戳（Unix 毫秒） |
 | POST | `/api/paper/orders` | 手动下单 {symbol, side, qty \| amount, order_type} |
 | GET | `/api/paper/orders` | 订单列表(可按 status 过滤) |
 | DELETE | `/api/paper/orders/{id}` | 撤销 pending 订单 |

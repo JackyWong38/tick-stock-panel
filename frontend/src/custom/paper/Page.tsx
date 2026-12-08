@@ -2,7 +2,7 @@
  * 模拟盘 (虚拟账户) — 多账户对比主视图 + 行展开账户操作。
  *
  * 对比 (默认): 全账户收益降序大列表 (每行一个账户, 同本金同费率口径),
- * 盘中快照就绪时总资产/收益显示实时估算 (估 徽标), 归一化净值叠加;
+ * 盘中快照就绪时叠加轻量实时估值 (估 徽标), 归一化净值叠加;
  * 行内直达冻结/删除 (强确认弹窗, 有持仓时后端先拒绝再显式强删);
  * 批量创建一次构造一批同规格账户各绑一条跟单规则 (策略直接跟实时行情模拟)。
  *
@@ -22,8 +22,10 @@ import { api, type PaperCompareRow, type PaperFill, type PaperHolding, type Pape
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { useQuoteStatus } from '@/lib/useSharedQueries'
+import { useDocumentVisible } from '@/lib/refreshPolicy'
 import { cn } from '@/lib/cn'
 import { cnDateTimeFromUtc, fmtPct, priceColorClass } from '@/lib/format'
+import { mergePaperLiveValuations } from './paperLive'
 import { boardTag } from '@/components/stock-table/primitives'
 import { PageHeader } from '@/components/PageHeader'
 import { Modal } from '@/components/Modal'
@@ -1533,7 +1535,22 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
     placeholderData: (prev: any) => prev,
   })
 
-  const rows = cmpQ.data?.accounts ?? []
+  const settledRows = cmpQ.data?.accounts ?? []
+  const visible = useDocumentVisible()
+  const liveQ = useQuery({
+    queryKey: QK.paperLiveValuations,
+    queryFn: api.paperLiveValuations,
+    enabled: visible && settledRows.length > 0,
+    refetchInterval: visible && settledRows.length > 0
+      ? (quoteStatus?.is_trading_hours === false ? 300_000 : 60_000) : false,
+    refetchIntervalInBackground: false,
+    retry: false,
+    placeholderData: (prev: any) => prev,
+  })
+  const rows = useMemo(
+    () => mergePaperLiveValuations(settledRows, liveQ.data?.accounts ?? [], liveQ.data !== undefined),
+    [settledRows, liveQ.data],
+  )
   const executionQ = useQuery({ queryKey: executionListKey, queryFn: executionApi.list, enabled: rows.length > 0, refetchInterval: 60_000, retry: false })
   const executionByAccount = new Map(executionQ.data?.bindings.map(b => [b.account, b]))
   // 收益口径固定排序: 统计卡「收益最高」与净值叠加「收益前 8 名」不受表头排序影响
@@ -1622,7 +1639,7 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {cmpQ.isLoading ? (
           <div className="py-16 text-center text-sm text-muted">加载中…</div>
-        ) : cmpQ.isError ? (
+        ) : cmpQ.isError && !cmpQ.data ? (
           <div className="py-16 text-center text-sm text-danger">
             对比数据加载失败
             <button onClick={() => cmpQ.refetch()} className="ml-2 rounded-btn border border-border px-2 py-0.5 text-xs text-secondary hover:text-foreground">重试</button>
@@ -2159,7 +2176,14 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
   const [showAllOrders, setShowAllOrders] = useState(false)
   const [showAllTrades, setShowAllTrades] = useState(false)
 
-  const overviewQ = useQuery({ queryKey: QK.paperOverview(acc), queryFn: () => api.paperOverview(acc) })
+  const visible = useDocumentVisible()
+  const overviewQ = useQuery({
+    queryKey: QK.paperOverview(acc),
+    queryFn: () => api.paperOverview(acc),
+    enabled: visible,
+    refetchInterval: visible ? 60_000 : false,
+    refetchIntervalInBackground: false,
+  })
   const ordersQ = useQuery({ queryKey: QK.paperOrders(acc), queryFn: () => api.paperOrders(undefined, acc) })
   const tradesQ = useQuery({ queryKey: QK.paperTrades(acc), queryFn: () => api.paperTrades(acc) })
   const navQ = useQuery({ queryKey: QK.paperNav(acc), queryFn: () => api.paperNav(acc) })
@@ -2199,7 +2223,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
     return <div className="py-8 text-center text-xs text-muted">加载中…</div>
   }
   // 请求失败与「未开户」分开呈现: 失败给错误态 + 重试, 不伪装成未初始化
-  if (overviewQ.isError || !overviewQ.data) {
+  if (!overviewQ.data) {
     return (
       <div className="flex flex-col items-center gap-2 py-8">
         <span className="text-xs text-secondary">账户数据加载失败，请重试</span>
@@ -2264,6 +2288,13 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium">{name || acc}</span>
         <span className="font-mono text-[10px] text-muted">{acc}</span>
+        {ov.estimating && <span className="rounded-full bg-accent/15 px-2 py-0.5 text-[10px] text-accent">盘中估算</span>}
+        {holdings.length > 0 && ov.status !== 'frozen' && !ov.estimating && (
+          <span className="text-[10px] text-muted" title="当前没有可用于估值的实时行情">未取到实时行情</span>
+        )}
+        {typeof ov.live_quote_at_ms === 'number' && Number.isFinite(ov.live_quote_at_ms) && (
+          <span className="text-[10px] text-muted">行情 {cnDateTimeFromUtc(new Date(ov.live_quote_at_ms).toISOString())}</span>
+        )}
         {ov.status === 'frozen' && <span className="rounded-full bg-warning/15 px-2 py-0.5 text-[10px] text-warning">已冻结</span>}
         {ov.queue_limit_orders && (
           <span className="rounded-full bg-accent/15 px-2 py-0.5 text-[10px] text-accent" title="触及涨跌停不直接拒单, 转次日开盘重试 (最多顺延 3 日)">
@@ -2344,7 +2375,15 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                         <td className="py-1.5 text-right">{h.qty}</td>
                         <td className="py-1.5 text-right text-muted">{h.available_qty}</td>
                         <td className="py-1.5 text-right">{fmtMoney(h.avg_cost, 3)}</td>
-                        <td className="py-1.5 text-right">{fmtMoney(h.last_price, 3)}</td>
+                        <td className="py-1.5 text-right whitespace-nowrap">
+                          {fmtMoney(h.last_price, 3)}
+                          {h.quote_at_ms == null && (!ov.estimating || ov.live_quote_at_ms != null) && (
+                            <span className="ml-1 font-sans text-[9px] text-muted" title="该持仓没有可用的实时行情，现价使用最近可用价格">无实时价</span>
+                          )}
+                          {typeof h.quote_at_ms === 'number' && Number.isFinite(h.quote_at_ms) && (
+                            <span className="ml-1 font-sans text-[9px] text-muted" title={`行情 ${cnDateTimeFromUtc(new Date(h.quote_at_ms).toISOString())}`}>实时</span>
+                          )}
+                        </td>
                         <td className="py-1.5 text-right">{fmtMoney(h.market_value, 0)}</td>
                         <td className={cn('py-1.5 text-right', priceColorClass(h.pnl))}>
                           {(h.pnl >= 0 ? '+' : '') + fmtMoney(h.pnl, 0)} ({fmtPct(h.pnl_pct / 100)})
