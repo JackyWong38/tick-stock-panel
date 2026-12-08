@@ -913,6 +913,47 @@ export interface AiReviewReport {
   created_at: string
 }
 
+export interface LongFormReviewReport {
+  as_of: string
+  created_at: string
+  summary: string
+  ai_status: 'generated' | 'unavailable'
+  deliveries: Record<string, { status: 'sent' | 'failed'; message?: string }>
+}
+
+export interface LongFormReviewSettings {
+  enabled: boolean
+  hour: number
+  minute: number
+  auto_push: boolean
+  channels: string[]
+}
+
+export interface LongFormReviewChannel {
+  id: 'custom' | 'wecom' | 'feishu'
+  label: string
+  available: boolean
+  mode: 'image' | 'link'
+  description: string
+}
+
+export interface LongFormReviewFeishuApp {
+  app_id: string
+  secret_configured: boolean
+}
+
+export interface LongFormReviewState {
+  reports: LongFormReviewReport[]
+  settings: LongFormReviewSettings
+  channels: LongFormReviewChannel[]
+  feishu_app: LongFormReviewFeishuApp
+  generation: {
+    status: 'idle' | 'running' | 'succeeded' | 'failed'
+    as_of?: string
+    error?: string
+  }
+}
+
 // ===== 龙虎榜 (fuyao 专有, 复盘页) =====
 export interface DragonTigerStockItem {
   /** 后端已归一 (缺失时由 ticker 推导); 旧缓存/异常数据源可能为 null, 消费方需兜底 */
@@ -5131,6 +5172,30 @@ export const api = {
   // ===== 大盘复盘 =====
   reviewReportsList: () =>
     request<{ reports: AiReviewReport[] }>('/api/market-recap/reports'),
+
+  /** 大盘长图复盘:报告、独立定时与渠道状态 */
+  longFormReview: () =>
+    request<LongFormReviewState>('/api/market-recap/long-form', { quiet: true }),
+  generateLongFormReview: (as_of?: string) =>
+    request<{ generation?: LongFormReviewState['generation']; as_of?: string }>(
+      '/api/market-recap/long-form/generate',
+      { method: 'POST', body: JSON.stringify(as_of ? { as_of } : {}), quiet: true },
+    ),
+  updateLongFormReviewSettings: (settings: LongFormReviewSettings) =>
+    request<LongFormReviewSettings>('/api/market-recap/long-form/settings', {
+      method: 'PUT', body: JSON.stringify(settings), quiet: true,
+    }),
+  updateLongFormReviewFeishuApp: (app_id: string, app_secret?: string) =>
+    request<{ feishu_app: LongFormReviewFeishuApp }>('/api/market-recap/long-form/feishu-app', {
+      method: 'PUT', body: JSON.stringify({ app_id, ...(app_secret ? { app_secret } : {}) }), quiet: true,
+    }),
+  pushLongFormReview: (as_of: string) =>
+    request<{ report: LongFormReviewReport }>(
+      `/api/market-recap/long-form/${encodeURIComponent(as_of)}/push`,
+      { method: 'POST', body: JSON.stringify({}), quiet: true },
+    ),
+  longFormReviewImageUrl: (as_of: string) =>
+    `/api/market-recap/long-form/${encodeURIComponent(as_of)}/image`,
 
   /** 龙虎榜三榜 (fuyao 专有; 历史日按服务端缓存, 当日未发布自动回退上一期) */
   dragonTiger: (date?: string) =>

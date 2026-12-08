@@ -211,6 +211,7 @@ export const QK = {
 
   // AI 大盘复盘
   reviewReports:        ['review-reports'] as const,
+  longFormReview:       ['long-form-review'] as const,
 
   // 策略复盘 (查询参数进入 key, 避免跨策略/日期/状态显示旧结果)
   strategyReviewStrategies: ['strategy-review', 'strategies'] as const,

@@ -15,7 +15,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   BookOpenCheck, RefreshCw, Sparkles, Trash2, History, ChevronRight, AlertTriangle,
-  Database, Wand2, Copy, Download, Clock, X, Check, Trophy, ChevronDown, ChevronUp,
+  Database, Wand2, Copy, Download, Clock, X, Check, Trophy, ChevronDown, ChevronUp, FileImage,
 } from 'lucide-react'
 
 import { api, type OverviewMarket, type AiReviewReport, type DragonTigerStockItem } from '@/lib/api'
@@ -30,6 +30,7 @@ import { MarkdownRenderer } from '@/components/financials/MarkdownRenderer'
 import { toast } from '@/components/Toast'
 import { usePreferences } from '@/lib/useSharedQueries'
 import { useReviewState } from '@/lib/useReviewStore'
+import { LongReview } from './LongReview'
 import {
   startReviewGeneration, resetReview, isReviewGenerating, cancelReviewGeneration,
   type ReviewPhase,
@@ -69,6 +70,18 @@ function fmtArchivedAt(iso: string): string {
 // Phase 类型复用 store 的定义(单一来源)
 
 export function ReviewPage() {
+  const [showLongReview, setShowLongReview] = useState(false)
+  return (
+    <>
+      <div hidden={showLongReview} aria-hidden={showLongReview}>
+        <LegacyReviewPage onOpenLongReview={() => setShowLongReview(true)} />
+      </div>
+      {showLongReview && <LongReview onBack={() => setShowLongReview(false)} />}
+    </>
+  )
+}
+
+function LegacyReviewPage({ onOpenLongReview }: { onOpenLongReview: () => void }) {
   const qc = useQueryClient()
   // 复盘日期:当前固定取最新交易日(后续如需日期选择可改回 useState)
   const asOf: string | undefined = undefined
@@ -276,6 +289,13 @@ export function ReviewPage() {
         subtitle={`${displayDate}${data?.emotion ? ` · 情绪 ${data.emotion.label}` : ''}`}
         right={
           <div className="flex items-center gap-1">
+            <button
+              onClick={onOpenLongReview}
+              className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2 py-1 text-[11px] text-secondary transition-colors hover:text-foreground"
+              title="查看长图复盘"
+            >
+              <FileImage className="h-3 w-3" />长图复盘
+            </button>
             <button
               onClick={() => { marketQuery.refetch() }}
               disabled={marketQuery.isFetching}

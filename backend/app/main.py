@@ -263,6 +263,12 @@ async def _application_lifespan(app: FastAPI):
         logger.warning("scheduler not started: %s", e)
         app.state.scheduler = None
 
+    from app.services.market_recap_long import MarketRecapLong
+
+    long_review = MarketRecapLong(repo, lambda: app.state.depth_service)
+    long_review.configure_schedule(app.state.scheduler)
+    app.state.market_recap_long = long_review
+
     if app.state.scheduler is not None:
         try:
             from app.custom.limit_forecast.runtime import ForecastRuntime
@@ -539,6 +545,7 @@ async def _application_lifespan(app: FastAPI):
             gmanager.shutdown()
         if app.state.scheduler:
             app.state.scheduler.shutdown(wait=False)
+        await long_review.stop()
         ps = getattr(app.state, "pull_scheduler", None)
         if ps:
             ps.stop()
