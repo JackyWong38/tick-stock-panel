@@ -141,8 +141,8 @@ def test_concatenated_ths_cash_labels_keep_their_columns_during_local_reread():
     words = [
         # Windows OCR can return both adjacent cash labels as one word/bounding box.
         _word("可用资金可取资金", 20, 10, 180),
-        _word("100.25", 20, 42, 60),
-        _word("88.10", 110, 42, 60),
+        _word("100.2S", 20, 42, 60),
+        _word("88.1O", 110, 42, 60),
         _word("证券代码", 20, 100, 80),
         _word("持仓数量", 160, 100, 80),
         _word("成本价", 310, 100),
@@ -163,6 +163,33 @@ def test_concatenated_ths_cash_labels_keep_their_columns_during_local_reread():
     }
     assert [field for field, _, _ in seen] == ["available_cash", "withdrawable_cash"]
     assert seen[0][2] <= seen[1][1]
+
+
+def test_cash_amount_wider_than_its_label_keeps_whole_row_value():
+    words = [
+        _word("总市值", 45, 690, 108),
+        _word("可用", 328, 690, 69),
+        _word("逆回购", 424, 690, 86),
+        _word("可取", 611, 690, 71),
+        _word("转账", 707, 690, 57),
+        _word("63", 328, 760, 41),
+        _word("，", 372, 760, 6),
+        _word("421", 380, 760, 60),
+        _word("·", 447, 760, 6),
+        _word("13", 460, 760, 37),
+        _word("50,438.73", 610, 760, 169),
+        _word("证券代码", 20, 850, 80),
+        _word("持仓数量", 160, 850, 80),
+        _word("成本价", 310, 850),
+        _word("最新价", 440, 850),
+    ]
+
+    def read_cell(*_args):
+        raise AssertionError("complete cash amounts should not be replaced by a narrower crop")
+
+    assert parse_holdings(words, read_cell=read_cell)["account_summary"] == {
+        "available_cash": 63_421.13, "withdrawable_cash": 50_438.73,
+    }
 
 
 def test_withdrawable_cash_never_fills_missing_available_cash():

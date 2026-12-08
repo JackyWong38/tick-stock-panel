@@ -330,6 +330,7 @@ def _read_overview_fields(
         for field, left, right in fields:
             if field in result:
                 continue
+            cash_field = field in {"available_cash", "withdrawable_cash"}
             anchor = (left + right) / 2
             siblings = [value for value in anchors if abs(value - anchor) > 0.5]
             x_min = (
@@ -343,14 +344,14 @@ def _read_overview_fields(
                 else float("inf")
             )
 
-            if read_cell:
+            if read_cell and not cash_field:
                 width = right - left
                 reread = None
                 if field == "position_pct":
                     # The compact position badge puts the percentage just to the right of its label.
                     reread = read_cell(field, left + width * 0.57, max(0, top - height * 0.67),
                                        right + width * 1.86, bottom + height * 0.5)
-                elif field in {"floating_pnl", "available_cash", "withdrawable_cash"}:
+                elif field == "floating_pnl":
                     # Read signs and thousands digits together within the label's column.
                     reread = read_cell(field, max(x_min, left - width * 0.15), bottom + height * 0.4,
                                        min(x_max, right + width * 0.8), bottom + height * 3.1)
@@ -359,7 +360,7 @@ def _read_overview_fields(
                     continue
 
             for row_index in range(index, min(len(lines), index + 4)):
-                if field in {"position_pct", "floating_pnl"} and row_index > index and occurrences_by_line[row_index]:
+                if (cash_field or field in {"position_pct", "floating_pnl"}) and row_index > index and occurrences_by_line[row_index]:
                     break
                 candidates = []
                 for group in _number_groups(lines[row_index]):
@@ -379,6 +380,14 @@ def _read_overview_fields(
                 if candidates:
                     result[field] = min(candidates, key=lambda item: (item[0], item[1]))[2]
                     break
+            if cash_field and field not in result and read_cell:
+                # Mobile cash amounts can be much wider than their two-character labels.
+                # Prefer the complete amount from the original row before trying a crop.
+                width = right - left
+                reread = read_cell(field, max(x_min, left - width * 0.15), bottom + height * 0.4,
+                                   min(x_max, right + width * 2), bottom + height * 3.1)
+                if reread is not None:
+                    result[field] = reread
     return result
 
 
