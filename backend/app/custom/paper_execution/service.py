@@ -39,6 +39,8 @@ class ExecutionService:
         self._minute_pool_cache: dict[tuple, tuple[float, pl.DataFrame, str | None]] = {}
         # 与 worker/API 串行；重计算不持 PAPER_LOCK，只有检查与下单持核心锁。
         self.lock = threading.RLock()
+        # State reads need only share the file lock with atomic replacements (also on Windows).
+        self._state_lock = threading.Lock()
         self.stopping = threading.Event()
 
     def _path(self, account: str) -> Path:
@@ -46,9 +48,12 @@ class ExecutionService:
 
     def _load(self, account: str) -> dict | None:
         path = self._path(account)
-        if not path.exists():
-            return None
-        state = json.loads(path.read_text(encoding="utf-8"))
+        with self._state_lock:
+            try:
+                payload = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return None
+        state = json.loads(payload)
         if (
             not isinstance(state, dict)
             or state.get("version") != 1
@@ -69,43 +74,42 @@ class ExecutionService:
         return state
 
     def _save(self, state: dict) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(
-            self._path(state["account"]),
-            json.dumps(state, ensure_ascii=False, allow_nan=False, indent=2),
-        )
+        payload = json.dumps(state, ensure_ascii=False, allow_nan=False, indent=2)
+        with self._state_lock:
+            self.root.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(self._path(state["account"]), payload)
 
     def get(self, account: str) -> dict | None:
-        with self.lock:
-            state = self._load(account)
-            return {**state, "differences": execution_differences(state["snapshot"])} if state else None
+        state = self._load(account)
+        return {**state, "differences": execution_differences(state["snapshot"])} if state else None
 
     def list_bindings(self) -> list[dict]:
-        with self.lock:
-            result = []
-            for path in sorted(self.root.glob("*.json")):
-                try:
-                    state = self._load(path.stem)
-                    result.append(
-                        {
-                            "account": state["account"],
-                            "name": state["snapshot"]["name"],
-                            "enabled": state["enabled"],
-                            "status": state["status"],
-                            "message": state["message"],
-                        }
-                    )
-                except (ValueError, OSError, KeyError, TypeError):
-                    result.append(
-                        {
-                            "account": path.stem,
-                            "name": "策略快照不可读",
-                            "enabled": False,
-                            "status": "blocked",
-                            "message": "请检查扩展数据后重新绑定",
-                        }
-                    )
-            return result
+        result = []
+        for path in sorted(self.root.glob("*.json")):
+            try:
+                state = self._load(path.stem)
+                if state is None:
+                    continue
+                result.append(
+                    {
+                        "account": state["account"],
+                        "name": state["snapshot"]["name"],
+                        "enabled": state["enabled"],
+                        "status": state["status"],
+                        "message": state["message"],
+                    }
+                )
+            except (ValueError, OSError, KeyError, TypeError):
+                result.append(
+                    {
+                        "account": path.stem,
+                        "name": "策略快照不可读",
+                        "enabled": False,
+                        "status": "blocked",
+                        "message": "请检查扩展数据后重新绑定",
+                    }
+                )
+        return result
 
     def preview(self, source: dict, account: str = "default") -> dict:
         with self.lock:
@@ -347,8 +351,9 @@ class ExecutionService:
                 continue
             try:
                 binding_file = self._path(account)
-                binding_file.unlink(missing_ok=True)
-                binding_file.with_suffix(".json.tmp").unlink(missing_ok=True)
+                with self._state_lock:
+                    binding_file.unlink(missing_ok=True)
+                    binding_file.with_suffix(".json.tmp").unlink(missing_ok=True)
                 account_file = resolved / "account.json"
                 if account_file.is_symlink():
                     logger.error("refusing to roll back symlinked account data for %s", account)

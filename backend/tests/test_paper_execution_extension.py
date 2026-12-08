@@ -1,5 +1,6 @@
 """扩展的信号/参数/订单契约，使用真实策略引擎与模拟仓账务。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -257,6 +258,17 @@ def test_live_tick_uses_the_clock_after_each_account_reads_quotes(env, monkeypat
     for account in ("default", "later"):
         assert env.service.get(account)["status"] == "running"
         assert len(paper.load_orders(env.root, account)) == 1
+
+
+def test_status_reads_do_not_wait_for_strategy_calculation_lock(env):
+    bind_intraday(env)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with env.service.lock:
+            listed = executor.submit(env.service.list_bindings)
+            detail = executor.submit(env.service.get, "default")
+            assert listed.result(timeout=3)[0]["enabled"] is True
+            assert detail.result(timeout=3)["status"] == "waiting"
 
 
 @pytest.mark.parametrize(("minute", "seconds"), [(58, 91), (59, 61)])
