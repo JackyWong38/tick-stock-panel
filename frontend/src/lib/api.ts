@@ -481,6 +481,7 @@ export interface ScreenerResult {
   elapsed_ms: number
   exit_signal_hits?: Array<{ symbol: string; signals: string[] }>
   exit_signal_total?: number
+  warnings?: string[]
 }
 
 export interface ScreenerResultSummary {

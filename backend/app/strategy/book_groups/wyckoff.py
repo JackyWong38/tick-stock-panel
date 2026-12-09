@@ -130,7 +130,7 @@ STRATEGIES = (
     Strategy(
         20,
         "W20 价值迁移",
-        "用5日成交量加权典型价作迁移代理并提示反转风险；不是 VPOC/价值区，需分价 Profile 才能确认。",
+        "观察策略：价值迁移必须比较逐笔成交生成的 session VPOC/价值区；日 K 典型价代理不产生信号。",
     ),
     Strategy(
         21,
@@ -160,7 +160,7 @@ STRATEGIES = (
     Strategy(
         26,
         "W26 VWAP 共振",
-        "用20日 OHLCV 加权典型价作 VWAP 代理并提示失守；不是 session/周 VWAP，也没有 VPOC 共振。",
+        "观察策略：VWAP 只由真实逐笔成交价与成交股数计算；日 K 典型价代理不产生 VWAP 共振信号。",
     ),
     Strategy(
         27,

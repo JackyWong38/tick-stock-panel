@@ -115,3 +115,10 @@ AI 策略 `.py` 未声明发布状态时默认导入为草稿；资源包中明�
 ## 新增示例策略(贡献者)
 
 如果你想随项目分发一个示例策略:在 `backend/tests/fixtures/strategies/` 维护参考实现(仅测试用);面向用户的策略分发请直接提供 `.py` 文件由用户导入 `data/strategies/custom/`,引擎会自动发现并加载。
+
+## 书籍策略的确认数据
+
+- 价格行为 S11 按每个上午、下午各两个完整 60 分钟窗口聚合本地 1 分钟行情。分钟以收盘时间标记，缺分钟或未结束的窗口不参与确认。
+- 情绪流扫描使用与行情日期一致的板块成分。E10 使用配置的扶摇竞价终态接口，按交易日缓存候选股的真实竞价报价、成交量和昨量占比。
+- 威科夫订单流规则读取 `data/l2_trades/date=YYYY-MM-DD/part.parquet`。文件需包含来自有权使用的数据源的连续竞价逐笔成交，列为 `symbol`（如 `600519.SH`）、`timestamp`（北京时间、无时区标记）、`price`（未复权元）、`volume`（整数股）和 `aggressor_side`（`buy`、`sell` 或 `unknown`）。可选布尔列 `session_complete` 只在已校验当日完整性时置真。盘口快照、撤单、集合竞价及合并分时记录须在写入前剔除。主动方向未知时可计算价量分布及 VWAP，订单流差值和足迹仍需真实方向。
+- 同目录可选的 `context.json` 以证券代码为键，提供已核验的未复权结构位（如 `support_levels`、`resistance_levels`）、量能状态（如 `high_volume`、`control_high_volume`、`test_low_volume`）与结构事件（如 `wyckoff_event_present`）。需要这些证据的规则在缺字段时会提示待确认。

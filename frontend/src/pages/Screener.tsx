@@ -1370,6 +1370,30 @@ export function Screener() {
                 />
               )}
 
+              {!showAll && result?.as_of === asOf && !!result.warnings?.length && (
+                <ul className="mb-3 space-y-1 rounded-card border border-warning/30 px-3 py-2 text-xs text-warning">
+                  {result.warnings.map(warning => <li key={warning}>{warning}</li>)}
+                </ul>
+              )}
+              {!showAll && result?.as_of === asOf && result.rows.some(row =>
+                row.observation || row.auction_volume != null || row.pa_s11_60m_datetime
+              ) && (
+                <details className="mb-3 rounded-card border border-border bg-surface px-3 py-2 text-xs">
+                  <summary className="cursor-pointer font-medium">确认数据</summary>
+                  <dl className="mt-2 max-h-44 space-y-1.5 overflow-auto">
+                    {result.rows.filter(row => row.observation || row.auction_volume != null || row.pa_s11_60m_datetime).map(row => (
+                      <div key={row.symbol} className="flex flex-wrap gap-x-2">
+                        <dt className="font-mono text-secondary">{row.symbol}</dt>
+                        <dd className="text-muted">
+                          {row.observation || (row.pa_s11_60m_datetime
+                            ? `完整60分钟收盘 ${row.pa_s11_60m_close} · ${String(row.pa_s11_60m_datetime).replace('T', ' ')}`
+                            : `真实竞价涨幅 ${row.auction_pct ?? '—'}% · ${row.auction_volume} 手 · 昨量占比 ${row.auction_yesterday_ratio_pct ?? '—'}%`)}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </details>
+              )}
               {!showAll && result && result.as_of === asOf && !!result.exit_signal_hits?.length && (
                 <details className="mb-3 rounded-card border border-border bg-surface px-3 py-2 text-xs">
                   <summary className="cursor-pointer font-medium text-warning">

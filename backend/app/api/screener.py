@@ -581,7 +581,7 @@ def run_preset(req: PresetRequest, request: Request):
             overrides_map={req.strategy_id: overrides or {}},
         )
         if warnings:
-            safe_data["warnings"] = warnings
+            safe_data["warnings"] = [*safe_data.get("warnings", []), *warnings]
         screener_work.assert_current(repo, engine, req.asset_type, identity)
         _update_cache_strategy(data_dir, str(as_of), req.strategy_id, safe_data,
                                validate=lambda: screener_work.assert_current(repo, engine, req.asset_type, identity))
@@ -841,6 +841,7 @@ def get_cached_result(
         "rows": _rows_with_ext(raw_result.get("rows") or [], ext_values),
         "total": int(raw_result.get("total") or 0),
         "elapsed_ms": 0.0,
+        "warnings": raw_result.get("warnings") or [],
         **_exit_preview(raw_result.get("exit_signal_hits") or [], raw_result.get("exit_signal_total")),
     }
 
@@ -1003,6 +1004,7 @@ def _run_all_progressive(
                     result = single[sid]
                     return {"total": result.total, "as_of": str(as_of),
                             "rows": _safe(asdict(result)).get("rows", []),
+                            "warnings": getattr(result, "warnings", []),
                             **_exit_preview(getattr(result, "exit_signal_hits", [])),
                             "computed_at": int(time.time() * 1000)}
 
@@ -1022,7 +1024,7 @@ def _run_all_progressive(
                     params_map=params_map, overrides_map=overrides_map,
                 )
                 if w:
-                    payload["warnings"] = w
+                    payload["warnings"] = [*payload["warnings"], *w]
             if timeframe == "1d":
                 all_results[sid] = payload
             elapsed_map[sid] = (time.perf_counter() - t0) * 1000
@@ -1225,6 +1227,7 @@ def run_all(request: Request, body: Optional[dict] = None):
             "total": result.total,
             "as_of": str(as_of),
             "rows": safe_rows,
+            "warnings": getattr(result, "warnings", []),
             **_exit_preview(getattr(result, "exit_signal_hits", [])),
         }
         if timeframe == "1d":
@@ -1233,7 +1236,7 @@ def run_all(request: Request, body: Optional[dict] = None):
                 params_map=params_map, overrides_map=overrides_map,
             )
             if w:
-                results[sid]["warnings"] = w
+                results[sid]["warnings"] = [*results[sid]["warnings"], *w]
 
     elapsed = (time.perf_counter() - t_total) * 1000
     logger.info("run_all: total took %.1fms (%d strategies)", elapsed, len(all_ids))

@@ -855,9 +855,20 @@ def filter_e10_observation(bars: pl.DataFrame, params: dict, *, daily=None) -> p
         & (pl.col("close") > pl.col("_weighted_price") / pl.col("_volume"))
         & (pl.col("volume") >= pl.col("_opening_average"))
     ).sort(["symbol", "datetime"]).unique("symbol", keep="first")
+    auction_fields = [
+        name for name in (
+            "auction_snapshot_at", "auction_price", "auction_pct", "auction_volume",
+            "auction_amount", "auction_yesterday_ratio_pct", "e10_entry_confirmed",
+        ) if name in candidates.columns
+    ]
+    status = pl.lit("分钟开盘区间与加权收价上破观察，竞价、题材和盘口仍需确认")
+    if "auction_volume" in auction_fields:
+        status = pl.when(pl.col("auction_volume").is_not_null()).then(
+            pl.lit("已附同日真实竞价量价；开盘确认及情绪条件仍需核对")
+        ).otherwise(status)
     return candidates.select(
         "symbol", "close", pl.col("_volume").alias("volume"), pl.col("_amount").alias("amount"),
         pl.col("datetime").alias("last_datetime"),
         (pl.col("close") / pl.col("_opening_high") - 1).alias("score"),
-        pl.lit("分钟开盘区间与加权收价上破观察，竞价、题材和盘口仍需确认").alias("observation_status"),
+        status.alias("observation_status"), *auction_fields,
     )

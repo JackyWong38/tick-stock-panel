@@ -1,7 +1,10 @@
-"""OHLCV-only rules for the Wyckoff 2.0 strategy resource group.
+"""Bar-based rules for the Wyckoff 2.0 strategy resource group.
 
 The book is discretionary. This module implements only observable daily-bar
 setups and explicit risk hints; it does not infer volume profiles or order flow.
+Real-tick profile/flow metrics live in the backend-only
+``wyckoff_order_flow`` module; they are kept out of exported sandboxed matrix
+resources so the OHLCV strategy loader does not gain data-source imports.
 """
 
 from __future__ import annotations
@@ -19,6 +22,8 @@ from app.backtest.matrix import (
 )
 
 W_IDS = tuple(f"w{i:02d}" for i in range(1, 31))
+TICK_PROFILE_RULES = frozenset({"w17", "w18", "w19", "w20", "w21", "w22", "w26"})
+TICK_FLOW_RULES = frozenset({"w23", "w24", "w25", "w29"})
 
 
 class WyckoffMatrixStrategy:
@@ -31,6 +36,14 @@ class WyckoffMatrixStrategy:
 
     def required_fields(self) -> frozenset[str]:
         return frozenset({"open", "high", "low", "close", "volume"})
+
+    def required_tick_fields(self) -> frozenset[str]:
+        """Canonical trade fields needed when a caller supplies a real tape."""
+        if self.variant in TICK_PROFILE_RULES:
+            return frozenset({"symbol", "timestamp", "price", "volume"})
+        if self.variant in TICK_FLOW_RULES:
+            return frozenset({"symbol", "timestamp", "price", "volume", "aggressor_side"})
+        return frozenset()
 
     def required_warmup_bars(self, params: dict) -> int:
         return max(
@@ -187,33 +200,11 @@ class WyckoffMatrixStrategy:
             compressed = (ceiling / np.maximum(floor, 1e-8)) <= 1.20
             entry = compressed & upper_break & green & upper_third & high_volume
             exit_ = close < floor
-        elif variant in {"w17", "w18", "w19", "w21", "w22", "w23", "w24", "w25", "w29"}:
+        elif variant in {
+            "w17", "w18", "w19", "w20", "w21", "w22", "w23", "w24", "w25", "w26", "w29"
+        }:
             # Required profile bins / bid-ask aggressor trades are not in OHLCV.
             pass
-        elif variant == "w20":
-            # Daily OHLCV value-center proxy, not VPOC/VAH/VAL. Reversal of the
-            # proxy after an advance warns against adding to a long position.
-            typical = (high + low + close) / 3.0
-            weighted_price = typical * volume
-            sum_weighted = valid_rolling_mean(weighted_price, valid, 5)
-            sum_volume = valid_rolling_mean(volume, valid, 5)
-            proxy = sum_weighted / np.maximum(sum_volume, 1e-8)
-            prior_proxy = valid_shift(proxy, 1, valid)
-            prior_proxy2 = valid_shift(proxy, 2, valid)
-            had_up_migration = (prior_proxy > valid_shift(proxy, 3, valid)) & (
-                prior_proxy2 > valid_shift(proxy, 4, valid)
-            )
-            exit_ = had_up_migration & (proxy < prior_proxy) & (close < proxy)
-        elif variant == "w26":
-            # 20-day OHLCV weighted-typical-price proxy for anchored VWAP.
-            # Daily bars cannot provide a true session/week/month VWAP.
-            weighted_price = ((high + low + close) / 3.0) * volume
-            numerator = valid_rolling_mean(weighted_price, valid, range_days)
-            denominator = valid_rolling_mean(volume, valid, range_days)
-            proxy_vwap = numerator / np.maximum(denominator, 1e-8)
-            prior_proxy_vwap = valid_shift(proxy_vwap, 1, valid)
-            established_above = valid_shift(close > proxy_vwap, 1, valid) == 1
-            exit_ = established_above & (close < proxy_vwap) & (close < prior_proxy_vwap)
         elif variant == "w27":
             # Automated data cannot answer What/Where/Scenario/Trigger; only flag
             # an objective invalidation of the recent support area.
@@ -257,8 +248,6 @@ class WyckoffMatrixStrategy:
                 "w14",
                 "w15",
                 "w16",
-                "w20",
-                "w26",
                 "w27",
                 "w28",
                 "w30",

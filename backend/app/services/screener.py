@@ -596,6 +596,7 @@ class ScreenerService:
         minute_history: pl.DataFrame | None = None,
     ):
         """按调用方要求装配标准策略数据上下文，不解释策略公式。"""
+        from app.strategy.book_groups import scan_inputs
         from app.strategy.engine import StrategyDataContext
 
         self._assert_integrity(as_of)
@@ -608,10 +609,19 @@ class ScreenerService:
             # 策略声明 META["daily_history_bars"] 时额外装配日线 enriched 窗口,
             # 供分钟策略叠加日线维度条件 (如 N 日内涨停过)。
             daily_history = None
+            notes = {}
             if engine is not None:
                 daily_bars = engine.minute_daily_history_bars(strategy_ids)
+                if scan_inputs.SENTIMENT_MINUTE in strategy_ids:
+                    daily_bars = max(daily_bars, 23)
                 if daily_bars > 0:
                     daily_history = self._load_enriched_history(as_of, daily_bars)
+                if scan_inputs.SENTIMENT_MINUTE in strategy_ids:
+                    history, auction_ready = scan_inputs.attach_auction(self.repo, history, daily_history, as_of)
+                    notes[scan_inputs.SENTIMENT_MINUTE] = [
+                        "已接入当日竞价终态；竞价过程低点和开盘确认不足时，结果仍是观察候选"
+                        if auction_ready else "目标日缺少竞价终态，分钟结果为观察候选"
+                    ]
             return StrategyDataContext(
                 asset_type=self.asset_type,
                 timeframe=timeframe,
@@ -621,15 +631,40 @@ class ScreenerService:
                 daily_history=daily_history,
                 market=None,
                 cache_key=cache_key,
+                input_warnings=notes,
             )
         history_bars = engine.required_history_bars(
             strategy_ids,
             params_map=params_map,
             overrides_map=overrides_map,
         )
+        sentiment_ids = {sid for sid in strategy_ids if sid.startswith("book_sentiment_")}
+        if self.asset_type == "stock" and sentiment_ids:
+            history_bars = max(history_bars, 22)
         history = None
         if history_bars > 1:
             history = self._load_enriched_history(as_of, history_bars)
+        observations, notes = {}, {}
+        has_book_matrix_features = False
+        if self.asset_type == "stock" and current is not None and not current.is_empty():
+            if scan_inputs.PRICE_HOURLY in strategy_ids:
+                features = scan_inputs.hourly_features(self.repo, current, as_of)
+                history = scan_inputs.join_dated(history, features)
+                if features.is_empty():
+                    notes[scan_inputs.PRICE_HOURLY] = ["目标日暂无完整 60 分钟 K 线，尚不能确认多周期突破"]
+            flow_ids = scan_inputs.ORDER_FLOW_IDS.intersection(strategy_ids)
+            if flow_ids:
+                observations, flow_notes = scan_inputs.order_flow_observations(
+                    self.repo, as_of, current, history, flow_ids,
+                )
+                notes.update(flow_notes)
+            if sentiment_ids and history is not None:
+                features, themes_ready = scan_inputs.daily_sentiment_features(self.repo, current, history, as_of)
+                history = scan_inputs.join_dated(history, features)
+                current = scan_inputs.join_dated(current, features)
+                has_book_matrix_features = True
+                if not themes_ready:
+                    notes.update({sid: ["目标日题材成分未就绪，题材确认条件保持待核验"] for sid in sentiment_ids})
         # enriched 换代号: 供 engine.build_shared_matrix 的矩阵缓存做失效指纹
         # (取不到时 None → 缓存 fail-closed 不启用)
         try:
@@ -644,7 +679,9 @@ class ScreenerService:
             history=history,
             market=market,
             cache_key=cache_key,
-            data_generation=data_generation,
+            data_generation=None if has_book_matrix_features else data_generation,
+            prepared_observations=observations,
+            input_warnings=notes,
         )
 
     def _load_minute_history(self, as_of: date, current: pl.DataFrame | None) -> pl.DataFrame:

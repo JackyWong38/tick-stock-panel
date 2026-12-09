@@ -422,13 +422,54 @@ def run_pattern(history, params, pattern):
             pl.coalesce([
                 pl.when(mask).then(pl.lit(label))
                 for mask, label in zip(shape_masks, shape_labels, strict=True)
-            ]).alias("_pa_daily_pattern")
+            ]).alias("_pa_today_pattern")
+        )
+        data = data.with_columns([
+            pl.col("_pa_today_pattern").shift(1).over("symbol").alias("_pa_daily_pattern"),
+            pl.col("high").shift(1).over("symbol").alias("_pa_s11_trigger"),
+            no_one_word.shift(1).over("symbol").fill_null(False).alias("_pa_s11_signal_day_ok"),
+        ])
+        ext_columns = {
+            "bpa_s11_60m_close",
+            "bpa_s11_60m_datetime",
+            "bpa_s11_60m_as_of",
+            "bpa_s11_60m_minute_count",
+            "bpa_s11_60m_complete",
+        }
+        if not ext_columns.issubset(data.columns):
+            return _empty(data)
+        if (
+            data.schema["bpa_s11_60m_complete"] != pl.Boolean
+            or not data.schema["bpa_s11_60m_minute_count"].is_integer()
+            or data.schema["bpa_s11_60m_datetime"].base_type() is not pl.Datetime
+            or data.schema["bpa_s11_60m_datetime"].time_zone is not None
+            or data.schema["bpa_s11_60m_as_of"].base_type() is not pl.Datetime
+            or data.schema["bpa_s11_60m_as_of"].time_zone is not None
+            or not data.schema["bpa_s11_60m_close"].is_numeric()
+        ):
+            return _empty(data)
+        hourly_complete = (
+            pl.col("bpa_s11_60m_complete").fill_null(False)
+            & (pl.col("bpa_s11_60m_minute_count") == 60)
+            & pl.col("bpa_s11_60m_close").is_not_null()
+            & pl.col("bpa_s11_60m_datetime").is_not_null()
+            & pl.col("bpa_s11_60m_as_of").is_not_null()
+            & (pl.col("bpa_s11_60m_datetime").dt.date() == pl.col("date"))
+            & (pl.col("bpa_s11_60m_as_of").dt.date() == pl.col("date"))
+            & (pl.col("bpa_s11_60m_datetime") <= pl.col("bpa_s11_60m_as_of"))
         )
         any_shape = pl.col("_pa_daily_pattern").is_not_null()
-        mask = any_shape & pl.col("_pa_week_ok").fill_null(False) & no_one_word
-        trigger = pl.col("high")
+        mask = (
+            any_shape
+            & pl.col("_pa_s11_signal_day_ok")
+            & pl.col("_pa_week_ok").fill_null(False)
+            & hourly_complete
+            & (pl.col("bpa_s11_60m_close") > pl.col("_pa_s11_trigger"))
+            & (pl.col("bpa_s11_60m_close") > ma60)
+        )
+        trigger = pl.col("_pa_s11_trigger")
         stop = ma60
-        status = "周线过滤通过且日线形态候选；等待60分钟收盘触发，当前数据不能确认买入"
+        status = "周线趋势、前一交易日日线形态与完整60分钟收盘突破均已确认；仍需复核委托可成交性和T+1限制"
     else:
         return _empty(data)
 
@@ -436,7 +477,12 @@ def run_pattern(history, params, pattern):
     if not result.is_empty():
         result = result.with_columns(pl.lit(limit_note).alias("pa_limit_check"))
         if pattern == "S11":
-            result = result.with_columns(pl.col("_pa_daily_pattern").alias("pa_daily_pattern")).drop("_pa_daily_pattern")
+            result = result.with_columns([
+                pl.col("_pa_daily_pattern").alias("pa_daily_pattern"),
+                pl.col("bpa_s11_60m_close").alias("pa_s11_60m_close"),
+                pl.col("bpa_s11_60m_datetime").alias("pa_s11_60m_datetime"),
+                pl.col("bpa_s11_60m_minute_count").alias("pa_s11_60m_minute_count"),
+            ]).drop("_pa_daily_pattern")
     return result
 '''
 
@@ -512,7 +558,7 @@ _SPECS: tuple[dict, ...] = (
     },
     {
         "number": 11, "id": "book_price_action_s11_multitimeframe", "name": "S11 多周期共振过滤",
-        "description": "使用已完成周线收盘计算周MA20>MA60且周MA60上行，再要求日线S2—S10形态。当前custom filter_history只有日线，故返回“等待60分钟收盘触发”的观察项，不伪称多周期入场确认；回落至日MA60或周MA20下方失效。",
+        "description": "使用已完成周线收盘计算周MA20>MA60且周MA60上行，再要求前一交易日日线S2—S10形态；目标日完整60分钟K线收盘突破形态日高点且仍站在日MA60上方才确认。缺少完整60分钟扩展字段时不输出候选。",
         "lookback": 340, "pattern": "S11", "params": [],
     },
 )

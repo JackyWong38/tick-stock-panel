@@ -166,6 +166,8 @@ class StrategyDataContext:
     # enriched 数据换代号 (repo.get_matrix_data_generation, 详见 enriched_generation):
     # 装配方填入, 消费方用作共享矩阵缓存的失效指纹 — 数据重建换代号变, 缓存自动失效。
     data_generation: str | None = None
+    prepared_observations: dict[str, list[dict]] = field(default_factory=dict)
+    input_warnings: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -231,6 +233,7 @@ class StrategyResult:
     scores: dict[str, float] = field(default_factory=dict)
     entry_signal_hits: list[dict] = field(default_factory=list)
     exit_signal_hits: list[dict] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -975,6 +978,16 @@ class StrategyEngine:
         self.validate_context(s, context)
         as_of = context.as_of
         overrides = overrides or {}
+        if s.meta.get("screener_only") and strategy_id in context.prepared_observations:
+            rows = context.prepared_observations[strategy_id]
+            if pool:
+                allowed = set(pool)
+                rows = [row for row in rows if row["symbol"] in allowed]
+            return StrategyResult(
+                as_of=as_of, strategy_id=strategy_id, rows=rows[:self._result_limit(s, overrides)],
+                total=len(rows), elapsed_ms=(time.perf_counter() - t0) * 1000,
+                warnings=context.input_warnings.get(strategy_id, []),
+            )
         params = self.resolve_params(s, params, overrides)
         entry_signals = self._effective_signals(overrides, "entry_signals", s.entry_signals)
         exit_signals = self._effective_signals(overrides, "exit_signals", s.exit_signals)
@@ -1222,6 +1235,7 @@ class StrategyEngine:
             scores=scores,
             entry_signal_hits=entry_signal_hits,
             exit_signal_hits=exit_signal_hits,
+            warnings=context.input_warnings.get(strategy_id, []),
         )
 
     @staticmethod
