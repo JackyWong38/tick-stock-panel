@@ -80,6 +80,7 @@ def test_same_day_sources_merge_platform_duplicates_and_local_change(monkeypatch
     assert section["rows"][3][0:5] == ["000002.SZ（000002.SZ）", "东方财富", "1", "—", "1"]
     assert "接口未返回榜单日期" in section["note"]
     assert "北京时间" in section["note"]
+    assert NOW.isoformat(timespec="seconds") in section["note"]
 
 
 def test_historical_report_uses_exact_fuyao_date_and_never_current_eastmoney(monkeypatch):
@@ -136,6 +137,39 @@ def test_failed_sources_return_empty_section_without_fabricating_old_ranks(monke
     assert "0/2" in section["paragraphs"][0]
     assert section["rows"] == []
     assert "当前榜单，本次历史日期未借用新榜单" in section["note"]
+
+
+def test_matching_historical_archive_retains_a_two_source_table_without_stale_ai(monkeypatch):
+    monkeypatch.setattr(hot, "cn_now", lambda: NOW + timedelta(days=1))
+    monkeypatch.setattr(hot, "_fetch_fuyao_history", lambda _day: None)
+    previous = {
+        "title": "多平台热股共识",
+        "platform_count": 2,
+        "rows": [["浦发银行（600000.SH）", "同花顺、东方财富", "2", "1", "2", "+1.50%"]],
+        "paragraphs": ["历史榜覆盖", "并榜口径", "旧 AI 解读"],
+        "note": "两平台同日归档",
+    }
+    archived = {"as_of": AS_OF.isoformat(), "sections": [previous]}
+
+    result = hot.build_hot_section(FakeRepo(), AS_OF, archived)
+
+    assert result["rows"] == previous["rows"]
+    assert result["paragraphs"] == ["历史榜覆盖", "并榜口径"]
+    assert len(previous["paragraphs"]) == 3
+    assert hot.build_hot_section(FakeRepo(), AS_OF - timedelta(days=1), archived)["rows"] == []
+
+
+def test_undated_current_response_is_rejected_if_it_returns_after_midnight(monkeypatch):
+    times = iter([NOW, NOW + timedelta(days=1)])
+    monkeypatch.setattr(hot, "cn_now", lambda: next(times))
+    monkeypatch.setattr(hot, "_fetch_fuyao_current", lambda _day: None)
+    monkeypatch.setattr(hot, "_fetch_fuyao_history", lambda _day: None)
+    monkeypatch.setattr(hot, "_fetch_eastmoney_current", lambda: [{"symbol": "600000.SH", "rank": 1}])
+
+    result = hot.build_hot_section(FakeRepo(), AS_OF)
+
+    assert result["platform_count"] == 0
+    assert "跨日" in result["note"]
 
 
 def test_symbol_normalizer_handles_exchange_forms_and_rejects_invalid_codes():

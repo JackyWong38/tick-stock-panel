@@ -15,6 +15,7 @@ CHANNELS = ("feishu", "wecom", "custom")
 _FEISHU_APP_ID = "long_review_feishu_app_id"
 _FEISHU_APP_SECRET = "long_review_feishu_app_secret"
 _FEISHU_MAX_EDGE = 12_000
+_FEISHU_UPLOAD_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
 _WECOM_IMAGE_MAX = 2 * 1024 * 1024
 
 
@@ -74,13 +75,27 @@ def _feishu_image(image: bytes, filename: str) -> bool:
         token = token_response.json().get("tenant_access_token")
         if not token:
             raise ValueError("飞书应用鉴权失败，请核对 App ID 和 App Secret")
-        upload_response = client.post(
-            "/open-apis/im/v1/images",
-            headers={"Authorization": f"Bearer {token}"},
-            data={"image_type": "message"},
-            files={"image": (filename, image, "image/png")},
-        )
-        upload_response.raise_for_status()
+        try:
+            for attempt in range(2):
+                try:
+                    upload_response = client.post(
+                        "/open-apis/im/v1/images",
+                        headers={"Authorization": f"Bearer {token}"},
+                        data={"image_type": "message"},
+                        files={"image": (filename, image, "image/png")},
+                        timeout=_FEISHU_UPLOAD_TIMEOUT,
+                    )
+                    upload_response.raise_for_status()
+                except httpx.TransportError:
+                    # Upload retries cannot duplicate group messages.
+                    if attempt == 1:
+                        raise
+                else:
+                    break
+        except httpx.TransportError:
+            raise ValueError("飞书图片上传连接失败，已重试一次，可在复盘页手动重试") from None
+        except httpx.HTTPStatusError as exc:
+            raise ValueError(f"飞书图片上传失败（HTTP {exc.response.status_code}）") from None
         image_key = (upload_response.json().get("data") or {}).get("image_key")
         if not image_key:
             raise ValueError("飞书图片上传失败，请核对应用的 im:resource 权限")

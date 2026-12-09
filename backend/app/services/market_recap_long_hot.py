@@ -261,11 +261,26 @@ def _merge_boards(boards: dict[str, list[dict]], names: dict[str, str]) -> list[
     return result[:10]
 
 
-def build_hot_section(repo, as_of: date) -> dict:
+def build_hot_section(repo, as_of: date, archived: dict | None = None) -> dict:
     """Build a date-safe, two-platform hot-stock consensus section."""
     now = cn_now()
     today = now.date()
     same_day = as_of == today
+    previous = None
+    if archived and archived.get("as_of") == as_of.isoformat():
+        previous = next((
+            section for section in archived.get("sections") or []
+            if section.get("title") == "多平台热股共识" and section.get("rows")
+            and section.get("platform_count") in (1, 2)
+        ), None)
+
+    def retained_section() -> dict:
+        # The first two paragraphs are source/coverage facts. Regenerate any AI commentary.
+        return {**previous, "paragraphs": previous["paragraphs"][:2]}
+
+    if not same_day and previous and previous["platform_count"] == len(_SOURCES):
+        return retained_section()
+
     boards: dict[str, list[dict]] = {}
     source_notes: list[str] = []
 
@@ -295,17 +310,21 @@ def build_hot_section(repo, as_of: date) -> dict:
 
     if same_day:
         eastmoney_rows = _fetch_eastmoney_current()
-        if eastmoney_rows:
+        captured_at = cn_now()
+        if eastmoney_rows and captured_at.date() == as_of:
             boards["东方财富"] = eastmoney_rows
             source_notes.append(
-                f"东方财富人气榜，{as_of.isoformat()} 北京时间同日抓取快照（接口未返回榜单日期）"
+                f"东方财富人气榜，{captured_at.isoformat(timespec='seconds')} 北京时间抓取快照（接口未返回榜单日期）"
             )
-        elif eastmoney_rows is not None:
+        elif eastmoney_rows == []:
             source_notes.append("东方财富人气榜同日抓取成功，但榜单为空")
         else:
-            source_notes.append("东方财富人气榜同日抓取不可用")
+            source_notes.append("东方财富人气榜同日抓取不可用或返回时已跨日")
     else:
         source_notes.append("东方财富人气榜仅提供当前榜单，本次历史日期未借用新榜单")
+
+    if previous and previous["platform_count"] > len(boards):
+        return retained_section()
 
     symbols = list({item["symbol"] for rows in boards.values() for item in rows})
     names = _instrument_names(repo, symbols) if symbols else {}
@@ -347,6 +366,7 @@ def build_hot_section(repo, as_of: date) -> dict:
     notes.append("当日涨跌幅来自本地目标日及前收日线，缺少任一日线时标为—。")
     return {
         "title": "多平台热股共识",
+        "platform_count": platform_count,
         "paragraphs": paragraphs,
         "column_titles": ["股票", "上榜平台", "上榜平台数", "同花顺名次", "东方财富名次", "当日涨跌幅"],
         "rows": rows,

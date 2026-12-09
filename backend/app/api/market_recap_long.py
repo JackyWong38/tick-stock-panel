@@ -36,6 +36,7 @@ def list_long_reviews(request: Request) -> dict:
     return {
         "reports": service.list_reports(),
         "settings": get_schedule(),
+        "scheduler_ready": getattr(request.app.state, "scheduler", None) is not None,
         "channels": market_recap_long_push.channels_status(),
         "feishu_app": market_recap_long_push.feishu_app_status(),
         "generation": service.generation,
@@ -52,7 +53,10 @@ async def generate_long_review(request: Request, body: GenerateRequest) -> dict:
 
 @router.put("/settings")
 def update_long_review_schedule(request: Request, body: Schedule) -> Schedule:
-    return _service(request).save_schedule(getattr(request.app.state, "scheduler", None), body)
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if body.enabled and scheduler is None:
+        raise HTTPException(503, "后台调度器未就绪，无法启用自动生成")
+    return _service(request).save_schedule(scheduler, body)
 
 
 @router.put("/feishu-app")

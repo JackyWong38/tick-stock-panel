@@ -432,6 +432,7 @@ def _outlook_sections(overview: dict, indices: list[dict], etfs: list[dict], as_
     limits = overview.get("limit") or {}
     trend = overview.get("trend") or {}
     amount = (overview.get("amount") or {}).get("total")
+    emotion = overview.get("emotion") or {}
     shanghai = next((row for row in indices if row["symbol"] == "000001.SH"), {})
     first_theme = next(iter(_leading_themes(overview, "concept_rank")), {})
     active_etf = next((row for row in etfs if row.get("change_pct") is not None), None)
@@ -448,9 +449,13 @@ def _outlook_sections(overview: dict, indices: list[dict], etfs: list[dict], as_
         if level is not None:
             price_rows.append([label, _number_text(level, 2), meaning])
 
+    score = _finite(emotion.get("score"))
+    score_baseline = f"{score:.0f} 分（{emotion.get('label') or '未标注'}）" if score is not None else "—（评分缺失）"
     watch = [
         ["市场广度", f"{_count(breadth.get('up'))} 涨 / {_count(breadth.get('down'))} 跌",
          "若由涨多跌少转为跌多涨少，核对情绪与宽基走势是否同时下行"],
+        ["情绪评分", score_baseline,
+         "对照次日评分、上涨占比和封板质量；若评分回升但宽度或封板质量转弱，视为信号背离，不据此确认情绪修复"],
         ["全天成交额", f"{_amount_yi(amount)} 亿元", "仅与下一交易日同口径全天成交额比较，盘中使用同一时间段量能"],
         ["短线空间", f"最高 {_count(limits.get('max_boards'))} 板 / {_count(limits.get('limit_down'))} 跌停",
          "核对最高梯队是否扩展，以及跌停数和炸板数是否同步上升"],
@@ -460,8 +465,49 @@ def _outlook_sections(overview: dict, indices: list[dict], etfs: list[dict], as_
          "观察指数走高时，上穿或站稳中期均线的样本是否增加"],
     ]
     if first_theme:
-        watch.append(["领涨题材承接", f"{first_theme['name']} {_rate_pct(first_theme.get('avg_pct'))}",
-                      "核对领涨方向与内部上涨家数能否延续，区分少数个股和板块整体表现"])
+        leader = first_theme.get("leader") or {}
+        leader_symbol = str(leader.get("symbol") or "").strip()
+        leader_name = str(leader.get("name") or leader_symbol or "代表股未提供").strip()
+        if leader_symbol and leader_name != leader_symbol:
+            leader_name = f"{leader_name}（{leader_symbol}）"
+        watch.append([
+            "领涨题材承接",
+            f"{first_theme['name']} 均值 {_rate_pct(first_theme.get('avg_pct'))}；代表股 {leader_name} "
+            f"{_rate_pct(leader.get('change_pct'))}；全A均值 {_rate_pct(breadth.get('avg_pct'))}",
+            "比较次日题材均值与全A均值；题材相对走强且代表股同向，才记为延续观察。若题材转负或落后全A、代表股同步转弱，则承接未获确认",
+        ])
+
+    tiers = limits.get("tiers") or []
+    max_boards = _finite(limits.get("max_boards"))
+    top_tier = next(
+        (item for item in tiers if max_boards is not None and _finite(item.get("boards")) == max_boards),
+        None,
+    )
+    if top_tier is None and max_boards is None and tiers:
+        top_tier = max(tiers, key=lambda item: _finite(item.get("boards")) or 0)
+    top_stock = None
+    if top_tier:
+        stocks = [item for item in (top_tier.get("stocks") or []) if isinstance(item, dict)]
+        top_stock = max(stocks, key=lambda item: _finite(item.get("amount")) or 0, default=None)
+    if max_boards is None:
+        board_baseline = "—（最高板数缺失）"
+    elif max_boards == 0:
+        board_baseline = "无连板"
+    else:
+        board_text = _count(max_boards)
+        if top_stock:
+            stock_symbol = str(top_stock.get("symbol") or "").strip()
+            stock_name = str(top_stock.get("name") or stock_symbol or "代表股未提供").strip()
+            if stock_symbol and stock_name != stock_symbol:
+                stock_name = f"{stock_name}（{stock_symbol}）"
+            board_baseline = f"{board_text} 板；成交额靠前代表股 {stock_name}"
+        else:
+            board_baseline = f"{board_text} 板；最高梯队代表股未提供"
+    watch.append([
+        "最高连板代表",
+        board_baseline,
+        "若该梯队代表股继续封板且最高板数不降，记录空间延续；若代表股断板或炸板，或跌停与炸板数同步增加，视为空间走弱",
+    ])
     if active_etf:
         watch.append(["ETF风格确认", f"{active_etf['name']} {_pct(active_etf.get('change_pct'))}",
                       "同时观察代表宽基与主题ETF的涨跌和成交额变化"])
@@ -555,7 +601,7 @@ def _parse_ai_report(raw: str, sections: list[dict], fallback_summary: str) -> t
     ]
 
 
-def _collect_report(repo, target: date, depth_service) -> tuple[str, list[dict], list[dict]]:
+def _collect_report(repo, target: date, depth_service, archived: dict | None) -> tuple[str, list[dict], list[dict]]:
     from app.services.market_recap_long_etf import build_etf_review
     from app.services.market_recap_long_funds import build_funds_sections
     from app.services.market_recap_long_hot import build_hot_section
@@ -581,7 +627,7 @@ def _collect_report(repo, target: date, depth_service) -> tuple[str, list[dict],
         },
         _rotation_section(repo, overview, target),
         _headlines_section(repo, target),
-        build_hot_section(repo, target),
+        build_hot_section(repo, target, archived),
         *etf_sections,
         *build_funds_sections(repo, target),
         *_outlook_sections(overview, indices, etfs, target),
@@ -612,10 +658,10 @@ def _collect_report(repo, target: date, depth_service) -> tuple[str, list[dict],
     return summary, metrics, sections
 
 
-async def build_report(repo, as_of: date, depth_service=None) -> dict:
+async def build_report(repo, as_of: date, depth_service=None, *, archived: dict | None = None) -> dict:
     """Build a static long-form recap from the caller-selected Shanghai trading date."""
     target = as_of
-    summary, metrics, sections = await asyncio.to_thread(_collect_report, repo, target, depth_service)
+    summary, metrics, sections = await asyncio.to_thread(_collect_report, repo, target, depth_service, archived)
     try:
         from app.services.ai_provider import generate_ai_text
 

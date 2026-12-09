@@ -947,10 +947,11 @@ export interface LongFormReviewFeishuApp {
 export interface LongFormReviewState {
   reports: LongFormReviewReport[]
   settings: LongFormReviewSettings
+  scheduler_ready: boolean
   channels: LongFormReviewChannel[]
   feishu_app: LongFormReviewFeishuApp
   generation: {
-    status: 'idle' | 'running' | 'succeeded' | 'failed'
+    status: 'idle' | 'waiting' | 'running' | 'succeeded' | 'failed'
     as_of?: string
     error?: string
   }
@@ -5194,7 +5195,7 @@ export const api = {
   pushLongFormReview: (as_of: string) =>
     request<{ report: LongFormReviewReport }>(
       `/api/market-recap/long-form/${encodeURIComponent(as_of)}/push`,
-      { method: 'POST', body: JSON.stringify({}), quiet: true },
+      { method: 'POST', body: JSON.stringify({}), quiet: true, timeoutMs: 120_000 },
     ),
   longFormReviewImageUrl: (as_of: string) =>
     `/api/market-recap/long-form/${encodeURIComponent(as_of)}/image`,

@@ -52,6 +52,7 @@ async def test_manual_and_scheduled_runs_share_archive_without_duplicate_push(ru
     await service._task
     assert service.generation["status"] == "succeeded"
     assert service.image_path(DAY).read_bytes() == IMAGE
+    assert service._read_content(DAY)["summary"] == "复盘摘要"
     assert service.list_reports()[0]["deliveries"] == {}
     deliver.assert_not_called()
 
@@ -65,14 +66,56 @@ async def test_manual_and_scheduled_runs_share_archive_without_duplicate_push(ru
 
 
 @pytest.mark.asyncio
+async def test_scheduled_retries_the_same_day_when_daily_data_arrives_late(runtime, monkeypatch):
+    service, pref = runtime
+    pref["long_market_review"] = {"enabled": True}
+    service.repo.latest_daily_date = Mock(side_effect=[date(2026, 12, 7), DAY])
+    monkeypatch.setattr(recap.trading_day, "cached_verdict", lambda _now: True)
+    monkeypatch.setattr(market_recap_long_data, "build_report", AsyncMock(return_value={
+        "as_of": DAY.isoformat(), "summary": "盘后报告", "ai_status": "generated",
+    }))
+    monkeypatch.setattr(market_recap_long_image, "render_report", Mock(return_value=IMAGE))
+
+    async def wait_for_daily_data(_seconds):
+        assert service.generation["status"] == "waiting"
+        assert service.generation["as_of"] == DAY.isoformat()
+        assert not service.list_reports()
+
+    wait = AsyncMock(side_effect=wait_for_daily_data)
+    monkeypatch.setattr(recap.asyncio, "sleep", wait)
+    await service.run_scheduled()
+    wait.assert_awaited_once()
+    assert service.generation == {"status": "succeeded", "as_of": DAY.isoformat()}
+    assert [item["as_of"] for item in service.list_reports()] == [DAY.isoformat()]
+
+
+@pytest.mark.asyncio
+async def test_scheduled_stops_with_a_visible_error_after_retry_window(runtime, monkeypatch):
+    service, pref = runtime
+    pref["long_market_review"] = {"enabled": True}
+    service.repo.latest_daily_date = lambda: date(2026, 12, 7)
+    monkeypatch.setattr(recap.trading_day, "cached_verdict", lambda _now: True)
+    monkeypatch.setattr(recap, "_RETRY_WINDOW_SECONDS", 0)
+
+    await service.run_scheduled()
+
+    assert service.generation["status"] == "failed"
+    assert service.generation["as_of"] == DAY.isoformat()
+    assert "日线尚未就绪" in service.generation["error"]
+    assert not service.list_reports()
+
+
+@pytest.mark.asyncio
 async def test_retry_can_upgrade_data_only_report_without_losing_delivery_state(runtime, monkeypatch):
     service, _ = runtime
-    original = service._archive(DAY, {"summary": "数据版", "ai_status": "unavailable"}, IMAGE)
+    source = {"as_of": DAY.isoformat(), "summary": "数据版", "ai_status": "unavailable"}
+    original = service._archive(DAY, source, IMAGE)
     original["deliveries"]["feishu"] = {"status": "sent"}
     service._write_report(DAY, original)
-    monkeypatch.setattr(market_recap_long_data, "build_report", AsyncMock(return_value={
+    build = AsyncMock(return_value={
         "as_of": DAY.isoformat(), "summary": "含模型解读", "ai_status": "generated",
-    }))
+    })
+    monkeypatch.setattr(market_recap_long_data, "build_report", build)
     monkeypatch.setattr(market_recap_long_image, "render_report", Mock(return_value=IMAGE))
 
     await service.start(DAY)
@@ -81,6 +124,7 @@ async def test_retry_can_upgrade_data_only_report_without_losing_delivery_state(
     archived = service.list_reports()[0]
     assert archived["ai_status"] == "generated"
     assert archived["deliveries"] == {"feishu": {"status": "sent"}}
+    build.assert_awaited_once_with(service.repo, DAY, None, archived=source)
 
 
 def test_new_layout_preserves_old_receipt_and_can_be_sent_separately(runtime):
@@ -111,6 +155,7 @@ def test_routes_keep_legacy_schedule_and_scope_the_archive(runtime, monkeypatch)
     base = "/api/market-recap/long-form"
     with TestClient(app) as client:
         assert client.get(base).json()["reports"][0]["as_of"] == DAY.isoformat()
+        assert client.get(base).json()["scheduler_ready"] is True
         assert client.get(f"{base}/{DAY}/image").content == IMAGE
         assert client.get(f"{base}/2026-12-07/image").status_code == 404
         assert client.post(f"{base}/generate", json={"as_of": "2026-12-10"}).status_code == 409
@@ -120,6 +165,9 @@ def test_routes_keep_legacy_schedule_and_scope_the_archive(runtime, monkeypatch)
         assert client.put(f"{base}/feishu-app", json={"app_id": "cli_test", "app_secret": "secret"}).json() == {
             "feishu_app": {"app_id": "cli_test", "secret_configured": True},
         }
+        app.state.scheduler = None
+        assert client.get(base).json()["scheduler_ready"] is False
+        assert client.put(f"{base}/settings", json={"enabled": True}).status_code == 503
     feishu.assert_called_once_with("cli_test", "secret")
     assert pref["review_schedule"] == {"enabled": True, "hour": 15, "minute": 40}
     assert scheduler.add_job.call_args.kwargs["id"] == recap.JOB_ID
@@ -177,6 +225,40 @@ def test_feishu_scales_an_overlong_image_without_changing_the_archive(monkeypatc
     assert push._feishu_image(original.getvalue(), "review.png")
     with Image.open(BytesIO(original.getvalue())) as archived:
         assert archived.height == 12_030
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_feishu_retries_transport_failure_only_at_image_upload(monkeypatch, retry_succeeds):
+    prefix = push.webhook_adapter.FEISHU_HOOK_PREFIX
+    monkeypatch.setattr(push, "_feishu_credentials", lambda: ("cli_test", "secret"))
+    monkeypatch.setattr(push.preferences, "get_feishu_webhook_url", lambda: f"{prefix}hook")
+    monkeypatch.setattr(push.preferences, "get_feishu_webhook_secret", lambda: "")
+    posted = Mock(return_value=True)
+    monkeypatch.setattr(push.webhook_adapter, "_post_feishu", posted)
+    attempts = []
+
+    def handler(request):
+        if request.url.path.endswith("/internal"):
+            return httpx.Response(200, json={"tenant_access_token": "token"})
+        attempts.append(request.content)
+        if len(attempts) == 1 or not retry_succeeds:
+            raise httpx.ReadTimeout("upload timeout", request=request)
+        return httpx.Response(200, json={"data": {"image_key": "img_retry"}})
+
+    client_type = httpx.Client
+    monkeypatch.setattr(push.httpx, "Client", lambda **kwargs: client_type(transport=httpx.MockTransport(handler), **kwargs))
+    png = BytesIO()
+    Image.new("RGB", (16, 24), "white").save(png, "PNG")
+    image = png.getvalue()
+
+    if retry_succeeds:
+        assert push._feishu_image(image, "review.png")
+        posted.assert_called_once()
+    else:
+        with pytest.raises(ValueError, match="飞书图片上传连接失败，已重试一次"):
+            push._feishu_image(image, "review.png")
+        posted.assert_not_called()
+    assert len(attempts) == 2 and all(image in body for body in attempts)
 
 
 def test_wecom_and_custom_deliver_real_image_bytes(monkeypatch):

@@ -28,6 +28,7 @@ const report: LongFormReviewReport = {
 const initialState: LongFormReviewState = {
   reports: [report],
   settings: { enabled: false, hour: 15, minute: 10, auto_push: false, channels: ['feishu'] },
+  scheduler_ready: true,
   feishu_app: { app_id: '', secret_configured: false },
   channels: [
     { id: 'custom', label: '自定义 Webhook', available: false, mode: 'link', description: '可推送报告链接' },
@@ -156,4 +157,43 @@ it('允许勾选未配置渠道，但阻止向未配置渠道提交推送', asyn
     enabled: false, hour: 15, minute: 10, auto_push: false, channels: ['feishu', 'wecom'],
   })
   expect(mocks.pushLongFormReview).not.toHaveBeenCalled()
+})
+
+it('调度器未就绪时阻止启用自动任务，但允许关闭已开启的任务', async () => {
+  mocks.longFormReview.mockResolvedValueOnce({
+    ...structuredClone(initialState),
+    scheduler_ready: false,
+    settings: { ...initialState.settings, enabled: true },
+  })
+  await render()
+
+  expect(host.textContent).toContain('后台调度器未就绪，自动生成当前不会运行')
+  const enabled = Array.from(host.querySelectorAll('label')).find(item => item.textContent?.includes('交易日自动生成'))?.querySelector<HTMLInputElement>('input')
+  if (!enabled) throw new Error('找不到交易日自动生成开关')
+  expect(enabled.checked).toBe(true)
+  expect(enabled.disabled).toBe(false)
+
+  await act(async () => enabled.click())
+  await click('保存定时与渠道')
+  await flush()
+  expect(mocks.updateLongFormReviewSettings).toHaveBeenCalledWith({
+    enabled: false, hour: 15, minute: 10, auto_push: false, channels: ['feishu'],
+  })
+
+  const disabled = Array.from(host.querySelectorAll('label')).find(item => item.textContent?.includes('交易日自动生成'))?.querySelector<HTMLInputElement>('input')
+  expect(disabled?.disabled).toBe(true)
+})
+
+it('将 waiting 显示为等待并继续刷新任务状态', async () => {
+  mocks.longFormReview.mockResolvedValueOnce({
+    ...structuredClone(initialState),
+    generation: { status: 'waiting', as_of: '2026-12-09', error: '等待当日日线就绪' },
+  })
+  await render()
+
+  expect(host.textContent).toContain('后台等待中（2026-12-09）：等待当日日线就绪')
+  expect(host.textContent).toContain('页面每 10 秒刷新任务状态')
+  expect(host.textContent).not.toContain('生成失败')
+  const generateButton = Array.from(host.querySelectorAll('button')).find(item => item.textContent?.includes('等待中'))
+  expect(generateButton?.disabled).toBe(true)
 })

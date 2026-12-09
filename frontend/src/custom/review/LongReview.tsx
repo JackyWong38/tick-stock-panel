@@ -59,7 +59,10 @@ export function LongReview({ onBack }: Props) {
     queryKey: QK.longFormReview,
     queryFn: api.longFormReview,
     staleTime: 5_000,
-    refetchInterval: current => current.state.data?.generation.status === 'running' ? 2_000 : false,
+    refetchInterval: current => {
+      const status = current.state.data?.generation.status
+      return status === 'running' ? 2_000 : status === 'waiting' ? 10_000 : false
+    },
   })
   const state = query.data
 
@@ -85,6 +88,8 @@ export function LongReview({ onBack }: Props) {
   const scheduleText = settingsDraft?.enabled
     ? `交易日 ${String(settingsDraft.hour).padStart(2, '0')}:${String(settingsDraft.minute).padStart(2, '0')}`
     : '已关闭'
+  const generationStatus = state?.generation.status
+  const generationActive = generationStatus === 'running' || generationStatus === 'waiting'
 
   const generationMutation = useMutation({
     mutationFn: () => api.generateLongFormReview(asOfDraft || undefined),
@@ -133,7 +138,7 @@ export function LongReview({ onBack }: Props) {
   const scheduleTime = settingsDraft
     ? `${String(settingsDraft.hour).padStart(2, '0')}:${String(settingsDraft.minute).padStart(2, '0')}`
     : '15:10'
-  const generationBusy = generationMutation.isPending || state?.generation.status === 'running'
+  const generationBusy = generationMutation.isPending || generationActive
   const generationError = generationMutation.error instanceof Error
     ? generationMutation.error.message
     : state?.generation.status === 'failed' ? state.generation.error : ''
@@ -169,7 +174,7 @@ export function LongReview({ onBack }: Props) {
             </div>
             <dl className="grid grid-cols-2 divide-x divide-y divide-white/10 sm:grid-cols-4 sm:divide-y-0">
               <Metric label="复盘日期" value={dateLabel(selected?.as_of ?? state?.generation.as_of)} detail={selected ? '历史报告' : '尚无长图报告'} />
-              <Metric label="AI 分析" value={selected?.ai_status === 'generated' ? '已生成' : selected ? 'AI 不可用' : state?.generation.status === 'running' ? '生成中' : '待生成'} detail={selected?.ai_status === 'unavailable' ? '可查看数据版报告' : '报告状态'} tone={selected?.ai_status === 'unavailable' ? 'text-amber-200' : undefined} />
+              <Metric label="AI 分析" value={generationStatus === 'waiting' ? '等待中' : generationStatus === 'running' ? '生成中' : selected?.ai_status === 'generated' ? '已生成' : selected ? 'AI 不可用' : '待生成'} detail={generationStatus === 'waiting' ? state?.generation.error || '任务等待中' : selected?.ai_status === 'unavailable' ? '可查看数据版报告' : '报告状态'} tone={generationStatus === 'waiting' || selected?.ai_status === 'unavailable' ? 'text-amber-200' : undefined} />
               <Metric label="渠道回执" value={deliveryValues.length ? `${sentCount}/${deliveryValues.length} 已发送` : '暂无推送'} detail={deliveryValues.length ? '按渠道记录发送结果' : '手动推送后显示结果'} />
               <Metric label="独立定时" value={scheduleText} detail={settingsDraft?.auto_push ? '到时自动推送' : '到时仅生成报告'} />
             </dl>
@@ -189,8 +194,8 @@ export function LongReview({ onBack }: Props) {
                   <input id="long-review-date" type="date" className={control} value={asOfDraft} onChange={event => setAsOfDraft(event.target.value)} />
                 </div>
                 <button type="button" className={primaryButton} onClick={() => generationMutation.mutate()} disabled={generationBusy || query.isLoading}>
-                  {generationBusy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                  {generationBusy ? '生成中…' : '手动生成'}
+                  {generationStatus === 'waiting' ? <Clock3 className="h-3.5 w-3.5" /> : generationBusy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                  {generationStatus === 'waiting' ? '等待中…' : generationBusy ? '生成中…' : '手动生成'}
                 </button>
                 {selected && <button type="button" className={button} onClick={() => pushMutation.mutate(selected.as_of)} disabled={pushMutation.isPending || settingsDirty || availableSelectedCount === 0 || unavailableSelectedCount > 0}>
                   {pushMutation.isPending ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}手动推送
@@ -198,7 +203,8 @@ export function LongReview({ onBack }: Props) {
               </div>
             </div>
             {generationError && <p role="alert" className="mt-3 flex items-start gap-1.5 text-xs text-danger"><AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />{generationError}</p>}
-            {state?.generation.status === 'running' && <p className="mt-2 flex items-center gap-1.5 text-[11px] text-accent"><LoaderCircle className="h-3 w-3 animate-spin" />后台正在生成，页面每 2 秒刷新任务状态。</p>}
+            {generationStatus === 'waiting' && <p role="status" className="mt-2 flex items-start gap-1.5 text-[11px] text-warning"><Clock3 className="mt-0.5 h-3 w-3 shrink-0" />后台等待中{state?.generation.as_of ? `（${state.generation.as_of}）` : ''}：{state?.generation.error || '等待数据就绪或稍后重试'}，页面每 10 秒刷新任务状态。</p>}
+            {generationStatus === 'running' && <p role="status" className="mt-2 flex items-center gap-1.5 text-[11px] text-accent"><LoaderCircle className="h-3 w-3 animate-spin" />后台正在生成，页面每 2 秒刷新任务状态。</p>}
           </section>
 
           <div className="grid min-w-0 gap-3.5 lg:grid-cols-[minmax(0,1fr)_300px]">
@@ -235,10 +241,11 @@ export function LongReview({ onBack }: Props) {
               <section className={`${card} p-3.5`} aria-label="长图复盘定时设置">
                 <div className="flex items-center gap-2"><CalendarClock className="h-4 w-4 text-accent" /><h3 className="text-xs font-semibold text-foreground">独立定时</h3></div>
                 <p className="mt-1.5 text-[10px] leading-4 text-muted">与原 AI 复盘的定时和推送设置分开保存。</p>
+                {state && !state.scheduler_ready && <p role="status" className="mt-2 rounded-btn border border-warning/25 bg-warning/5 px-2.5 py-2 text-[10px] leading-4 text-warning">后台调度器未就绪，自动生成当前不会运行。可以保存关闭定时；服务恢复后再启用。</p>}
                 {settingsDraft ? <>
                   <label className="mt-3 flex cursor-pointer items-center justify-between gap-3 rounded-btn border border-border/70 px-2.5 py-2 text-xs text-secondary">
                     <span className="inline-flex items-center gap-2"><Clock3 className="h-3.5 w-3.5" />交易日自动生成</span>
-                    <input type="checkbox" checked={settingsDraft.enabled} onChange={event => mutateSettings(current => ({ ...current, enabled: event.target.checked }))} className="accent-accent" />
+                    <input type="checkbox" checked={settingsDraft.enabled} disabled={!settingsDraft.enabled && state?.scheduler_ready === false} onChange={event => mutateSettings(current => ({ ...current, enabled: event.target.checked }))} className="accent-accent" />
                   </label>
                   <label className="mt-2 block text-[10px] text-muted">生成时间
                     <input type="time" value={scheduleTime} onChange={event => {

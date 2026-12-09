@@ -16,14 +16,16 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from app import secrets_store
 from app.market_time import cn_now
-from app.services import market_recap_long_push, preferences
+from app.services import market_recap_long_push, preferences, trading_day
 from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
 JOB_ID = "scheduled_market_recap_long"
 _PREF_KEY = "long_market_review"
-_FORMAT_VERSION = 3
+_FORMAT_VERSION = 4
 _REPORT_TAIL = 60
+_RETRY_DELAY_SECONDS = 300
+_RETRY_WINDOW_SECONDS = 90 * 60
 
 
 class Schedule(BaseModel):
@@ -84,6 +86,19 @@ class MarketRecapLong:
     def image_path(self, day: date) -> Path:
         return self.root / f"{day.isoformat()}.png"
 
+    def _content_path(self, day: date) -> Path:
+        return self.root / f"{day.isoformat()}.content.json"
+
+    def _read_content(self, day: date) -> dict | None:
+        try:
+            content = json.loads(self._content_path(day).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (ValueError, OSError):
+            logger.warning("long recap content unreadable: %s", day)
+            return None
+        return content if isinstance(content, dict) and content.get("as_of") == day.isoformat() else None
+
     def _read_report(self, day: date) -> dict | None:
         with self._report_lock:
             try:
@@ -117,6 +132,7 @@ class MarketRecapLong:
             temporary = image_path.with_suffix(".tmp")
             temporary.write_bytes(image)
             replace_with_retry(temporary, image_path)
+            atomic_write_text(self._content_path(day), json.dumps(report, ensure_ascii=False))
             current_version = previous is not None and previous.get("format_version") == _FORMAT_VERSION
             sections = report.get("sections") or []
             metadata = {
@@ -148,17 +164,17 @@ class MarketRecapLong:
             raise LongReviewError("当日尚未收盘，请在收盘后生成或选择历史交易日")
         return day
 
-    async def start(self, target: date | None, *, scheduled: bool = False) -> dict:
+    async def start(self, target: date | None) -> dict:
         if self._task is not None and not self._task.done():
             return self.generation
         day = await asyncio.to_thread(self._select_day, target)
         if self._task is not None and not self._task.done():
             return self.generation
         self.generation = {"status": "running", "as_of": day.isoformat()}
-        self._task = asyncio.create_task(self._generate(day, scheduled), name=JOB_ID)
+        self._task = asyncio.create_task(self._generate(day), name=JOB_ID)
         return self.generation
 
-    async def _generate(self, day: date, scheduled: bool) -> None:
+    async def _generate(self, day: date) -> None:
         try:
             from app.services.market_recap_long_data import build_report
             from app.services.market_recap_long_image import render_report
@@ -168,15 +184,13 @@ class MarketRecapLong:
                 report is None or report.get("format_version") != _FORMAT_VERSION
                 or report["ai_status"] == "unavailable" or not self.image_path(day).is_file()
             ):
+                content = await asyncio.to_thread(self._read_content, day)
                 with secrets_store.ai_config_scope():
-                    data = await build_report(self.repo, day, self.depth_service())
+                    data = await build_report(self.repo, day, self.depth_service(), archived=content)
                 if data.get("as_of") != day.isoformat():
                     raise LongReviewError("所选交易日的行情数据不完整")
                 image = await asyncio.to_thread(render_report, data)
                 await asyncio.to_thread(self._archive, day, data, image)
-            schedule = get_schedule()
-            if scheduled and schedule.auto_push and schedule.channels:
-                await asyncio.to_thread(self.push, day)
             self.generation = {"status": "succeeded", "as_of": day.isoformat()}
         except ValueError as exc:
             logger.warning("long recap %s could not be generated: %s", day, exc)
@@ -186,14 +200,42 @@ class MarketRecapLong:
             self.generation = {"status": "failed", "as_of": day.isoformat(), "error": "长图生成失败，请检查数据、字体与后端日志"}
 
     async def run_scheduled(self) -> None:
-        if not get_schedule().enabled:
+        now = cn_now()
+        if trading_day.cached_verdict(now) is False:
             return
-        today = cn_now().date()
-        try:
-            await self.start(today, scheduled=True)
-        except LongReviewError as exc:
-            # Never backdate a scheduled report when the market is closed or not yet synchronized.
-            logger.info("scheduled long recap skipped for %s: %s", today, exc)
+        today = now.date()
+        day_text = today.isoformat()
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + _RETRY_WINDOW_SECONDS
+        while get_schedule().enabled and cn_now().date() == today:
+            try:
+                await self.start(today)
+            except LongReviewError as exc:
+                error = str(exc)
+            else:
+                # A manual run may already own the worker. Wait for it before retrying.
+                await asyncio.shield(self._task)
+                state = self.generation
+                if state.get("as_of") == day_text and state["status"] == "succeeded":
+                    schedule = get_schedule()
+                    if schedule.enabled and schedule.auto_push and schedule.channels:
+                        self.generation = {"status": "running", "as_of": day_text}
+                        self._task = asyncio.create_task(asyncio.to_thread(self.push, today), name=JOB_ID)
+                        try:
+                            await asyncio.shield(self._task)
+                        finally:
+                            self.generation = state
+                    return
+                error = state.get("error") or "等待当前复盘任务完成"
+
+            remaining = deadline - clock()
+            if remaining <= 0:
+                self.generation = {"status": "failed", "as_of": day_text, "error": error}
+                return
+            self.generation = {"status": "waiting", "as_of": day_text, "error": error}
+            await asyncio.sleep(min(_RETRY_DELAY_SECONDS, remaining))
+        if self.generation.get("as_of") == day_text and self.generation["status"] == "waiting":
+            self.generation = {"status": "failed", "as_of": day_text, "error": "当日定时复盘已停止"}
 
     async def stop(self) -> None:
         if self._task is not None and not self._task.done():

@@ -229,3 +229,67 @@ def test_rotation_uses_target_day_and_reports_changes_in_the_lead(monkeypatch):
 
     result["date"] = "2026-12-08"
     assert recap._rotation_section(FakeRepo(), _overview(), AS_OF)["rows"] == []
+
+
+def test_outlook_quantifies_emotion_theme_and_highest_board_observations(monkeypatch):
+    monkeypatch.setattr(recap, "_following_session", lambda _day: AS_OF + timedelta(days=1))
+    overview = _overview()
+    overview["breadth"]["avg_pct"] = 0.01
+    overview["emotion"] = {"score": 68, "label": "偏暖"}
+    overview["concept_rank"]["leading"][1]["leader"]["symbol"] = "600001.SH"
+    overview["limit"] = {
+        "max_boards": 4,
+        "limit_down": 2,
+        "broken": 3,
+        "seal_rate": 75.0,
+        "tiers": [{
+            "boards": 4,
+            "stocks": [
+                {"symbol": "600002.SH", "name": "高标甲", "amount": 1_000_000_000},
+                {"symbol": "000001.SZ", "name": "高标乙", "amount": 2_000_000_000},
+            ],
+        }],
+    }
+    indices = [{
+        "symbol": "000001.SH", "close": 101.0, "high": 103.0, "low": 97.0,
+        "prior_high": 102.0, "prior_low": 96.0,
+    }]
+
+    price_section, watch_section = recap._outlook_sections(overview, indices, [], AS_OF)
+    watch = {row[0]: row[1:] for row in watch_section["rows"]}
+
+    assert watch["情绪评分"][0] == "68 分（偏暖）"
+    assert "评分回升" in watch["情绪评分"][1] and "信号背离" in watch["情绪评分"][1]
+    assert "人工智能" in watch["领涨题材承接"][0]
+    assert "样例股（600001.SH）" in watch["领涨题材承接"][0]
+    assert "题材相对走强" in watch["领涨题材承接"][1]
+    assert "代表股同步转弱" in watch["领涨题材承接"][1]
+    assert watch["最高连板代表"][0] == "4 板；成交额靠前代表股 高标乙（000001.SZ）"
+    assert "继续封板" in watch["最高连板代表"][1]
+    assert "代表股断板或炸板" in watch["最高连板代表"][1]
+    assert [row[:2] for row in price_section["rows"]] == [
+        ["当日高点", "103.00"], ["当日收盘", "101.00"], ["当日低点", "97.00"],
+        ["此前5日高点", "102.00"], ["此前5日低点", "96.00"],
+    ]
+
+
+def test_outlook_keeps_missing_score_and_representative_data_explicit(monkeypatch):
+    monkeypatch.setattr(recap, "_following_session", lambda _day: None)
+    overview = {
+        "breadth": {"up": 10, "down": 20},
+        "amount": {},
+        "emotion": {},
+        "limit": {"limit_down": 1},
+        "trend": {},
+        "concept_rank": {"leading": [{"name": "人工智能"}]},
+    }
+    indices = [{"symbol": "000001.SH", "close": 101.0}]
+
+    price_section, watch_section = recap._outlook_sections(overview, indices, [], AS_OF)
+    watch = {row[0]: row[1:] for row in watch_section["rows"]}
+
+    assert watch["情绪评分"][0] == "—（评分缺失）"
+    assert "代表股未提供" in watch["领涨题材承接"][0]
+    assert watch["最高连板代表"][0] == "—（最高板数缺失）"
+    assert price_section["rows"] == [["当日收盘", "101.00", "核对开盘后相对收盘点位的强弱，结合开盘缺口观察"]]
+    assert "下一交易日日期以交易所日历为准" in price_section["note"]
