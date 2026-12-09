@@ -1370,6 +1370,22 @@ export function Screener() {
                 />
               )}
 
+              {!showAll && result && result.as_of === asOf && !!result.exit_signal_hits?.length && (
+                <details className="mb-3 rounded-card border border-border bg-surface px-3 py-2 text-xs">
+                  <summary className="cursor-pointer font-medium text-warning">
+                    退出与风险提示 · {result.exit_signal_total ?? result.exit_signal_hits.length} 只
+                  </summary>
+                  <div className="mt-2 flex max-h-44 flex-wrap gap-1.5 overflow-auto">
+                    {result.exit_signal_hits.map(hit => (
+                      <button type="button" key={hit.symbol} title={hit.signals.join('、')}
+                        onClick={() => { setPreviewSymbol(hit.symbol); setPreviewName(''); setPreviewNavList([]) }}
+                        className="rounded-btn border border-border px-2 py-1 font-mono text-secondary hover:text-accent">
+                        {hit.symbol}
+                      </button>
+                    ))}
+                  </div>
+                </details>
+              )}
               {displayRows.length === 0 ? (
                 <EmptyState
                   icon={ScanSearch}

@@ -479,6 +479,8 @@ export interface ScreenerResult {
   rows: any[]
   total: number
   elapsed_ms: number
+  exit_signal_hits?: Array<{ symbol: string; signals: string[] }>
+  exit_signal_total?: number
 }
 
 export interface ScreenerResultSummary {

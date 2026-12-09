@@ -1189,6 +1189,8 @@ class StrategyEngine:
                 {"symbol": str(symbol), "signals": []}
                 for symbol in df["symbol"].cast(pl.Utf8).unique().to_list()
             ]
+        if s.meta.get("screener_only"):
+            entry_signal_hits = []
 
         # 排序 + 限制
         limit = self._result_limit(s, overrides)
@@ -1610,6 +1612,8 @@ class StrategyEngine:
             signals.entry_signal_ids,
             market.symbols,
         )
+        if strategy.meta.get("screener_only"):
+            entry_signal_hits = []
         exit_signal_hits = self._matrix_signal_hits(
             exit_active,
             signals.exit_signal_code[target_time],

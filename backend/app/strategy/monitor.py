@@ -1238,7 +1238,7 @@ class MonitorRuleEngine:
             # 至少留一条 debug 线索, 避免"看起来在监控其实什么都没跑" (#490)
             logger.debug("monitor: 策略 %s 不存在, 规则 %s 本轮跳过", sid, rule.get("id"))
             return []
-        if s is None:
+        if s is None or getattr(s, "meta", {}).get("screener_only"):
             return []
 
         # 运行策略: 复用当前 enriched DataFrame 跳过数据加载

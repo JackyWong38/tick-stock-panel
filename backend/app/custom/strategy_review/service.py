@@ -53,7 +53,7 @@ def _calendar(year: int) -> CNCalendar | None:
 
 
 def _timeframe(meta: dict) -> str | None:
-    if "stock" not in meta.get("asset_types", ["stock"]):
+    if meta.get("screener_only") or "stock" not in meta.get("asset_types", ["stock"]):
         return None
     timeframes = meta.get("timeframes", ["1d"])
     if meta.get("execution_backend") == "minute_filter":
@@ -167,7 +167,7 @@ class ReviewService:
                     "timeframe": timeframe,
                     "message": item.get("last_error")
                     if timeframe
-                    else "该策略的资产类型或周期暂不支持复盘",
+                    else ("该策略仅用于选股观察" if meta.get("screener_only") else "该策略的资产类型或周期暂不支持复盘"),
                 }
             )
         active.extend(

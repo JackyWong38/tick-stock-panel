@@ -153,6 +153,8 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     if not isinstance(sid, str) or not sid:
         raise ValueError("请选择策略或有效的策略回测配置")
     s = engine.get(sid)
+    if s.meta.get("screener_only"):
+        raise ValueError("该策略仅用于选股观察，不能绑定模拟跟单")
     minute_strategy = s.execution_backend == "minute_filter"
     if s.meta.get("research_only"):
         raise ValueError("暂不支持研究策略跟单")

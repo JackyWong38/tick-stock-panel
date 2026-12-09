@@ -882,6 +882,12 @@ class PreparedPanelBacktest:
 
 
 class StrategyBacktestService:
+    def _get_backtest_strategy(self, strategy_id: str) -> StrategyDef:
+        strategy = self.strategy_engine.get(strategy_id)
+        if strategy.meta.get("screener_only"):
+            raise ValueError("该策略仅用于选股观察，不能用观察候选模拟成交")
+        return strategy
+
     def __init__(
         self,
         engine: BacktestEngine,
@@ -936,7 +942,7 @@ class StrategyBacktestService:
         plans: list[ResolvedFeaturePlan] = []
         resolved_children: list[tuple[StrategyDef, dict, dict]] = []
         for child in children:
-            child_def = self.strategy_engine.get(child.strategy_id)
+            child_def = self._get_backtest_strategy(child.strategy_id)
             if child_def.execution_backend != "matrix_native":
                 raise ValueError(
                     f"叠加回测暂仅支持矩阵子策略; {child.strategy_id!r} "
@@ -1051,7 +1057,7 @@ class StrategyBacktestService:
             raise ValueError("optimizer trials must share strategy, universe, range and overrides")
 
         first = configs[0]
-        strategy = self.strategy_engine.get(first.strategy_id)
+        strategy = self._get_backtest_strategy(first.strategy_id)
         if strategy.execution_backend != "matrix_native":
             raise ValueError("shared MarketDataMatrix preparation requires matrix_native strategy")
         StrategyEngine.validate_context(
@@ -1230,7 +1236,7 @@ class StrategyBacktestService:
             raise ValueError("optimizer trials must share strategy, universe, range and overrides")
 
         first = configs[0]
-        strategy = self.strategy_engine.get(first.strategy_id)
+        strategy = self._get_backtest_strategy(first.strategy_id)
         if not _panel_backend(strategy.execution_backend):
             raise ValueError("shared feature panel preparation requires a panel-path strategy")
         StrategyEngine.validate_context(
@@ -1314,7 +1320,7 @@ class StrategyBacktestService:
 
         started = time.perf_counter()
         try:
-            strategy = self.strategy_engine.get(config.strategy_id)
+            strategy = self._get_backtest_strategy(config.strategy_id)
         except ValueError:
             return self.run(config, progress_cb, cancel_event)
         data_dir = self.engine.repo.store.data_dir
@@ -1405,7 +1411,7 @@ class StrategyBacktestService:
 
         # 获取策略定义
         try:
-            s = self.strategy_engine.get(config.strategy_id)
+            s = self._get_backtest_strategy(config.strategy_id)
             StrategyEngine.validate_context(
                 s,
                 StrategyDataContext(

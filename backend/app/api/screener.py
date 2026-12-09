@@ -427,6 +427,10 @@ def _cached_with_live_quotes(request: Request) -> dict:
     return payload
 
 
+def _exit_preview(hits: list, total: int | None = None) -> dict:
+    return {"exit_signal_hits": hits[:100], "exit_signal_total": total or len(hits)} if hits else {}
+
+
 def _update_cache_strategy(data_dir, as_of: str, strategy_id: str, safe_data: dict, *, validate=None) -> None:
     """单跑后更新缓存中该策略的结果，保持缓存与最新计算一致。"""
     from app.services import strategy_cache
@@ -439,6 +443,7 @@ def _update_cache_strategy(data_dir, as_of: str, strategy_id: str, safe_data: di
             "total": safe_data.get("total", 0),
             "as_of": as_of,
             "rows": safe_data.get("rows", []),
+            **_exit_preview(safe_data.get("exit_signal_hits") or [], safe_data.get("exit_signal_total")),
         }
         if safe_data.get("warnings"):
             # 数据不足提示 (#303) 随缓存下发 (get_cached 原样读出),
@@ -565,6 +570,7 @@ def run_preset(req: PresetRequest, request: Request):
         raise HTTPException(status_code=status_code, detail=str(e)) from e
 
     safe_data = _safe(asdict(result))
+    safe_data.update(_exit_preview(safe_data.get("exit_signal_hits") or []))
     if req.timeframe == "1d":
         # 数据不足提示随结果返回并写入盘后缓存 (#303); 分钟周期结果不写入盘后缓存
         # (strategy_cache 是日线语义, as_of/updated_at 混入分钟结果会污染页面秒加载路径),
@@ -835,6 +841,7 @@ def get_cached_result(
         "rows": _rows_with_ext(raw_result.get("rows") or [], ext_values),
         "total": int(raw_result.get("total") or 0),
         "elapsed_ms": 0.0,
+        **_exit_preview(raw_result.get("exit_signal_hits") or [], raw_result.get("exit_signal_total")),
     }
 
     ever_rows = None
@@ -996,6 +1003,7 @@ def _run_all_progressive(
                     result = single[sid]
                     return {"total": result.total, "as_of": str(as_of),
                             "rows": _safe(asdict(result)).get("rows", []),
+                            **_exit_preview(getattr(result, "exit_signal_hits", [])),
                             "computed_at": int(time.time() * 1000)}
 
                 payload = copy.deepcopy(screener_work.batch_results.run(
@@ -1217,6 +1225,7 @@ def run_all(request: Request, body: Optional[dict] = None):
             "total": result.total,
             "as_of": str(as_of),
             "rows": safe_rows,
+            **_exit_preview(getattr(result, "exit_signal_hits", [])),
         }
         if timeframe == "1d":
             w = _coverage_warnings(
