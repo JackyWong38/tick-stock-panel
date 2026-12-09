@@ -270,6 +270,23 @@ def test_daily_matrix_needs_explicit_context_and_never_fakes_auction_signals():
     assert missing_signals.entry_signal_code[0, 0] == 0
 
 
+@pytest.mark.parametrize(("score", "risk_alert", "expected"), [
+    (60.0, 3.0, "signal_book_sentiment_x4_black_swan"),
+    (86.0, 0.0, "signal_book_sentiment_x5_climax"),
+    (86.0, 3.0, "signal_book_sentiment_x4_black_swan"),
+])
+def test_matrix_exit_reports_the_triggered_risk_in_priority_order(score, risk_alert, expected):
+    strategy = SentimentMatrixStrategy("E02")
+    panel = _panel(risk_alert=risk_alert).with_columns(
+        pl.lit(score).alias("ext_tsp_book_sentiment_market_score"),
+    )
+    signals = strategy.compute_signals(
+        build_market_data_matrix(panel, field_columns=strategy.required_fields()), {},
+    )
+    assert signals.exit[0, 0]
+    assert signals.exit_signal_ids[signals.exit_signal_code[0, 0]] == expected
+
+
 def test_twenty_percent_board_second_board_only_and_third_board_blocked():
     panel = pl.DataFrame(
         {

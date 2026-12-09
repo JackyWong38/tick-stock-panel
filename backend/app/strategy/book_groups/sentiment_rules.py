@@ -806,7 +806,7 @@ class SentimentMatrixStrategy:
             score=row_score.astype(np.float32),
             entry_signal_code=np.where(buy, 1, np.where(observation_entry, 0, -1)).astype(np.int16),
             exit_signal_code=np.where(
-                x4, 3, np.where(x5, 2, np.where(x3, 1, np.where(x1, 0, -1)))
+                x4, 2, np.where(x5, 3, np.where(x3, 1, np.where(x1, 0, -1)))
             ).astype(np.int16),
             entry_signal_ids=(self.observation_signal_id, self.confirmed_signal_id)
             if self.setup != "E10"
