@@ -6,23 +6,19 @@ import json
 import logging
 import math
 import re
-from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+import sqlite3
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from app.services import market_catalog
+from tivelo_contracts.errors import TiveloError
+
+from app.market_time import CN_TZ
+from app.services import market_events, sector_rotation
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
 from app.services.market_overview_builder import build_market_overview
 
 logger = logging.getLogger(__name__)
 
-_SECTIONS = (
-    "资金与成交结构",
-    "全A情绪广度与题材",
-    "宽基/主题 ETF 量价",
-    "两融与 ETF 申赎",
-    "下一交易日情景观察",
-)
 _BROAD_ETF_WORDS = ("沪深300", "中证A500", "中证500", "中证1000", "中证2000", "上证50", "创业板", "科创50", "宽基")
 _THEME_ETF_WORDS = (
     "半导体", "芯片", "人工智能", "算力", "机器人", "软件", "云计算", "通信", "数据", "传媒", "游戏",
@@ -30,13 +26,11 @@ _THEME_ETF_WORDS = (
     "消费", "白酒", "煤炭", "有色", "黄金", "电力", "地产", "基建", "红利", "价值", "成长",
 )
 _JSON_START = re.compile(r"\{", re.MULTILINE)
-_ETF_SAMPLE = (
-    ("510300.SH", "沪深300ETF", "宽基"), ("510500.SH", "中证500ETF", "宽基"),
-    ("512100.SH", "中证1000ETF", "宽基"), ("588000.SH", "科创50ETF", "宽基"),
-    ("159915.SZ", "创业板ETF", "宽基"), ("563230.SH", "卫星ETF", "行业/主题"),
-    ("512660.SH", "军工ETF", "行业/主题"), ("159516.SZ", "半导体设备ETF", "行业/主题"),
-    ("562500.SH", "机器人ETF", "行业/主题"), ("512690.SH", "酒ETF", "行业/主题"),
-)
+_AI_INTERPRETATION_TITLES = {
+    "今日核心结论", "市场宽度、情绪评分与近五日量能", "核心主线、相对偏弱题材与代表股",
+    "连板梯队、空间与封板率", "盘中板块轮动时间轴", "多平台热股共识",
+    "ETF 样本概览", "下一交易日走势研判与关键观察点",
+}
 
 
 def _finite(value: Any) -> float | None:
@@ -83,12 +77,12 @@ def _query_ranked_daily(repo, table: str, symbols: tuple[str, ...] | list[str], 
     placeholders = ", ".join("?" for _ in symbols)
     sql = f"""
         WITH ranked AS (
-            SELECT symbol, date, close, amount, volume,
+            SELECT symbol, date, close, amount, volume, open, high, low,
                    row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
             FROM {table}
             WHERE symbol IN ({placeholders}) AND date <= ?
         )
-        SELECT symbol, date, close, amount, volume, rn
+        SELECT symbol, date, close, amount, volume, rn, open, high, low
         FROM ranked
         WHERE rn <= 6
         ORDER BY symbol, rn
@@ -123,10 +117,23 @@ def _read_indices(repo, as_of: date) -> list[dict]:
         close = _finite(latest[2])
         previous = _finite(bars[1][2]) if len(bars) > 1 else None
         change = (close / previous - 1) * 100 if close is not None and previous not in (None, 0) else None
+        prior_highs = [_finite(bar[7]) for bar in bars[1:] if len(bar) > 8]
+        prior_lows = [_finite(bar[8]) for bar in bars[1:] if len(bar) > 8]
+        prior_amounts = [_finite(bar[3]) for bar in bars[1:]]
+        amount = _finite(latest[3])
         result.append({
             "symbol": symbol,
             "name": CORE_INDEX_NAMES.get(symbol, symbol),
             "close": close,
+            "open": _finite(latest[6]) if len(latest) > 8 else None,
+            "high": _finite(latest[7]) if len(latest) > 8 else None,
+            "low": _finite(latest[8]) if len(latest) > 8 else None,
+            "previous": previous,
+            "prior_high": max(prior_highs) if len(prior_highs) == 5 and all(prior_highs) else None,
+            "prior_low": min(prior_lows) if len(prior_lows) == 5 and all(prior_lows) else None,
+            "amount": amount,
+            "amount_ratio": amount * 5 / sum(prior_amounts)
+            if amount is not None and len(prior_amounts) == 5 and all(prior_amounts) else None,
             "change_pct": change,
         })
     return result
@@ -182,33 +189,6 @@ def _etf_values(
     return result
 
 
-def _read_etfs(repo, as_of: date) -> list[dict]:
-    names = _instrument_names(repo)
-    rows = _query_ranked_daily(repo, "kline_etf_daily", list(names), as_of)
-    if not rows and names:
-        rows = _query_ranked_daily(repo, "kline_index_daily", list(names), as_of)
-    local = _etf_values(_exact_ranked_rows(rows, as_of), names, "本地 ETF 日线")
-    if any(row["change_pct"] is not None for row in local):
-        return local
-
-    def read_sample(item):
-        symbol, _, _ = item
-        frame = market_catalog.read_daily(symbol, as_of - timedelta(days=21), as_of, "etf")
-        if frame.is_empty() or not {"symbol", "date", "close", "amount"}.issubset(frame.columns):
-            return []
-        return frame.sort("date", descending=True).head(6).select("symbol", "date", "close", "amount").rows()
-
-    # Treat the fallback as a representative sample from one source, never a full-market ranking.
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        sample_rows = [bar for batch in executor.map(read_sample, _ETF_SAMPLE) for bar in batch]
-    return _etf_values(
-        _exact_ranked_rows(sample_rows, as_of),
-        {symbol: name for symbol, name, _ in _ETF_SAMPLE},
-        "扶摇（同花顺 ETF 日线，代表品种样本）",
-        {symbol: bucket for symbol, _, bucket in _ETF_SAMPLE},
-    )
-
-
 def _overview_is_current(overview: dict, as_of: date) -> bool:
     return _date_text(overview.get("as_of")) == as_of.isoformat()
 
@@ -252,109 +232,261 @@ def _overview_summary(overview: dict, indices: list[dict], as_of: date) -> str:
     return f"{as_of.isoformat()}：{index_text}；{breadth_text}；{emotion_text}；{amount_text}。"
 
 
-def _fallback_sections(overview: dict, indices: list[dict], etfs: list[dict], as_of: date) -> list[dict]:
+def _count(value: Any) -> str:
+    number = _finite(value)
+    return f"{int(number):,}" if number is not None else "—"
+
+
+def _leading_themes(overview: dict, key: str) -> list[dict]:
+    return [
+        row for row in (overview.get(key) or {}).get("leading", [])
+        if (name := str(row.get("name") or "").strip()) and not name.isdecimal()
+    ]
+
+
+def _top_sections(overview: dict, indices: list[dict], etfs: list[dict], as_of: date) -> list[dict]:
     breadth = overview.get("breadth") or {}
-    amount = overview.get("amount") or {}
+    limits = overview.get("limit") or {}
+    amount = _finite((overview.get("amount") or {}).get("total"))
     emotion = overview.get("emotion") or {}
-    total = _finite(breadth.get("total")) or 0
-    up_pct = _finite(breadth.get("up_pct")) if total else None
-    turnover = _finite(amount.get("total"))
-    turnover_stocks = overview.get("turnover_leaders") or []
-    stock_rows = [[str(item.get("name") or item.get("symbol") or "—"), _amount_yi(item.get("amount")), _rate_pct(item.get("change_pct"))]
-                  for item in turnover_stocks[:5]]
-    sector_rows = _sector_rows(overview)
+    stock_turnover = overview.get("turnover_leaders") or []
+    themes = _leading_themes(overview, "concept_rank")[:3]
+    stock_total = sum(_finite(row.get("amount")) or 0 for row in stock_turnover)
+    conclusion = []
+    if breadth.get("total"):
+        conclusion.append(
+            f"市场广度｜{_count(breadth.get('total'))} 只纳入统计，{_count(breadth.get('up'))} 涨、"
+            f"{_count(breadth.get('down'))} 跌、{_count(breadth.get('flat'))} 平。"
+            f"情绪 {emotion.get('score', '—')} 分（{emotion.get('label', '—')}）。"
+        )
+    if amount is not None and amount > 0:
+        concentration = f"成交额前 {len(stock_turnover)} 只合计占 {_number_text(stock_total / amount * 100, 2)}%。" if stock_turnover else ""
+        conclusion.append(f"量能结构｜两市合计成交 {_amount_yi(amount)} 亿元。{concentration}")
+    if limits.get("limit_up") is not None:
+        conclusion.append(
+            f"短线接力｜涨停 {_count(limits.get('limit_up'))} 只，炸板 {_count(limits.get('broken'))} 只，"
+            f"跌停 {_count(limits.get('limit_down'))} 只，最高 {_count(limits.get('max_boards'))} 板。"
+        )
+    if themes or etfs:
+        detail = "、".join(f"{row['name']}（{_rate_pct(row.get('avg_pct'))}）" for row in themes)
+        etf = next((row for row in etfs if row.get("change_pct") is not None), None)
+        if etf:
+            detail = "。".join(part for part in (f"概念靠前方向为{detail}" if detail else "",
+                                                f"ETF样本涨幅居前的是{etf['name']}（{_pct(etf['change_pct'])}）") if part)
+        elif detail:
+            detail = f"概念靠前方向为{detail}"
+        conclusion.append(f"主线与风格｜{detail}。")
 
-    market_shape = "、".join(f"{item['name']}{_pct(item['change_pct'])}" for item in indices) or "当日指数收盘数据缺失"
-    if turnover is None:
-        activity_text = "指定交易日全A成交额不可用，资金活跃度暂不作判断。"
-    else:
-        activity_text = f"指定交易日全A成交额为 {_amount_yi(turnover)} 亿元；成交额表示交易活跃度，不等同于资金净流入。"
-
-    if up_pct is None:
-        breadth_text = "指定交易日全A涨跌家数数据不可用，情绪广度暂不作判断。"
-    else:
-        breadth_text = (f"全A上涨占比 {_number_text(up_pct)}%，上涨 {breadth.get('up', 0)} 家、"
-                        f"下跌 {breadth.get('down', 0)} 家；情绪评分 {emotion.get('score', '—')}（{emotion.get('label', '—')}）。")
-
-    if etfs:
-        best = etfs[0]
-        weakest = min((item for item in etfs if item.get("change_pct") is not None),
-                      key=lambda item: item["change_pct"], default=None)
-        etf_text = f"当日可核验 ETF 中，领涨为 {best['name']}（{_pct(best['change_pct'])}）。"
-        if weakest:
-            etf_text += f"相对偏弱为 {weakest['name']}（{_pct(weakest['change_pct'])}）。"
-        etf_rows = []
-        buckets = ("宽基", "行业/主题", "其他")
-        for bucket in buckets:
-            group = [item for item in etfs if item["bucket"] == bucket and item.get("change_pct") is not None]
-            for item in group[:3]:
-                ratio = item.get("amount_vs_5d")
-                etf_rows.append([
-                    bucket,
-                    f"{item['name']}（{item['symbol'].split('.')[0]}）",
-                    _pct(item["change_pct"]),
-                    _number_text(item["close"], 3),
-                    _amount_yi(item["amount"]),
-                    f"{ratio:.2f}x" if ratio is not None else "—",
-                ])
-    else:
-        etf_text = f"{as_of.isoformat()} 无可核验的 ETF 当日及前收日线组合，未将上一交易日行情作为当日表现。"
-        etf_rows = []
-    etf_source = etfs[0]["source"] if etfs else "本地 ETF 日线及面板 ETF 目录"
-
-    if total and up_pct is not None:
-        if up_pct >= 50:
-            scenario = "若下一交易日成交活跃度保持且上涨家数优势延续，普涨结构可能延续；若量能收缩并转为跌多涨少，行情可能重新收敛。"
-        else:
-            scenario = "若下一交易日上涨家数扩大且主要指数同步改善，广度偏弱的状态可能修复；若成交活跃度减弱且下跌继续占优，结构可能延续分化。"
-        if indices:
-            scenario += "同时观察宽基指数与领涨题材能否保持同步，若两者背离，题材表现可能缺乏广度配合。"
-    else:
-        scenario = "指定交易日的关键市场数据覆盖不足，暂不建立方向性判断；后续观察全A涨跌家数、成交活跃度与宽基指数是否同向。"
-
-    watch_rows = []
-    if total:
-        watch_rows.extend([
-            ["市场广度", f"{breadth.get('up', '—')} 涨 / {breadth.get('down', '—')} 跌", "对比上涨家数和涨跌占比"],
-            ["全A成交额", f"{_amount_yi(turnover)} 亿元", "观察量能能否配合价格方向"],
+    index_rows = []
+    for index in indices:
+        high, low, previous = index.get("high"), index.get("low"), index.get("previous")
+        amplitude = (high - low) / previous * 100 if high is not None and low is not None and previous else None
+        index_rows.append([
+            index["name"], " / ".join(_number_text(index.get(field), 2) for field in ("open", "high", "low", "close")),
+            _pct(index.get("change_pct")), f"{amplitude:.2f}%" if amplitude is not None else "—",
+            _amount_yi(index.get("amount")),
+            f"{index['amount_ratio']:.2f}x" if index.get("amount_ratio") is not None else "—",
         ])
-    if indices:
-        benchmark = indices[0]
-        watch_rows.append([benchmark["name"], _number_text(benchmark["close"], 2), "观察指数与领涨题材是否同步"])
+    traded_rows = [
+        [f"{row.get('name') or ''}（{row.get('symbol') or '—'}）", _amount_yi(row.get("amount")),
+         _number_text(row.get("close"), 2), _rate_pct(row.get("change_pct"))]
+        for row in stock_turnover
+    ]
+    return [
+        {
+            "title": "今日核心结论",
+            "paragraphs": conclusion or ["当日关键全市场数据覆盖不足，具体缺项见各节。"],
+            "note": f"数据基准为 {as_of.isoformat()} 收盘。指数、全A、题材和代表 ETF 口径分别标注。",
+        },
+        {
+            "title": "主要指数收盘与量价对照",
+            "column_titles": ["指数", "开 / 高 / 低 / 收", "收盘涨跌", "盘中振幅", "成交额（亿元）", "相对近5日"],
+            "rows": index_rows,
+            "note": f"来源：{as_of.isoformat()} 指数日线。相对近5日指当日成交额与此前五个有效日均值相比，排除本日。",
+        },
+        {
+            "title": "高成交个股与全A成交结构",
+            "paragraphs": [f"全A总成交额为 {_amount_yi(amount)} 亿元，表中个股按当日成交额排序。"] if amount is not None else [],
+            "column_titles": ["成交额靠前个股", "成交额（亿元）", "收盘价", "涨跌幅"],
+            "rows": traded_rows,
+            "note": f"来源：{as_of.isoformat()} 全A日线和市场总览。成交额不用于推算资金净流向。",
+        },
+    ]
+
+
+def _breadth_section(overview: dict, as_of: date) -> dict:
+    breadth = overview.get("breadth") or {}
+    trend = overview.get("trend") or {}
+    distribution = overview.get("distribution") or []
+    rows = [
+        [row["label"], _count(row.get("count")), f"{_number_text(row.get('pct'), 2)}%"]
+        for row in distribution if _finite(row.get("pct")) is not None
+    ] if breadth.get("total") else []
+    paragraphs = []
+    if rows:
+        paragraphs.append(
+            f"中位涨跌幅 {_rate_pct(breadth.get('median_pct'))}，平均涨跌幅 {_rate_pct(breadth.get('avg_pct'))}。"
+            f"涨幅至少 3% 的样本 {_count(breadth.get('strong_up'))} 只，跌幅至少 3% 的样本 {_count(breadth.get('strong_down'))} 只。"
+        )
+        paragraphs.append(
+            f"站在 20 日均线上的样本 {_count(trend.get('above_ma20'))} 只，"
+            f"站在 60 日均线上的样本 {_count(trend.get('above_ma60'))} 只，"
+            f"日线新高 {_count(trend.get('new_high'))} 只、新低 {_count(trend.get('new_low'))} 只。"
+        )
+    return {
+        "title": "全A涨跌分布与趋势扩散",
+        "paragraphs": paragraphs,
+        "column_titles": ["涨跌区间", "家数", "样本占比"],
+        "rows": rows,
+        "note": f"来源：{as_of.isoformat()} 市场总览的有效股票样本和日线技术指标。",
+    }
+
+
+def _headlines_section(repo, as_of: date) -> dict:
+    try:
+        headlines = market_events.recap_headlines(repo.store.data_dir, as_of)
+    except (AttributeError, OSError, sqlite3.Error):
+        headlines = []
+    return {
+        "title": "盘中快讯时间轴",
+        "paragraphs": ["按连续竞价时段从已归档的新浪、同花顺快讯中选取，优先展示附带 A 股标的的消息。"],
+        "column_titles": ["北京时间", "归档来源", "快讯标题"],
+        "rows": [[row["published"][11:16], market_events.SOURCE_NAMES[row["source"]], row["title"][:82]]
+                 for row in headlines],
+        "note": f"来源：{as_of.isoformat()} 事件与消息库。新闻时间代表公开发布时间，板块走势与消息的因果关系仍需核验。",
+        "ai_context": False,
+    }
+
+
+def _rotation_section(repo, overview: dict, as_of: date) -> dict:
+    names = [str(item["name"]) for item in _leading_themes(overview, "concept_rank")[:12]]
+    result = {}
+    if names:
+        try:
+            result = sector_rotation.build_sector_rotation(
+                repo, kind="concept", bucket_minutes=15, series_names=names, as_of=as_of,
+            )
+        except Exception:  # noqa: BLE001 -- independent minute subsection
+            logger.debug("long recap rotation series unavailable for %s", as_of, exc_info=True)
+    data = (result.get("series") or {}) if _date_text(result.get("date")) == as_of.isoformat() else {}
+    market_by_time = {row["time"]: _finite(row.get("market_pct")) for row in result.get("timeline", [])}
+    rows = []
+    prior_leader = None
+    series = list(zip(data.get("sectors") or [], data.get("matrix") or [], strict=False))
+    for index, window in enumerate(data.get("buckets") or []):
+        if not ("09:30" <= window <= "11:30" or "13:00" <= window <= "15:00"):
+            continue
+        ranked = sorted(
+            ((name, pct) for name, values in series if index < len(values) and (pct := _finite(values[index])) is not None),
+            key=lambda entry: entry[1],
+            reverse=True,
+        )
+        if len(ranked) < 2:
+            continue
+        name, ratio = ranked[0]
+        relative = market_by_time.get(window)
+        rows.append([
+            window, name, _rate_pct(ratio),
+            f"{(ratio - relative) * 100:+.2f}" if relative is not None else "—",
+            f"{ranked[1][0]} {_rate_pct(ranked[1][1])}",
+            f"由{prior_leader}切换" if prior_leader and name != prior_leader else ("延续领先" if prior_leader else "首段"),
+        ])
+        prior_leader = name
+    basis = {"mixed": "部分标的以前收为基准，缺前收时以开盘后首根分钟收价为基准",
+             "first_close": "各标的以首根分钟收价为基准",
+             "prev_close": "各标的以各自前收为基准"}.get(result.get("basis"), "分钟基准未核验")
+    paragraphs = (
+        [f"按当日收盘领涨概念选取 {len(series)} 个样本，回看各时段样本领先方向。"]
+        if rows else ["所选日期缺少可核对的分钟行情或板块成分，暂未计算板块轮动。"]
+    )
+    return {
+        "title": "盘中板块轮动时间轴",
+        "paragraphs": paragraphs,
+        "column_titles": ["时段起点", "样本领先题材", "等权涨幅", "相对市场（百分点）", "次强题材", "领先变化"],
+        "rows": rows,
+        "note": f"来源：{as_of.isoformat()} 分钟K及概念成分。每个十五分钟桶按成分股等权汇总，{basis}。",
+    }
+
+
+def _following_session(as_of: date) -> date | None:
+    """Only date the outlook if the installed exchange calendar covers the session."""
+    from tivelo_market_cn.calendar import CNCalendar
+    from tivelo_market_cn.presets import compile_calendar, installed_calendar_presets
+
+    first = as_of + timedelta(days=1)
+    last = min(first + timedelta(days=14), date(first.year, 12, 31))
+    known_at = datetime.combine(as_of, time(15), tzinfo=CN_TZ)
+    for preset in installed_calendar_presets():
+        try:
+            version = compile_calendar(preset, venue_id="XSHG", start=first, end=last)
+            days = CNCalendar(version).trading_days(first, last, as_of=known_at)
+            if days:
+                return days[0].trading_date
+        except TiveloError:
+            continue
+    return None
+
+
+def _outlook_sections(overview: dict, indices: list[dict], etfs: list[dict], as_of: date) -> list[dict]:
+    breadth = overview.get("breadth") or {}
+    limits = overview.get("limit") or {}
+    trend = overview.get("trend") or {}
+    amount = (overview.get("amount") or {}).get("total")
+    shanghai = next((row for row in indices if row["symbol"] == "000001.SH"), {})
+    first_theme = next(iter(_leading_themes(overview, "concept_rank")), {})
+    active_etf = next((row for row in etfs if row.get("change_pct") is not None), None)
+    next_day = _following_session(as_of)
+    price_rows = []
+    for label, key, meaning in (
+        ("当日高点", "high", "观察再试日内高点时，成交与上涨家数是否同步扩大"),
+        ("当日收盘", "close", "核对开盘后相对收盘点位的强弱，结合开盘缺口观察"),
+        ("当日低点", "low", "回到当日低点附近时，核对下跌家数与跌停数是否扩散"),
+        ("此前5日高点", "prior_high", "用于核对突破前期区间时是否获得宽基与量能确认"),
+        ("此前5日低点", "prior_low", "用于比较指数回撤是否扩展到此前区间下沿"),
+    ):
+        level = _finite(shanghai.get(key))
+        if level is not None:
+            price_rows.append([label, _number_text(level, 2), meaning])
+
+    watch = [
+        ["市场广度", f"{_count(breadth.get('up'))} 涨 / {_count(breadth.get('down'))} 跌",
+         "若由涨多跌少转为跌多涨少，核对情绪与宽基走势是否同时下行"],
+        ["全天成交额", f"{_amount_yi(amount)} 亿元", "仅与下一交易日同口径全天成交额比较，盘中使用同一时间段量能"],
+        ["短线空间", f"最高 {_count(limits.get('max_boards'))} 板 / {_count(limits.get('limit_down'))} 跌停",
+         "核对最高梯队是否扩展，以及跌停数和炸板数是否同步上升"],
+        ["封板质量", f"{_number_text(limits.get('seal_rate'), 2)}%（当日）" if _finite(limits.get("seal_rate")) is not None else "—",
+         "相对本日封板率转弱时，同步核对涨停及炸板分母变化"],
+        ["中期趋势扩散", f"20日线上 {_count(trend.get('above_ma20'))} 只",
+         "观察指数走高时，上穿或站稳中期均线的样本是否增加"],
+    ]
+    if first_theme:
+        watch.append(["领涨题材承接", f"{first_theme['name']} {_rate_pct(first_theme.get('avg_pct'))}",
+                      "核对领涨方向与内部上涨家数能否延续，区分少数个股和板块整体表现"])
+    if active_etf:
+        watch.append(["ETF风格确认", f"{active_etf['name']} {_pct(active_etf.get('change_pct'))}",
+                      "同时观察代表宽基与主题ETF的涨跌和成交额变化"])
 
     return [
         {
-            "title": _SECTIONS[0],
-            "paragraphs": [f"指数收盘结构：{market_shape}。", activity_text],
-            "column_titles": ["成交额靠前个股", "成交额（亿元）", "涨跌幅"],
-            "rows": stock_rows,
-            "note": f"来源：指定交易日 {as_of.isoformat()} 的市场总览、指数日线与个股成交额；成交额不代表净流入。",
+            "title": "下一交易日指数观察位",
+            "paragraphs": ["以下点位来自已发生的指数日线，作为盘中验证的基准。"],
+            "column_titles": ["上证参考位置", "点位", "核验动作"],
+            "rows": price_rows,
+            "note": (
+                f"基准日 {as_of.isoformat()}。上交所下一交易日 {next_day.isoformat()}。"
+                if next_day else f"基准日 {as_of.isoformat()}。下一交易日日期以交易所日历为准。"
+            ),
         },
         {
-            "title": _SECTIONS[1],
-            "paragraphs": [breadth_text],
-            "column_titles": ["类别", "板块", "平均涨跌幅", "成分数", "代表股", "代表股涨跌幅"],
-            "rows": sector_rows,
-            "note": f"来源：市场总览的 {as_of.isoformat()} 全A日线、情绪评分及已配置行业/概念维度；无成分映射时表格为空。",
-        },
-        {
-            "title": _SECTIONS[2],
-            "paragraphs": [etf_text],
-            "column_titles": ["分类", "ETF", "涨跌幅", "收盘价", "成交额（亿元）", "相对近5日成交额"],
-            "rows": etf_rows,
-            "note": f"来源：{etf_source}，截至 {as_of.isoformat()}；仅采用当日有收盘记录且可找到前收的项目。",
-        },
-        {
-            "title": _SECTIONS[3],
-            "paragraphs": ["当前仓库可用数据接口未提供指定日的融资融券余额、ETF 份额/申赎或跨市场净流向序列；这些数据标记为缺失，不用成交额、ETF 涨跌幅或榜单表现代替。"],
-            "note": f"来源：本次可用的本地日线与市场总览数据契约；截至 {as_of.isoformat()} 未装配两融余额及 ETF 份额/申赎数据。",
-        },
-        {
-            "title": _SECTIONS[4],
-            "paragraphs": [scenario],
-            "column_titles": ["观察维度", "本日基准", "下一交易日核对"],
-            "rows": watch_rows,
-            "note": f"条件观察依据：{as_of.isoformat()} 可核验的全A广度、成交活跃度、指数及题材数据；数据缺项时不做方向判断。",
+            "title": "下一交易日走势研判与关键观察点",
+            "paragraphs": [
+                "情景一｜指数延续强势、量能同向且涨多跌少时，观察活跃度是否由最强方向扩散到更多板块。",
+                "情景二｜指数维持但成交活跃度趋弱时，重点核对领涨题材、宽基和高标能否相互确认。",
+                "情景三｜指数回落伴随跌停或炸板增多时，检查市场广度是否转弱，再判断分化是否扩大。",
+            ],
+            "column_titles": ["观察维度", "本日量化基准", "下一交易日核对"],
+            "rows": watch,
+            "note": f"基准日：{as_of.isoformat()}。情景以实际发生的量价、广度和梯队变化为准。",
         },
     ]
 
@@ -365,24 +497,26 @@ def _report_prompt(as_of: date, summary: str, metrics: list[dict], sections: lis
         "summary": summary,
         "metrics": metrics,
         "sections": [
-            {"title": item["title"], "paragraphs": item.get("paragraphs", []),
-             "note": item.get("note", ""), "rows": item.get("rows", [])}
-            for item in sections
+            {"title": item["title"], "需要补充解读": item["title"] in _AI_INTERPRETATION_TITLES,
+             "baseline": item.get("paragraphs", []),
+             "note": item.get("note", ""), "columns": item.get("column_titles", []),
+             "rows": item.get("rows", [])[:10]}
+            for item in sections if item.get("ai_context", True)
         ],
     }
     return (
-        "请基于下列本地盘后数据，为独立长图市场复盘撰写简洁、客观、可核验的解释。"
+        "请基于下列盘后证据，为市场复盘长图撰写详细且可核验的解释。"
         "只输出 JSON 对象：{\"summary\": 字符串, \"sections\": [{\"title\": 原样标题, \"paragraphs\": [字符串]}]}。"
-        "必须逐一保留给定的五个标题和顺序；每节写一至两段。只解释给定数据，不编造数字、新闻、净流向或未提供的指标。"
-        "不要在正文写阿拉伯数字或具体数值，数值已在表格中展示；来源和数据日期由固定注记给出。"
-        "最后一节必须写成有条件的情景观察，使用‘若……则……；若……则……’表达，不预测确定方向，不给出买卖、仓位或操作建议。"
-        "若融资融券或 ETF 申赎缺失，应明确说数据缺失，不能从成交额或价格走势推断。"
-        "不要使用 Markdown 代码围栏，不要添加 payload 以外的新 section。\n\n"
+        "只给标记了需要补充解读的标题各写一段，长度四十到一百二十字。优先分析今昨差异、市场宽度和量能背离、主线承接及宽基与主题ETF的分化。"
+        "已有基准表格与文字会原样输出，不要重复数字、标题或缺失字段。只解释给定证据，正文不要使用阿拉伯数字。"
+        "资金部分分别解释融资、成交和ETF份额的含义，只使用有实际数据的维度。"
+        "下一交易日写有明确验证条件的情景，不预测确定方向，不建议买卖、仓位或操作。"
+        "不要使用 Markdown 代码围栏，不要补写输入之外的标题、新闻、净流向或未核验市场。\n\n"
         f"数据：{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
     )
 
 
-def _parse_ai_report(raw: str, sections: list[dict]) -> tuple[str, list[dict]] | None:
+def _parse_ai_report(raw: str, sections: list[dict], fallback_summary: str) -> tuple[str, list[dict]] | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     match = _JSON_START.search(raw)
@@ -392,42 +526,66 @@ def _parse_ai_report(raw: str, sections: list[dict]) -> tuple[str, list[dict]] |
         parsed, _ = json.JSONDecoder().raw_decode(raw[match.start():])
     except json.JSONDecodeError:
         return None
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("summary"), str):
+    if not isinstance(parsed, dict):
         return None
     generated = parsed.get("sections")
-    if not isinstance(generated, list) or len(generated) != len(sections):
+    if not isinstance(generated, list):
         return None
-    by_title = {item.get("title"): item for item in generated if isinstance(item, dict)}
-    if set(by_title) != set(_SECTIONS):
-        return None
-
+    titles = {section["title"] for section in sections if section["title"] in _AI_INTERPRETATION_TITLES}
     texts: dict[str, list[str]] = {}
-    for title in _SECTIONS:
-        paragraphs = by_title[title].get("paragraphs")
-        if not isinstance(paragraphs, list) or not paragraphs or not all(isinstance(text, str) and text.strip() for text in paragraphs):
-            return None
-        combined = " ".join(paragraphs)
-        # Reject explicit numeric claims; the tables carry the sourced values.
-        if re.search(r"\d", combined) or re.search(r"\d", parsed["summary"]):
-            return None
-        texts[title] = [text.strip() for text in paragraphs]
-
-    ai_sections = []
-    for section in sections:
-        ai_sections.append({**section, "paragraphs": texts[section["title"]]})
-    return parsed["summary"].strip(), ai_sections
+    for item in generated:
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str) or item["title"] not in titles:
+            continue
+        paragraphs = item.get("paragraphs")
+        if isinstance(paragraphs, list):
+            valid = [
+                paragraph.strip() for paragraph in paragraphs
+                if isinstance(paragraph, str) and 0 < len(paragraph.strip()) <= 240 and not re.search(r"\d", paragraph)
+            ]
+            if valid:
+                texts.setdefault(item["title"], valid[:1])
+    model_summary = parsed.get("summary")
+    if not isinstance(model_summary, str) or not model_summary.strip() or len(model_summary) > 300 or re.search(r"\d", model_summary):
+        model_summary = ""
+    if not texts and not model_summary:
+        return None
+    return model_summary.strip() or fallback_summary, [
+        {**section, "paragraphs": [*section.get("paragraphs", []), *texts.get(section["title"], [])]}
+        for section in sections
+    ]
 
 
 def _collect_report(repo, target: date, depth_service) -> tuple[str, list[dict], list[dict]]:
+    from app.services.market_recap_long_etf import build_etf_review
+    from app.services.market_recap_long_funds import build_funds_sections
+    from app.services.market_recap_long_hot import build_hot_section
+    from app.services.market_recap_long_tape import build_market_sections
+
     overview = build_market_overview(repo, quote_service=None, depth_service=depth_service, as_of=target)
     if not _overview_is_current(overview, target):
         logger.warning("market overview date mismatch: requested=%s actual=%s", target, overview.get("as_of"))
         overview = {"as_of": target.isoformat()}
 
     indices = _read_indices(repo, target)
-    etfs = _read_etfs(repo, target)
+    etfs, etf_sections = build_etf_review(repo, target)
     summary = _overview_summary(overview, indices, target)
-    sections = _fallback_sections(overview, indices, etfs, target)
+    sections = [
+        *_top_sections(overview, indices, etfs, target),
+        *build_market_sections(repo, target, overview),
+        _breadth_section(overview, target),
+        {
+            "title": "核心主线、相对偏弱题材与代表股",
+            "column_titles": ["类别", "板块", "平均涨跌幅", "成分数", "代表股", "代表股涨跌幅"],
+            "rows": _sector_rows(overview),
+            "note": f"来源：{target.isoformat()} 市场总览的已配置行业、概念成分与同日涨跌幅。",
+        },
+        _rotation_section(repo, overview, target),
+        _headlines_section(repo, target),
+        build_hot_section(repo, target),
+        *etf_sections,
+        *build_funds_sections(repo, target),
+        *_outlook_sections(overview, indices, etfs, target),
+    ]
 
     breadth = overview.get("breadth") or {}
     emotion = overview.get("emotion") or {}
@@ -469,7 +627,7 @@ async def build_report(repo, as_of: date, depth_service=None) -> dict:
             temperature=0.25,
             max_tokens=None,
         )
-        generated = _parse_ai_report(raw, sections)
+        generated = _parse_ai_report(raw, sections, summary)
         if generated is None:
             raise ValueError("AI 输出不是符合数据边界的报告 JSON")
         summary, sections = generated

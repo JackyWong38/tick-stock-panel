@@ -396,6 +396,45 @@ def _card(rows: list[dict]) -> dict:
             "stocks": list(stocks.values()), "sources": list(sources.values())}
 
 
+def recap_headlines(data_dir: Path, day: date) -> list[dict]:
+    """Read up to three archived A-share headlines per trading hour for a dated recap."""
+    archive = (data_dir / "user_data" / "market_events.sqlite3").resolve()
+    day_text = day.isoformat()
+    with closing(sqlite3.connect(f"{archive.as_uri()}?mode=ro", uri=True, timeout=3)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            """WITH news AS (
+                   SELECT min(published) AS published, min(title) AS title, source,
+                          max(CASE WHEN symbol != '' THEN 1 ELSE 0 END) AS tagged
+                   FROM items
+                   WHERE kind = 'news' AND source IN ('sina', 'ths')
+                     AND published >= ? AND published < ?
+                   GROUP BY group_id, source
+               )
+               SELECT published, title, source, tagged FROM news ORDER BY published""",
+            (f"{day_text}T09:30", f"{day_text}T15:01"),
+        ).fetchall()
+    picked = []
+    seen = set()
+    for start, end in (("09:30", "10:30"), ("10:30", "11:31"), ("13:00", "14:00"), ("14:00", "15:01")):
+        window = sorted(
+            (row for row in rows if start <= row["published"][11:16] < end),
+            key=lambda row: (not row["tagged"], row["published"]),
+        )
+        size = 0
+        for row in window:
+            title = row["title"].strip()
+            key = unicodedata.normalize("NFKC", title).strip("【】 ")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            picked.append({"published": row["published"], "title": title, "source": row["source"]})
+            size += 1
+            if size == 3:
+                break
+    return sorted(picked, key=lambda row: row["published"])
+
+
 def browse(repo, *, kind: str, direction: str, search: str, page: int, source: str = "") -> dict:
     conditions, params = [], []
     for field, value in (("kind", kind), ("direction", direction), ("source", source)):

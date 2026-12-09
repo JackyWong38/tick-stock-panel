@@ -22,7 +22,7 @@ from app.services.fs_utils import atomic_write_text
 logger = logging.getLogger(__name__)
 JOB_ID = "scheduled_market_recap_long"
 _PREF_KEY = "long_market_review"
-_FORMAT_VERSION = 1
+_FORMAT_VERSION = 3
 _REPORT_TAIL = 60
 
 
@@ -117,14 +117,24 @@ class MarketRecapLong:
             temporary = image_path.with_suffix(".tmp")
             temporary.write_bytes(image)
             replace_with_retry(temporary, image_path)
+            current_version = previous is not None and previous.get("format_version") == _FORMAT_VERSION
+            sections = report.get("sections") or []
             metadata = {
                 "as_of": day.isoformat(),
                 "created_at": cn_now().isoformat(),
                 "format_version": _FORMAT_VERSION,
                 "summary": report["summary"],
                 "ai_status": report["ai_status"],
-                "deliveries": previous.get("deliveries", {}) if previous else {},
+                "section_count": len(sections),
+                "table_row_count": sum(len(section.get("rows") or []) for section in sections),
+                "deliveries": previous.get("deliveries", {}) if current_version else {},
             }
+            if previous:
+                past_deliveries = dict(previous.get("past_deliveries", {}))
+                if not current_version and previous.get("deliveries"):
+                    past_deliveries[str(previous.get("format_version", "initial"))] = previous["deliveries"]
+                if past_deliveries:
+                    metadata["past_deliveries"] = past_deliveries
             self._write_report(day, metadata)
             return metadata
 

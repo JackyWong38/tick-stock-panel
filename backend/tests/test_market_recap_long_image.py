@@ -63,6 +63,26 @@ def test_table_color_mapping_keeps_mixed_direction_neutral() -> None:
     assert recap_image._content_color("量能回升，但市场仍有分化") == recap_image._INK
 
 
+def test_extended_report_keeps_its_last_section_and_wide_tables() -> None:
+    columns = ["项目", "当日收盘", "成交额（亿元）", "对比前一交易日", "上涨家数", "资金相关说明", "口径", "次日核对"]
+    rows = [["行业与主题", "102.05", "80.4", "+1.35%", "49", "观察量能与价格同步", "样本", "等待市场数据"]] * 8
+    sections = [
+        {"title": f"盘面分节 {index}", "column_titles": columns, "rows": rows,
+         "paragraphs": ["核对成交结构、市场宽度和代表品种的同时变化。"], "note": "以日期和来源口径为准。"}
+        for index in range(12)
+    ]
+    sections.append({"title": "下一交易日观察", "paragraphs": ["对照本日量能与指数关键点位。"]})
+    report = {"as_of": "2026-12-08", "summary": "盘面总结", "ai_status": "generated", "sections": sections}
+    normalized, truncated = recap_image._normalize_report(report)
+    assert not truncated and normalized["sections"][-1]["title"] == "下一交易日观察"
+    assert len(normalized["sections"][0]["column_titles"]) == 8
+
+    image_bytes = recap_image.render_report(report)
+    with Image.open(BytesIO(image_bytes)) as image:
+        assert 6_000 < image.height < recap_image._MAX_HEIGHT
+    assert len(image_bytes) < 2_000_000
+
+
 def test_render_report_bounds_extreme_input_size() -> None:
     huge_cell = "成交与板块结构需要继续观察。" * 200
     report = {

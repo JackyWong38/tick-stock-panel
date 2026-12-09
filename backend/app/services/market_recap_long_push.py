@@ -14,6 +14,7 @@ from app.services import preferences, webhook_adapter
 CHANNELS = ("feishu", "wecom", "custom")
 _FEISHU_APP_ID = "long_review_feishu_app_id"
 _FEISHU_APP_SECRET = "long_review_feishu_app_secret"
+_FEISHU_MAX_EDGE = 12_000
 _WECOM_IMAGE_MAX = 2 * 1024 * 1024
 
 
@@ -57,6 +58,13 @@ def _feishu_image(image: bytes, filename: str) -> bool:
     url = preferences.get_feishu_webhook_url()
     if not app_id or not secret or not webhook_adapter.is_valid_feishu_url(url):
         return False
+    # Use a scaled copy only for delivery. The report archive keeps the original PNG.
+    with Image.open(BytesIO(image)) as png:
+        if max(png.size) > _FEISHU_MAX_EDGE:
+            png.thumbnail((_FEISHU_MAX_EDGE, _FEISHU_MAX_EDGE), Image.Resampling.LANCZOS)
+            output = BytesIO()
+            png.save(output, "PNG", optimize=True)
+            image = output.getvalue()
     with httpx.Client(base_url="https://open.feishu.cn", timeout=12.0) as client:
         token_response = client.post(
             "/open-apis/auth/v3/tenant_access_token/internal",

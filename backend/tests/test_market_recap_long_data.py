@@ -4,8 +4,12 @@ from datetime import date, timedelta
 
 import polars as pl
 
-from app.services import ai_provider
+from app.services import ai_provider, market_events
 from app.services import market_recap_long_data as recap
+from app.services import market_recap_long_etf as etf_review
+from app.services import market_recap_long_funds as funds_review
+from app.services import market_recap_long_hot as hot_review
+from app.services import market_recap_long_tape as tape_review
 from app.services.index_const import CORE_INDEX_SYMBOLS
 
 AS_OF = date(2026, 12, 7)
@@ -28,8 +32,8 @@ class FakeRepo:
             rows = []
             for symbol in symbols:
                 rows.extend([
-                    (symbol, target, 101.0, 1000.0, 100.0, 1),
-                    (symbol, target - timedelta(days=3), 100.0, 900.0, 90.0, 2),
+                    (symbol, target, 101.0, 1000.0, 100.0, 1, 98.0, 103.0, 97.0),
+                    (symbol, target - timedelta(days=3), 100.0, 900.0, 90.0, 2, 98.0, 102.0, 96.0),
                 ])
             return rows
         if "FROM kline_etf_daily" in sql:
@@ -66,6 +70,26 @@ def _patch_data(monkeypatch, as_of=AS_OF):
 
     monkeypatch.setattr(recap.asyncio, "to_thread", inline)
     monkeypatch.setattr(recap, "build_market_overview", lambda *args, **kwargs: _overview(as_of))
+    monkeypatch.setattr(tape_review, "build_market_sections", lambda *_args: [{
+        "title": "时段量价", "rows": [["09:30–10:30", "42.00"]], "note": AS_OF.isoformat(),
+    }])
+    monkeypatch.setattr(funds_review, "build_funds_sections", lambda *_args: [{
+        "title": "两融与 ETF 申赎", "paragraphs": ["融资融券余额与真实申赎缺失。"], "note": AS_OF.isoformat(),
+    }])
+    monkeypatch.setattr(hot_review, "build_hot_section", lambda *_args: {
+        "title": "多平台热股共识", "rows": [["样例", "同花顺、东方财富", "2"]], "note": AS_OF.isoformat(),
+    })
+
+    def sample_etfs(repo, day):
+        names = recap._instrument_names(repo)
+        bars = recap._query_ranked_daily(repo, "kline_etf_daily", list(names), day)
+        sample = recap._etf_values(recap._exact_ranked_rows(bars, day), names, "ETF日线")
+        return sample, [{
+            "title": "宽基与主题 ETF", "rows": [[row["name"], recap._pct(row["change_pct"])] for row in sample],
+            "note": day.isoformat(),
+        }]
+
+    monkeypatch.setattr(etf_review, "build_etf_review", sample_etfs)
     return FakeRepo()
 
 
@@ -95,14 +119,20 @@ def test_build_report_uses_exact_date_and_labels_unavailable_money_data(monkeypa
     assert report["summary"].startswith(AS_OF.isoformat())
     assert report["metrics"][0]["value"] == "101.00"
     assert "上涨占比 60.0%" in report["metrics"][1]["detail"]
-    assert [section["title"] for section in report["sections"]] == list(recap._SECTIONS)
-    etf_section = report["sections"][2]
+    sections = {section["title"]: section for section in report["sections"]}
+    assert list(sections)[:3] == ["今日核心结论", "主要指数收盘与量价对照", "高成交个股与全A成交结构"]
+    assert sections["主要指数收盘与量价对照"]["rows"][0][1] == "98.00 / 103.00 / 97.00 / 101.00"
+    assert "时段量价" in sections
+    assert sections["多平台热股共识"]["rows"][0][-1] == "2"
+    assert sections["下一交易日指数观察位"]["rows"][0][:2] == ["当日高点", "103.00"]
+    assert len(sections["下一交易日走势研判与关键观察点"]["rows"]) >= 5
+    etf_section = sections["宽基与主题 ETF"]
     assert all("510OLD.SH" not in row for row in etf_section["rows"])
-    assert any(row[1].startswith("人工智能ETF测试（") and row[2] == "+2.00%" for row in etf_section["rows"])
-    assert report["sections"][0]["rows"][0][-1] == "+1.20%"
-    assert report["sections"][1]["rows"][0][-1] == "+5.00%"
-    assert report["sections"][1]["rows"][0][1] == "人工智能"
-    ai_section = report["sections"][3]
+    assert ["人工智能ETF测试", "+2.00%"] in etf_section["rows"]
+    assert sections["高成交个股与全A成交结构"]["rows"][0][-1] == "+1.20%"
+    assert sections["核心主线、相对偏弱题材与代表股"]["rows"][0][-1] == "+5.00%"
+    assert sections["核心主线、相对偏弱题材与代表股"]["rows"][0][1] == "人工智能"
+    ai_section = sections["两融与 ETF 申赎"]
     assert "融资融券余额" in ai_section["paragraphs"][0]
     assert "缺失" in ai_section["paragraphs"][0]
     assert all(section.get("note") for section in report["sections"])
@@ -114,7 +144,7 @@ def test_report_keeps_target_date_source_notes_when_ai_generates(monkeypatch):
         "summary": "指数与个股广度呈现分化，观察成交活跃度是否延续。",
         "sections": [
             {"title": title, "paragraphs": ["仅基于当日可用数据，后续变化仍需观察。"]}
-            for title in recap._SECTIONS
+            for title in ["今日核心结论", "核心主线、相对偏弱题材与代表股"]
         ],
     }
     captured = []
@@ -129,6 +159,8 @@ def test_report_keeps_target_date_source_notes_when_ai_generates(monkeypatch):
 
     assert report["ai_status"] == "generated"
     assert report["summary"] == generated["summary"]
+    assert any("纳入统计" in paragraph for paragraph in report["sections"][0]["paragraphs"])
+    assert report["sections"][0]["paragraphs"][-1] == "仅基于当日可用数据，后续变化仍需观察。"
     assert all(section["note"].find(AS_OF.isoformat()) >= 0 for section in report["sections"])
     assert AS_OF.isoformat() in captured[1]["content"]
 
@@ -151,7 +183,7 @@ def test_ai_numeric_claim_is_rejected_to_local_recap(monkeypatch):
         "summary": "上涨占比达到 60%，等待观察。",
         "sections": [
             {"title": title, "paragraphs": ["涨幅为 5%，后续仍需观察。"]}
-            for title in recap._SECTIONS
+            for title in ["今日核心结论", "核心主线、相对偏弱题材与代表股"]
         ],
     }
 
@@ -163,25 +195,37 @@ def test_ai_numeric_claim_is_rejected_to_local_recap(monkeypatch):
 
     assert report["ai_status"] == "unavailable"
     assert report["summary"] != generated["summary"]
-    assert "成交额表示交易活跃度" in report["sections"][0]["paragraphs"][1]
+    assert "量能结构" in report["sections"][0]["paragraphs"][1]
 
 
-def test_representative_etf_fallback_uses_current_bar_and_labels_its_source(monkeypatch):
-    repo = FakeRepo()
-    monkeypatch.setattr(repo, "execute_all", lambda *_args: [])
-    received = []
+def test_headlines_exclude_lunch_and_other_days(tmp_path):
+    with market_events._db(tmp_path) as db:
+        for index, stamp in enumerate(("2026-12-04T09:45", "2026-12-07T09:45", "2026-12-07T12:20", "2026-12-07T14:32")):
+            db.execute(
+                "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (str(index), "600001.SH", "样例", f"快讯 {index}", stamp, "news", "", "", "", "ths", str(index)),
+            )
+    headlines = market_events.recap_headlines(tmp_path, AS_OF)
+    assert [item["title"] for item in headlines] == ["快讯 1", "快讯 3"]
 
-    def read_daily(symbol, start, end, asset):
-        received.append((symbol, asset))
-        last = end if symbol == "510300.SH" else end - timedelta(days=1)
-        return pl.DataFrame({
-            "symbol": [symbol, symbol], "date": [last - timedelta(days=1), last],
-            "close": [5.0, 5.1], "amount": [100.0, 150.0],
-        })
 
-    monkeypatch.setattr(recap.market_catalog, "read_daily", read_daily)
-    rows = recap._read_etfs(repo, AS_OF)
-    assert len(received) == len(recap._ETF_SAMPLE)
-    assert [row["symbol"] for row in rows] == ["510300.SH"]
-    assert rows[0]["bucket"] == "宽基"
-    assert "代表品种样本" in rows[0]["source"]
+def test_rotation_uses_target_day_and_reports_changes_in_the_lead(monkeypatch):
+    result = {
+        "date": AS_OF.isoformat(),
+        "basis": "prev_close",
+        "series": {"buckets": ["09:30", "09:45", "12:00"], "sectors": ["科技", "制造"],
+                   "matrix": [[0.03, 0.02, 0.01], [0.02, 0.04, 0.07]]},
+        "timeline": [{"time": "09:45", "market_pct": 0.01}],
+    }
+
+    def read_rotation(repo, *, as_of, **_options):
+        assert as_of == AS_OF
+        return result
+
+    monkeypatch.setattr(recap.sector_rotation, "build_sector_rotation", read_rotation)
+    report = recap._rotation_section(FakeRepo(), _overview(), AS_OF)
+    assert report["rows"][1] == ["09:45", "制造", "+4.00%", "+3.00", "科技 +2.00%", "由科技切换"]
+    assert len(report["rows"]) == 2
+
+    result["date"] = "2026-12-08"
+    assert recap._rotation_section(FakeRepo(), _overview(), AS_OF)["rows"] == []

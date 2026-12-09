@@ -90,6 +90,7 @@ export function LongReview({ onBack }: Props) {
     mutationFn: () => api.generateLongFormReview(asOfDraft || undefined),
     onSuccess: result => {
       if (result.as_of) setSelectedDate(result.as_of)
+      setImageFailedFor(null)
       void qc.invalidateQueries({ queryKey: QK.longFormReview })
     },
   })
@@ -216,7 +217,7 @@ export function LongReview({ onBack }: Props) {
               ) : (
                 <div className="bg-[#0d1220] p-2 sm:p-4">
                   <img
-                    key={selected.as_of}
+                    key={selected.created_at}
                     src={api.longFormReviewImageUrl(selected.as_of)}
                     alt={`${selected.as_of} 市场复盘长图`}
                     className="mx-auto h-auto w-full max-w-[900px] rounded-sm shadow-xl"

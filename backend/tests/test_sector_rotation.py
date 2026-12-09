@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -142,6 +142,19 @@ def test_rotation_switch_direction_and_timeline(repo):
     # 早期桶领涨是 A, 且未发生换血
     assert timeline[0]["rotation"] == 0.0
     assert timeline[0]["leader"] == "A题材"
+
+
+def test_dated_rotation_does_not_use_latest_partition_for_a_missing_date(repo):
+    earlier = sector_rotation.build_sector_rotation(repo, as_of=date.fromisoformat(PREV))
+    assert earlier["status"] == "no_data"
+    assert earlier["date"] == PREV
+
+    selected = sector_rotation.build_sector_rotation(
+        repo, as_of=date.fromisoformat(DAY), series_names=["A题材"],
+    )
+    assert selected["date"] == DAY
+    assert selected["series"]["sectors"] == ["A题材"]
+    assert [row["name"] for row in selected["sectors"]] == ["A题材"]
 
 
 def test_rotation_index_with_wide_universe(tmp_path):

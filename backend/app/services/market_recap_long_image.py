@@ -10,11 +10,11 @@ from PIL import Image, ImageDraw, ImageFont
 
 _WIDTH = 1160
 _MAX_HEIGHT = 20_000
-_MAX_TEXT_CHARS = 8_000
+_MAX_TEXT_CHARS = 24_000
 _MAX_METRICS = 12
 _MAX_SECTIONS = 20
-_MAX_ROWS = 100
-_MAX_COLUMNS = 6
+_MAX_ROWS = 160
+_MAX_COLUMNS = 8
 
 _BG = "#FFFFFF"
 _INK = "#202F40"
@@ -269,16 +269,21 @@ def _draw_table(
     widths = [int(width * weight / sum(weights)) for weight in weights]
     widths[-1] += width - sum(widths)
 
-    header_height = 42
+    header_cells = [
+        _wrap_text(draw, title, fonts["b17"], max(24, widths[column] - 22), max_lines=4)
+        for column, title in enumerate(headers)
+    ]
+    header_height = 16 + max((len(lines) for lines, _ in header_cells), default=1) * 21
     draw.rounded_rectangle((left, y, left + width, y + header_height), radius=7, fill=_TABLE_HEAD)
     x = left
-    for column, title in enumerate(headers):
-        draw.text((x + 11, y + 11), title, font=fonts["b17"], fill="#52677B")
+    for column, (lines, _) in enumerate(header_cells):
+        for line_index, line in enumerate(lines):
+            draw.text((x + 11, y + 8 + line_index * 21), line, font=fonts["b17"], fill="#52677B")
         x += widths[column]
     y += header_height
 
-    clipped = False
-    line_height = 23
+    clipped = any(was_clipped for _, was_clipped in header_cells)
+    line_height = 21
     for row_index, row in enumerate(rows):
         cells = list(row[:column_count]) + ["—"] * max(0, column_count - len(row))
         wrapped: list[list[str]] = []
@@ -290,7 +295,7 @@ def _draw_table(
             wrapped.append(lines)
             row_clipped |= was_clipped
         clipped |= row_clipped
-        row_height = max(42, max(map(len, wrapped), default=1) * line_height + 18)
+        row_height = max(34, max(map(len, wrapped), default=1) * line_height + 13)
         if row_index % 2 == 1:
             draw.rectangle((left, y, left + width, y + row_height), fill="#FAFBFC")
         x = left
@@ -331,7 +336,7 @@ def render_report(report: dict) -> bytes:
     header_height = 196
     _gradient_header(draw, header_height)
 
-    draw.text((48, 37), "盘后资金复盘", font=fonts["b40"], fill="#FFFFFF")
+    draw.text((48, 37), "盘后资金复盘与次日观察", font=fonts["b40"], fill="#FFFFFF")
     draw.text((50, 100), f"数据日期  {data['as_of']}", font=fonts["r19"], fill="#E2E8EF")
     status = "AI 复盘生成" if data["ai_status"] == "generated" else "AI 内容暂不可用"
     badge_width = int(draw.textlength(status, font=fonts["r17"])) + 32
@@ -410,13 +415,30 @@ def render_report(report: dict) -> bytes:
 
     for index, section in enumerate(sections, 1):
         title = section["title"] or f"复盘要点 {index}"
-        draw.rounded_rectangle((left, y + 3, left + 7, y + 33), radius=3, fill=_BLUE)
+        featured = index == 1 and title == "今日核心结论"
+        draw.rounded_rectangle((left, y + 3, left + 7, y + 33), radius=3, fill=_UP if featured else _BLUE)
         draw.text((left + 20, y), title, font=fonts["b29"], fill="#263B50")
-        y += 48
+        y += 42
         if not section["paragraphs"] and not section["rows"] and not section["note"]:
             draw.text((left + 30, y), "本节未提供内容", font=fonts["r19"], fill=_MUTED)
             y += 36
-        for paragraph in section["paragraphs"]:
+        if featured and section["paragraphs"]:
+            lines = [
+                _wrap_text(draw, paragraph, fonts["r19"], content_width - 60, max_lines=8)
+                for paragraph in section["paragraphs"]
+            ]
+            height_needed = 26 + sum(len(wrapped) * 26 + 9 for wrapped, _ in lines)
+            draw.rounded_rectangle((left, y, left + content_width, y + height_needed), radius=10,
+                                   fill="#FCF3F4", outline="#E9D3D6", width=1)
+            y += 13
+            for wrapped, clipped in lines:
+                for line in wrapped:
+                    draw.text((left + 24, y), line, font=fonts["r19"], fill=_INK)
+                    y += 26
+                truncated |= clipped
+                y += 9
+            y += 13
+        for paragraph in ([] if featured else section["paragraphs"]):
             y, paragraph_clipped = _draw_wrapped(
                 draw,
                 paragraph,
@@ -424,21 +446,21 @@ def render_report(report: dict) -> bytes:
                 fonts["r19"],
                 _INK,
                 content_width - 38,
-                30,
+                26,
                 max_lines=24,
             )
             truncated |= paragraph_clipped
-            y += 12
+            y += 8
         if section["rows"] or section["column_titles"]:
             y, table_clipped = _draw_table(draw, section, y + 4, fonts)
             truncated |= table_clipped
-            y += 18
+            y += 13
         if section["note"]:
             note_lines, note_clipped = _wrap_text(
-                draw, section["note"], fonts["r16"], content_width - 72, max_lines=6
+                draw, section["note"], fonts["r16"], content_width - 72, max_lines=8
             )
             truncated |= note_clipped
-            note_height = len(note_lines) * 23 + 18
+            note_height = len(note_lines) * 21 + 17
             draw.rounded_rectangle(
                 (left + 20, y, _WIDTH - left - 20, y + note_height),
                 radius=8,
@@ -448,9 +470,9 @@ def render_report(report: dict) -> bytes:
             text_y = y + 9
             for line in note_lines:
                 draw.text((left + 36, text_y), line, font=fonts["r16"], fill="#66798B")
-                text_y += 23
-            y += note_height + 20
-        y += 22
+                text_y += 21
+            y += note_height + 14
+        y += 18
 
     if truncated:
         footer_note = "部分内容已省略，以控制长图尺寸。"

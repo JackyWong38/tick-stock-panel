@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 from datetime import date, datetime
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -10,6 +11,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from app.api.auth import require_management
 from app.api.market_recap_long import router
@@ -81,6 +83,18 @@ async def test_retry_can_upgrade_data_only_report_without_losing_delivery_state(
     assert archived["deliveries"] == {"feishu": {"status": "sent"}}
 
 
+def test_new_layout_preserves_old_receipt_and_can_be_sent_separately(runtime):
+    service, _ = runtime
+    archive = service._archive(DAY, {"summary": "初版", "ai_status": "generated"}, IMAGE)
+    archive["format_version"] = 1
+    archive["deliveries"]["feishu"] = {"status": "sent"}
+    service._write_report(DAY, archive)
+
+    updated = service._archive(DAY, {"summary": "完整复盘", "ai_status": "generated"}, IMAGE)
+    assert updated["deliveries"] == {}
+    assert updated["past_deliveries"] == {"1": {"feishu": {"status": "sent"}}}
+
+
 def test_routes_keep_legacy_schedule_and_scope_the_archive(runtime, monkeypatch):
     service, pref = runtime
     scheduler = Mock()
@@ -128,15 +142,41 @@ def test_feishu_uses_uploaded_image_key_and_existing_signed_webhook(monkeypatch)
 
     client_type = httpx.Client
     monkeypatch.setattr(push.httpx, "Client", lambda **kwargs: client_type(transport=httpx.MockTransport(fake_open_api), **kwargs))
-    assert push._feishu_image(IMAGE, f"market-review-{DAY}.png")
+    raw = BytesIO()
+    Image.new("RGB", (16, 24), "white").save(raw, "PNG")
+    assert push._feishu_image(raw.getvalue(), f"market-review-{DAY}.png")
     assert seen[0].url.path == "/open-apis/auth/v3/tenant_access_token/internal"
     assert seen[1].headers["Authorization"] == "Bearer token"
     assert seen[1].url.path == "/open-apis/im/v1/images"
-    assert IMAGE in seen[1].content
+    assert raw.getvalue() in seen[1].content
     posted.assert_called_once_with(
         f"{prefix}hook", {"msg_type": "image", "content": {"image_key": "img_test"}},
         "bot_signing_secret", max_attempts=1,
     )
+
+
+def test_feishu_scales_an_overlong_image_without_changing_the_archive(monkeypatch):
+    monkeypatch.setattr(push, "_feishu_credentials", lambda: ("cli_test", "secret"))
+    prefix = push.webhook_adapter.FEISHU_HOOK_PREFIX
+    monkeypatch.setattr(push.preferences, "get_feishu_webhook_url", lambda: f"{prefix}hook")
+    monkeypatch.setattr(push.preferences, "get_feishu_webhook_secret", lambda: "")
+    monkeypatch.setattr(push.webhook_adapter, "_post_feishu", lambda *_args, **_kw: True)
+    original = BytesIO()
+    Image.new("RGB", (60, 12_030), "white").save(original, "PNG")
+
+    def handler(request):
+        if request.url.path.endswith("/internal"):
+            return httpx.Response(200, json={"tenant_access_token": "token"})
+        png_contents = request.content.split(b"Content-Type: image/png\r\n\r\n")[1]
+        with Image.open(BytesIO(png_contents)) as transmitted:
+            assert transmitted.height == 12_000
+        return httpx.Response(200, json={"data": {"image_key": "img_test"}})
+
+    client_type = httpx.Client
+    monkeypatch.setattr(push.httpx, "Client", lambda **kwargs: client_type(transport=httpx.MockTransport(handler), **kwargs))
+    assert push._feishu_image(original.getvalue(), "review.png")
+    with Image.open(BytesIO(original.getvalue())) as archived:
+        assert archived.height == 12_030
 
 
 def test_wecom_and_custom_deliver_real_image_bytes(monkeypatch):

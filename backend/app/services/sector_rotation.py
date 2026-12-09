@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -348,6 +349,7 @@ def build_sector_rotation(
     exclude_sectors: list[str] | None = None,
     auto_rows: int | None = None,
     sort_by: str = "activity",
+    as_of: date | None = None,
 ) -> dict:
     """计算盘中板块切换走势 (概念/行业二选一)。
 
@@ -356,6 +358,7 @@ def build_sector_rotation(
     auto_rows: 自动模式展示行数, 缺省 10, 范围 [1, 20]。
     sort_by: 自动榜排序维度 (activity/score/pct/rank_change/flow), 排除名单与
     成员数上限对全部维度生效, 不足展示行数时回退不过滤。
+    as_of: 复盘指定交易日。指定日期与板块清单时仅聚合清单中的样本，不使用最新日补位。
 
     返回结构:
       status/date/basis/kind/flow_field/bucket_minutes/member_count/flow_available/
@@ -386,6 +389,8 @@ def build_sector_rotation(
         raise ValueError(f"不支持的分钟桶: {bucket_minutes} (可选 {_ALLOWED_BUCKETS})")
     top = max(5, min(100, int(top)))
     flow_field = (flow_field or "").strip() or None
+    if as_of is not None and flow_field:
+        raise ValueError("指定日期的轮动仅支持有日期归属的行情数据")
     if series_names:
         series_names = list(dict.fromkeys(str(n).strip() for n in series_names if str(n).strip()))[:_MAX_SERIES_ROWS] or None
     if exclude_sectors is None:
@@ -399,7 +404,7 @@ def build_sector_rotation(
 
     data_dir: Path = repo.store.data_dir
     cache_key = (
-        kind, flow_field or "", top, bucket_minutes, tuple(series_names or ()),
+        data_dir, as_of, kind, flow_field or "", top, bucket_minutes, tuple(series_names or ()),
         exclude_effective, rows_limit, sort_by,
     )
     now = time.monotonic()
@@ -407,7 +412,10 @@ def build_sector_rotation(
     if hit is not None and (now - _cache_ts.get(cache_key, 0.0)) < _CACHE_TTL:
         return hit
 
-    result = _compute(repo, data_dir, kind, flow_field, top, bucket_minutes, series_names, exclude_effective, rows_limit, sort_by)
+    result = _compute(
+        repo, data_dir, kind, flow_field, top, bucket_minutes, series_names, exclude_effective,
+        rows_limit, sort_by, target_date=as_of.isoformat() if as_of else None,
+    )
     _cache[cache_key] = result
     _cache_ts[cache_key] = time.monotonic()
     while len(_cache) > _CACHE_MAX_ENTRIES:
@@ -419,13 +427,20 @@ def build_sector_rotation(
     return result
 
 
-def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, bucket_minutes: int, series_names: list[str] | None, exclude_sectors: tuple[str, ...], auto_rows: int, sort_by: str) -> dict:
+def _compute(
+    repo, data_dir: Path, kind: str, flow_field: str | None, top: int, bucket_minutes: int,
+    series_names: list[str] | None, exclude_sectors: tuple[str, ...], auto_rows: int,
+    sort_by: str, *, target_date: str | None = None,
+) -> dict:
     minute_dir = data_dir / "kline_minute"
-    target = _latest_minute_partition(minute_dir)
-    if not target:
-        return {"status": "no_data", "reason": "minute_missing", "kind": kind}
+    target = target_date or _latest_minute_partition(minute_dir)
+    if not target or not (minute_dir / f"date={target}" / "part.parquet").is_file():
+        return {"status": "no_data", "reason": "minute_missing", "date": target, "kind": kind}
 
     map_df, member_count = _load_concept_map_df(repo, kind)
+    if target_date and series_names and not map_df.is_empty():
+        map_df = map_df.filter(pl.col(kind).is_in(series_names))
+        member_count = map_df["_sym_up"].n_unique()
     if map_df.is_empty() or member_count == 0:
         return {"status": "no_data", "reason": "members_missing", "date": target, "kind": kind}
 
