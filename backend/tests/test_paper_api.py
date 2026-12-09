@@ -202,7 +202,7 @@ def test_compare_accounts(client: TestClient):
 
 
 def test_live_valuations_share_stock_and_etf_marks_and_fall_back_per_holding(client, monkeypatch, tmp_path):
-    now = datetime(2026, 12, 8, 10, tzinfo=paper.CN_TZ)
+    now = datetime(2026, 12, 8, 11, 29, tzinfo=paper.CN_TZ)
     stamp = int(now.timestamp() * 1000) - 5_000
     monkeypatch.setattr(paper, "cn_now", lambda: now)
     client.post("/api/paper/account", json={"initial_cash": 100_000})
@@ -220,6 +220,8 @@ def test_live_valuations_share_stock_and_etf_marks_and_fall_back_per_holding(cli
             "side": "buy", "qty": 100, "price": cost, "fee": 0.0, "kind": "fill",
         })
     paper.rebuild_positions(tmp_path)
+    paper._write_nav_line(tmp_path, "2026-12-07", {"date": "2026-12-07", "nav": 98_000})
+    paper._write_nav_line(tmp_path, "2026-12-08", {"date": "2026-12-08", "nav": 101_000})
 
     def display(asset, *, refresh):
         assert refresh is False
@@ -241,6 +243,10 @@ def test_live_valuations_share_stock_and_etf_marks_and_fall_back_per_holding(cli
 
     overview = client.get("/api/paper/overview").json()
     assert overview["estimating"] is True and overview["live_quote_at_ms"] == stamp
+    assert overview["day_pnl"] == {
+        "as_of": "2026-12-08", "baseline_date": "2026-12-07", "source": "estimate",
+        "amount": 2462.5, "pct": 2.51,
+    }
     holdings = {row["symbol"]: row for row in overview["holdings"]}
     assert holdings["600000.SH"]["last_price"] == 22.5
     assert holdings["510300.SH"]["last_price"] == 5.125
@@ -253,7 +259,8 @@ def test_live_valuations_share_stock_and_etf_marks_and_fall_back_per_holding(cli
 
     compare = client.get("/api/paper/compare").json()["accounts"]
     assert compare[0]["live_total"] == overview["total"]
-    assert compare[0]["day_change_pct"] is None
+    assert compare[0]["day_change_pct"] == 3.06
+    assert compare[0]["day_pnl"]["source"] == "settled"
     assert compare[1]["estimating"] is False
 
     def no_history(*_args, **_kwargs):
@@ -265,7 +272,35 @@ def test_live_valuations_share_stock_and_etf_marks_and_fall_back_per_holding(cli
         "account": "default", "live_total": overview["total"],
         "live_pnl_pct": round(overview["total_pnl"] / overview["initial_cash"] * 100, 2),
         "live_quote_at_ms": stamp,
+        "day_pnl": overview["day_pnl"],
+    }, {
+        "account": "empty", "live_total": None, "live_pnl_pct": None, "day_pnl": {
+            "as_of": "2026-12-08", "baseline_date": None, "source": "cash",
+            "amount": 0.0, "pct": 0.0,
+        },
     }]}
+
+    now = datetime(2026, 12, 8, 12, tzinfo=paper.CN_TZ)
+    midday = client.get("/api/paper/valuations").json()["accounts"][0]
+    assert midday["day_pnl"] == overview["day_pnl"]
+    assert midday["live_quote_at_ms"] == stamp
+
+    # After the last holding is sold, today's gains/losses still update from the ledger.
+    now = datetime(2026, 12, 8, 13, 30, tzinfo=paper.CN_TZ)
+    for seq, (symbol, asset, cost) in enumerate(marks, start=6):
+        paper._append_fill(tmp_path, {
+            "seq": seq, "date": "2026-12-08", "symbol": symbol, "asset_type": asset,
+            "side": "sell", "qty": 100, "price": cost, "fee": 1.0, "kind": "fill",
+        })
+    paper.rebuild_positions(tmp_path)
+    closed = client.get("/api/paper/valuations").json()["accounts"][0]
+    assert closed["day_pnl"] == {
+        "as_of": "2026-12-08", "baseline_date": "2026-12-07", "source": "cash",
+        "amount": 1995.0, "pct": 2.04,
+    }
+    now = datetime(2026, 12, 8, 16, tzinfo=paper.CN_TZ)
+    assert client.get("/api/paper/valuations").json() == {"accounts": []}
+    assert client.get("/api/paper/overview").json()["day_pnl"] == compare[0]["day_pnl"]
 
 
 def test_live_valuations_are_empty_outside_session(client, monkeypatch):

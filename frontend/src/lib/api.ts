@@ -1441,6 +1441,15 @@ export interface PaperFeishuPush {
 
 /** 多账户横向对比行 (GET /api/paper/compare): 概览 + 回合统计 + 定版净值
  *  holdings_count 起的对比字段为后端加法扩展, 旧响应可能缺失 → 可选 */
+export interface PaperDayPnl {
+  as_of: string
+  baseline_date: string | null
+  amount: number
+  /** 百分数值，1.5 表示 +1.5%。 */
+  pct: number
+  source: 'estimate' | 'cash' | 'settled'
+}
+
 export interface PaperCompareRow {
   account: string
   name: string
@@ -1465,6 +1474,7 @@ export interface PaperCompareRow {
   last_nav_date?: string | null
   /** 最近两个定版净值的涨跌 (百分数值, 1.5 = +1.5%) */
   day_change_pct?: number | null
+  day_pnl?: PaperDayPnl | null
   auto_rules?: Array<{ name: string; match_kind: string; match_id: string; side: 'buy' | 'sell'; enabled: boolean }>
   auto_enabled?: number
   /** 盘中实时估算 (后端增量, 当日快照就绪才有): live_* 为快照价口径 */
@@ -1474,12 +1484,13 @@ export interface PaperCompareRow {
   estimating?: boolean
 }
 
-/** 轻量盘中估值 (GET /api/paper/valuations), 不包含统计或历史净值。 */
+/** 轻量盘中估值 (GET /api/paper/valuations)。 */
 export interface PaperLiveValuation {
   account: string
-  live_total: number
+  live_total: number | null
   live_pnl_pct: number | null
-  live_quote_at_ms: number
+  live_quote_at_ms?: number
+  day_pnl?: PaperDayPnl | null
 }
 
 export type PaperExecutionTimeKind = 'intraday' | 'open' | 'close' | 'unknown'
@@ -1568,6 +1579,7 @@ export interface PaperOverview {
   market_value?: number
   total?: number
   total_pnl?: number
+  day_pnl?: PaperDayPnl | null
   initial_cash?: number
   estimating?: boolean
   live_quote_at_ms?: number | null

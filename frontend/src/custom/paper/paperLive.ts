@@ -15,7 +15,8 @@ export function mergePaperLiveValuations(
         live_total: live.live_total,
         live_pnl_pct: live.live_pnl_pct,
         live_quote_at_ms: live.live_quote_at_ms,
-        estimating: true,
+        day_pnl: live.day_pnl ?? row.day_pnl,
+        estimating: live.live_total != null,
       }
     }
     if (authoritative) {

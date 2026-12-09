@@ -1452,11 +1452,14 @@ type CmpSortKey = 'name' | 'total' | 'pnl_pct' | 'day_change_pct' | 'win_rate' |
 /** 统一对比展示/排序/汇总口径: 盘中估算时取 live_*, 否则取定版值 */
 const cmpTotal = (r: PaperCompareRow): number => (r.estimating ? (r.live_total ?? r.total) : r.total) ?? 0
 const cmpPnl = (r: PaperCompareRow): number | null => (r.estimating ? (r.live_pnl_pct ?? r.pnl_pct) : r.pnl_pct) ?? null
+const cmpDayPnl = (r: PaperCompareRow): number | null => r.day_pnl === undefined
+  ? r.day_change_pct ?? null
+  : r.day_pnl?.pct ?? null
 
 /** 可空列: 无值行排序时恒垫底 (与方向无关), 见 sorted 比较器 */
 const CMP_NULLABLE: Partial<Record<CmpSortKey, (r: PaperCompareRow) => boolean>> = {
   pnl_pct: r => cmpPnl(r) == null,
-  day_change_pct: r => r.day_change_pct == null,
+  day_change_pct: r => cmpDayPnl(r) == null,
   profit_loss_ratio: r => r.profit_loss_ratio == null,
   last_nav_date: r => r.last_nav_date == null,
   max_drawdown: r => r.max_drawdown == null,
@@ -1467,7 +1470,7 @@ function cmpSortVal(k: CmpSortKey, r: PaperCompareRow): string | number {
     case 'name': return r.name
     case 'total': return cmpTotal(r)
     case 'pnl_pct': return cmpPnl(r) ?? 0
-    case 'day_change_pct': return r.day_change_pct ?? 0
+    case 'day_change_pct': return cmpDayPnl(r) ?? 0
     case 'win_rate': return r.win_rate ?? 0
     case 'profit_loss_ratio': return r.profit_loss_ratio ?? 0
     case 'rounds': return r.rounds ?? 0
@@ -1701,7 +1704,7 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                 <div className="text-sm font-medium">收益对比</div>
                 <span className="text-[10px] text-muted">点表头排序 · 点行展开完整账户操作</span>
                 <span className="ml-auto text-[10px] text-muted" title="定版字段结算后更新; 盘中快照就绪时总资产/收益显示实时估算 (估 徽标)">
-                  {rows.some(r => r.estimating) ? '总资产 / 收益为盘中实时估算 · 其余截至最近结算日' : '数据截至最近结算日'}
+                  {rows.some(r => r.estimating || r.day_pnl?.source === 'cash') ? '盘中更新总资产与盈亏 · 交易统计截至最近结算日' : '数据截至最近结算日'}
                 </span>
               </div>
               <div className="mt-2 overflow-x-auto">
@@ -1712,7 +1715,7 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                       <SortTh label="账户" sortKey="name" sort={sort} onSort={onSortCmp} />
                       <SortTh label="总资产" sortKey="total" sort={sort} onSort={onSortCmp} align="right" title="定版口径; 盘中快照就绪时显示实时估算" />
                       <SortTh label="累计收益" sortKey="pnl_pct" sort={sort} onSort={onSortCmp} align="right" />
-                      <SortTh label="最新日" sortKey="day_change_pct" sort={sort} onSort={onSortCmp} align="right" title="最近两个定版净值的涨跌" />
+                      <SortTh label="当日盈亏比例" sortKey="day_change_pct" sort={sort} onSort={onSortCmp} align="right" title="盘中按最新估值较上次结算计算；收盘后显示定版净值涨跌" />
                       <SortTh label="已实现" sortKey="realized_pnl" sort={sort} onSort={onSortCmp} align="right" title="FIFO 回合已落袋盈亏 (含费用)" />
                       <SortTh label="回撤" sortKey="max_drawdown" sort={sort} onSort={onSortCmp} align="right" title="定版净值序列最大回撤" />
                       <SortTh label="胜率" sortKey="win_rate" sort={sort} onSort={onSortCmp} align="right" />
@@ -1730,6 +1733,8 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                     {sorted.map((r, i) => {
                       const open = expanded === r.account
                       const binding = executionByAccount.get(r.account)
+                      const dayPct = cmpDayPnl(r)
+                      const dayPnl = r.day_pnl
                       return (
                         <Fragment key={r.account}>
                           <tr
@@ -1775,9 +1780,13 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                               </span>
                             </td>
                             <td className="py-2 text-right font-mono tabular">
-                              {r.day_change_pct != null
-                                ? <span className={priceColorClass(r.day_change_pct / 100)}>{fmtPct(r.day_change_pct / 100)}</span>
-                                : <span className="text-muted">—</span>}
+                              {dayPct != null ? (
+                                <span className={priceColorClass(dayPct)} title={dayPnl ? `${dayPnl.as_of} · ${dayPnl.baseline_date ? `基准 ${dayPnl.baseline_date} 收盘资产` : '基准 开户资金'}` : undefined}>
+                                  {fmtPct(dayPct / 100)}
+                                  {dayPnl?.source === 'estimate' && <span className="ml-1 font-sans text-[9px] text-accent">估</span>}
+                                  {dayPnl?.source === 'settled' && <span className="block text-[9px] text-muted">{dayPnl.as_of.slice(5)} 定版</span>}
+                                </span>
+                              ) : <span className="text-muted">—</span>}
                             </td>
                             <td className={cn('py-2 text-right font-mono tabular', priceColorClass(r.realized_pnl ?? 0))}>
                               {(r.realized_pnl ?? 0) >= 0 ? '+' : ''}{fmtMoney(r.realized_pnl ?? 0, 0)}
@@ -2254,6 +2263,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
   const nav = navQ.data?.nav ?? []
   const stats = statsQ.data
   const pnlPct = ov.initial_cash && ov.initial_cash > 0 ? ((ov.total_pnl ?? 0) / ov.initial_cash) * 100 : 0
+  const dayPnl = ov.day_pnl
 
   /** 导出全部成交台账 CSV (带 BOM, Excel 可直接打开); 口径与页面「成交台账」一致 */
   const exportTradesCsv = () => {
@@ -2326,7 +2336,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
       </div>
       <div>
         {/* 总览卡片 */}
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 2xl:grid-cols-5">
           <StatCard label="总资产 (虚拟)" value={fmtMoney(ov.total)} icon={Wallet} iconCls="text-accent" />
           <StatCard label="现金" value={fmtMoney(ov.cash)} icon={Banknote} iconCls="text-muted" />
           <StatCard label="持仓市值" value={fmtMoney(ov.market_value)} icon={PieChart} iconCls="text-muted" />
@@ -2336,6 +2346,16 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
             valueClass={priceColorClass((ov.total_pnl ?? 0) / (ov.initial_cash || 1))}
             icon={TrendingUp}
             iconCls={priceColorClass((ov.total_pnl ?? 0) / (ov.initial_cash || 1))}
+          />
+          <StatCard
+            label="当日盈亏比例"
+            value={fmtPct(dayPnl == null ? null : dayPnl.pct / 100)}
+            valueClass={priceColorClass(dayPnl?.pct)}
+            sub={dayPnl
+              ? `${dayPnl.as_of.slice(5)} · ${dayPnl.source === 'estimate' ? '盘中估算' : dayPnl.source === 'cash' ? '现金结余' : '收盘定版'} · ${dayPnl.amount > 0 ? '+' : ''}${fmtMoney(dayPnl.amount)} 元`
+              : '暂无可用的当日估值或结算基准'}
+            icon={TrendingUp}
+            iconCls={priceColorClass(dayPnl?.pct)}
           />
         </div>
 

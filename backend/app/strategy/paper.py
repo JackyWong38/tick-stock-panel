@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import shutil
 import threading
@@ -1321,17 +1322,81 @@ def load_nav(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]
     return out
 
 
+def recent_nav(data_dir: Path, account_id: str) -> list[dict]:
+    """Read only the tail of the date-sorted settlement file for intraday requests."""
+    path = _nav_dir(data_dir, account_id) / "daily.jsonl"
+    try:
+        with path.open("rb") as source:
+            size = source.seek(0, 2)
+            start = max(0, size - 4096)
+            source.seek(start)
+            if start:
+                source.readline()
+            lines = source.read().splitlines()
+    except FileNotFoundError:
+        return []
+    rows = []
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+            if isinstance(row, dict) and isinstance(row.get("date"), str):
+                rows.append(row)
+                if len(rows) == 2:
+                    break
+        except (ValueError, UnicodeError):
+            continue
+    return list(reversed(rows))
+
+
+def day_pnl(acc: dict, nav_rows: list[dict], day: str, current_equity: float | None = None) -> dict | None:
+    """Mark against the last earlier settlement, with initial cash on the opening day."""
+    settled = [row for row in nav_rows if row["date"] <= day]
+    source = "estimate"
+    if current_equity is None:
+        if not settled:
+            return None
+        last = settled.pop()
+        day, current_equity = last["date"], last.get("nav")
+        source = "settled"
+
+    previous = next((row for row in reversed(settled) if row["date"] < day), None)
+    if previous is None and day != str(acc.get("created_at") or "")[:10]:
+        return None
+    baseline = previous.get("nav") if previous else acc["initial_cash"]
+    try:
+        opening, equity = float(baseline), float(current_equity)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(opening) and opening > 0 and math.isfinite(equity)):
+        return None
+    change = equity - opening
+    return {
+        "as_of": day,
+        "baseline_date": previous["date"] if previous else None,
+        "amount": round(change, 2),
+        "pct": round(change / opening * 100, 2) or 0.0,
+        "source": source,
+    }
+
+
+def valuation_session(now: datetime) -> bool:
+    """Keep the morning mark visible during the A-share lunch break."""
+    return in_continuous_session(now) or (now.weekday() < 5 and _time(11, 30) <= now.time() < _time(13))
+
+
 def intraday_quote_marks(quote_service, holdings: dict[str, str]) -> dict[str, tuple[float, int]]:
     """Read a recent unadjusted quote per held symbol from the shared quote cache."""
     now = cn_now()
-    if quote_service is None or not holdings or not in_continuous_session(now):
+    if quote_service is None or not holdings or not valuation_session(now):
         return {}
     by_asset: dict[str, list[str]] = {}
     for symbol, asset in holdings.items():
         by_asset.setdefault(asset, []).append(symbol)
     now_ms = int(now.timestamp() * 1000)
-    # Use the same freshness window as the intraday follow engine.
-    earliest = now_ms - 90_000
+    if in_continuous_session(now):
+        earliest = now_ms - 90_000
+    else:
+        earliest = int(datetime.combine(now.date(), _time(11, 25), tzinfo=CN_TZ).timestamp() * 1000)
     marks: dict[str, tuple[float, int]] = {}
     for asset, symbols in by_asset.items():
         try:

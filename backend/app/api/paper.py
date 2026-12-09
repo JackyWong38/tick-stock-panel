@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.parquet import parquet_glob
+from app.services import trading_day
 from app.strategy import paper
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,15 @@ def _held_symbols(positions: dict[str, dict]) -> dict[str, str]:
     return {sym: pos.get("asset_type") or "stock" for sym, pos in positions.items() if pos.get("qty", 0) > 0}
 
 
+def _current_day_pnl(data_dir: Path, ov: dict, acc: dict, day: str, valuation_open: bool) -> dict | None:
+    cash_only = valuation_open and acc.get("status") == "active" and not ov["holdings"]
+    equity = ov["total"] if ov["estimating"] or cash_only else None
+    result = paper.day_pnl(acc, paper.recent_nav(data_dir, ov["account_id"]), day, equity)
+    if result is not None and cash_only:
+        result["source"] = "cash"
+    return result
+
+
 def _account_overview(request: Request, acc_id: str) -> dict:
     data_dir = _data_dir(request)
     acc = paper.get_account(data_dir, acc_id)
@@ -150,6 +160,9 @@ def _account_overview(request: Request, acc_id: str) -> dict:
     closes = paper.latest_close_prices(data_dir, missing) if missing else {}
     ov = paper.portfolio_view(acc_id, acc, positions, closes, live_quotes=marks)
     ov["fees"] = {k: acc[k] for k in ("commission_pct", "stamp_tax_pct", "slippage_bps")}
+    now = paper.cn_now()
+    valuation_open = paper.valuation_session(now) and trading_day.cached_verdict(now) is not False
+    ov["day_pnl"] = _current_day_pnl(data_dir, ov, acc, now.date().isoformat(), valuation_open)
     return ov
 
 
@@ -265,19 +278,21 @@ def _live_valuation(ov: dict) -> dict:
 
 @router.get("/valuations")
 def live_valuations(request: Request):
-    """Lightweight live overlay for the account leaderboard. No NAV or trade statistics."""
+    """Live overlay for the leaderboard. Only read recent settlements for the daily baseline."""
     data_dir = _data_dir(request)
     qs = getattr(request.app.state, "quote_service", None)
     if qs is None:
         return {"accounts": []}
+    now = paper.cn_now()
+    if not paper.valuation_session(now) or trading_day.cached_verdict(now) is False:
+        return {"accounts": []}
+    day = now.date().isoformat()
     accounts = list(_portfolios(data_dir, active_only=True))
     held = {sym: asset for _, _, positions in accounts for sym, asset in _held_symbols(positions).items()}
     marks = paper.intraday_quote_marks(qs, held)
-    if not marks:
-        return {"accounts": []}
     marked_accounts = [
         (acc_id, acc, positions) for acc_id, acc, positions in accounts
-        if marks.keys() & positions.keys()
+        if marks.keys() & positions.keys() or not _held_symbols(positions)
     ]
     missing = {
         sym: asset for _, _, positions in marked_accounts
@@ -287,8 +302,9 @@ def live_valuations(request: Request):
     rows = []
     for acc_id, acc, positions in marked_accounts:
         ov = paper.portfolio_view(acc_id, acc, positions, closes, live_quotes=marks)
-        if ov["estimating"]:
-            rows.append({"account": acc_id, **_live_valuation(ov)})
+        today_pnl = _current_day_pnl(data_dir, ov, acc, day, True)
+        if ov["estimating"] or today_pnl is not None:
+            rows.append({"account": acc_id, **_live_valuation(ov), "day_pnl": today_pnl})
     return {"accounts": rows}
 
 
@@ -309,6 +325,7 @@ def compare_accounts(request: Request):
     held = {sym: asset for _, _, positions in accounts for sym, asset in _held_symbols(positions).items()}
     close_prices = paper.latest_close_prices(data_dir, held) if held else {}
     marks = paper.intraday_quote_marks(qs, held)
+    day = paper.cn_now().date().isoformat()
 
     rows = []
     for acc_id, acc, positions in accounts:
@@ -346,6 +363,7 @@ def compare_accounts(request: Request):
             "created_at": acc.get("created_at"),
             "last_nav_date": nav_rows[-1]["date"] if nav_rows else None,
             "day_change_pct": day_change_pct,
+            "day_pnl": paper.day_pnl(acc, nav_rows[-2:], day),
             "auto_rules": [
                 {
                     "name": r.get("name"),

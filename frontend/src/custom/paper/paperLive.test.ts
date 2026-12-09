@@ -45,3 +45,20 @@ it('keeps legacy /compare live fields when the lean endpoint is unavailable', ()
     live_pnl_pct: 5,
   })
 })
+
+it('shows live and cash day returns while preserving dated settled values for other accounts', () => {
+  const settled = { as_of: '2026-12-08', baseline_date: '2026-12-07', amount: 10, pct: 1, source: 'settled' } as const
+  const live = { as_of: '2026-12-09', baseline_date: '2026-12-08', amount: -5, pct: -0.5, source: 'estimate' } as const
+  const cash = { ...live, amount: 0, pct: 0, source: 'cash' } as const
+  const merged = mergePaperLiveValuations(
+    [{ ...row('alpha'), day_pnl: settled }, { ...row('beta'), day_pnl: settled }, { ...row('gamma'), day_pnl: settled }],
+    [
+      { account: 'alpha', live_total: 1005, live_pnl_pct: 0.5, day_pnl: live },
+      { account: 'beta', live_total: null, live_pnl_pct: null, day_pnl: cash },
+    ],
+    true,
+  )
+
+  expect(merged.map(item => item.day_pnl)).toEqual([live, cash, settled])
+  expect(merged.map(item => item.estimating)).toEqual([true, false, false])
+})
