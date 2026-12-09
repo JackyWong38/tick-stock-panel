@@ -2382,6 +2382,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                       <th className="py-1.5 text-right font-normal">现价</th>
                       <th className="py-1.5 text-right font-normal">市值</th>
                       <th className="py-1.5 text-right font-normal">盈亏</th>
+                      <th className="py-1.5 text-right font-normal" title="昨仓按昨收、今仓按含买入费用的成交成本估算；只统计当前剩余持仓">当日盈亏</th>
                     </tr>
                   </thead>
                   <tbody className="font-mono">
@@ -2408,6 +2409,11 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                         <td className="py-1.5 text-right">{fmtMoney(h.market_value, 0)}</td>
                         <td className={cn('py-1.5 text-right', priceColorClass(h.pnl))}>
                           {(h.pnl >= 0 ? '+' : '') + fmtMoney(h.pnl, 0)} ({fmtPct(h.pnl_pct / 100)})
+                        </td>
+                        <td className={cn('py-1.5 text-right whitespace-nowrap', h.daily_pnl == null ? 'text-muted' : priceColorClass(h.daily_pnl))}>
+                          {h.daily_pnl == null
+                            ? '--'
+                            : `${h.daily_pnl >= 0 ? '+' : ''}${fmtMoney(h.daily_pnl, 2)} (${fmtPct(h.daily_pnl_pct == null ? null : h.daily_pnl_pct / 100)})`}
                         </td>
                       </tr>
                     ))}

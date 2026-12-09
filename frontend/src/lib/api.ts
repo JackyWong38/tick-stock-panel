@@ -1557,6 +1557,8 @@ export interface PaperHolding {
   market_value: number
   pnl: number
   pnl_pct: number
+  daily_pnl?: number | null
+  daily_pnl_pct?: number | null
   available_qty: number
   quote_at_ms?: number | null
 }

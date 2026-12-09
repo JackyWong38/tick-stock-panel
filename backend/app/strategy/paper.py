@@ -669,6 +669,9 @@ def replay_positions(
                 lot["qty"] = round(lot["qty"] * factor, 6)
             pos["qty"] = round(pos["qty"] * factor, 6)
             pos["avg_cost"] = round(pos["avg_cost"] / factor, 6) if factor else 0.0
+            for lot in pos["lots"]:
+                if lot.get("unit_cost") is not None:
+                    lot["unit_cost"] = round(lot["unit_cost"] / factor, 6) if factor else 0.0
             pos["available_qty"] = round(sum(lot["qty"] for lot in pos["lots"]), 6)
             continue
         side, qty, price, fee = f["side"], int(f["qty"]), float(f["price"]), float(f.get("fee", 0))
@@ -681,7 +684,11 @@ def replay_positions(
             total_cost = pos["avg_cost"] * pos["qty"] + qty * price + fee
             pos["qty"] += qty
             pos["avg_cost"] = round(total_cost / pos["qty"], 6) if pos["qty"] else 0.0
-            pos["lots"].append({"date": f.get("date", ""), "qty": qty})
+            pos["lots"].append({
+                "date": f.get("date", ""), "qty": qty,
+                # 当日持仓盈亏需要按本次成交成本核算，不能使用跨批次混合均价。
+                "unit_cost": round(price + fee / qty, 6) if qty else 0.0,
+            })
         else:
             cash += qty * price - fee
             pos = positions.get(symbol)
@@ -1255,6 +1262,111 @@ def latest_close_prices(
             close = row.get("close")
             if close is not None and float(close) > 0:
                 out[str(row["symbol"])] = float(close)
+    return out
+
+
+def daily_close_prices(
+    data_dir: Path,
+    symbols: dict[str, str],
+    day: str,
+    *,
+    before: bool = False,
+) -> dict[str, float]:
+    """批量读取指定交易日收盘价，或指定日期之前最近一个收盘价。"""
+    by_asset: dict[str, list[str]] = {}
+    for symbol, asset_type in symbols.items():
+        if symbol:
+            by_asset.setdefault(asset_type or "stock", []).append(symbol)
+    out: dict[str, float] = {}
+    target_day = _date.fromisoformat(day)
+    for asset_type, asset_symbols in by_asset.items():
+        base = _daily_path(data_dir, asset_type)
+        if not base.exists():
+            continue
+        try:
+            dates = pl.col("date") < target_day if before else pl.col("date") == target_day
+            df = (
+                scan_daily_parquet(parquet_glob(base))
+                .filter(pl.col("symbol").is_in(sorted(set(asset_symbols))) & dates)
+                .select(["symbol", "date", "close"])
+                .sort(["symbol", "date"])
+                .group_by("symbol")
+                .agg(pl.col("close").drop_nulls().last().alias("close"))
+                .collect()
+            )
+        except (OSError, pl.exceptions.PolarsError, ValueError) as e:
+            logger.warning("paper daily_close_prices failed (%s, before=%s): %s", asset_type, before, e)
+            continue
+        for row in df.iter_rows(named=True):
+            close = row.get("close")
+            if close is not None and math.isfinite(float(close)) and float(close) > 0:
+                out[str(row["symbol"])] = float(close)
+    return out
+
+
+def holding_day_pnl(
+    data_dir: Path,
+    positions: dict[str, dict],
+    live_quotes: dict[str, tuple[float, int]],
+    day: str,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+) -> dict[str, tuple[float | None, float | None]]:
+    """按当前仍持有的 FIFO 批次返回当日盈亏；价格依据不全时返回空值。"""
+    held = {s: p for s, p in positions.items() if p.get("qty", 0) > 0}
+    if not held:
+        return {}
+
+    lots_by_symbol = {s: p.get("lots", []) for s, p in held.items()}
+    # 旧版 positions.json 没有逐批次成本时，从成交台账重放还原今买成本。
+    if any(
+        lot.get("date") == day and lot.get("unit_cost") is None
+        for lots in lots_by_symbol.values() for lot in lots
+    ):
+        replayed, _ = replay_positions(data_dir, account_id=account_id)
+        lots_by_symbol = {s: replayed.get(s, {}).get("lots", []) for s in held}
+
+    previous_close = daily_close_prices(
+        data_dir,
+        {s: p.get("asset_type", "stock") for s, p in held.items()
+         if any(lot.get("date", "") < day for lot in lots_by_symbol.get(s, []))},
+        day,
+        before=True,
+    )
+    today_close = daily_close_prices(
+        data_dir, {s: p.get("asset_type", "stock") for s, p in held.items() if s not in live_quotes}, day,
+    )
+
+    out: dict[str, tuple[float | None, float | None]] = {}
+    for symbol in held:
+        lots = lots_by_symbol.get(symbol, [])
+        if not lots or any(lot.get("date", "") > day for lot in lots):
+            out[symbol] = (None, None)
+            continue
+        mark = live_quotes.get(symbol)
+        current = float(mark[0]) if mark is not None else today_close.get(symbol)
+        if current is None or not math.isfinite(current) or current <= 0:
+            out[symbol] = (None, None)
+            continue
+        amount = basis_value = 0.0
+        valid = True
+        for lot in lots:
+            qty = float(lot.get("qty", 0))
+            if qty <= 0:
+                continue
+            if lot.get("date", "") < day:
+                basis = previous_close.get(symbol)
+            else:
+                basis = lot.get("unit_cost")
+            if basis is None or not math.isfinite(float(basis)) or float(basis) <= 0:
+                valid = False
+                break
+            basis = float(basis)
+            basis_value += qty * basis
+            amount += qty * (current - basis)
+        if not valid or basis_value <= 0:
+            out[symbol] = (None, None)
+            continue
+        out[symbol] = (round(amount, 2), round(amount / basis_value * 100, 2))
     return out
 
 

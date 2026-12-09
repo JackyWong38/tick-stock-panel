@@ -308,3 +308,56 @@ def test_live_valuations_are_empty_outside_session(client, monkeypatch):
     monkeypatch.setattr(paper, "cn_now", lambda: datetime(2026, 12, 8, 12, tzinfo=paper.CN_TZ))
     assert client.get("/api/paper/valuations").json() == {"accounts": []}
     assert client.get("/api/paper/overview").json()["estimating"] is False
+
+
+def test_holding_daily_pnl_uses_remaining_yesterday_and_today_lots(client, monkeypatch, tmp_path):
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=paper.CN_TZ)
+    monkeypatch.setattr(paper, "cn_now", lambda: now)
+    monkeypatch.setattr(paper, "intraday_quote_marks", lambda _qs, _held: {})
+    client.post("/api/paper/account", json={"initial_cash": 100_000})
+
+    fills = [
+        ("600000.SH", "2026-12-07", "buy", 300, 10.0, 0.0),
+        # FIFO sells reduce yesterday's lot; today's buy remains separately costed.
+        ("600000.SH", "2026-12-08", "sell", 100, 11.5, 0.0),
+        ("600000.SH", "2026-12-08", "buy", 100, 12.0, 10.0),
+        ("600001.SH", "2026-12-07", "buy", 100, 10.0, 0.0),
+        ("600003.SH", "2026-12-07", "buy", 100, 10.0, 0.0),
+        # A same-day-only position needs no prior close.
+        ("600002.SH", "2026-12-08", "buy", 100, 20.0, 10.0),
+    ]
+    for seq, (symbol, day, side, qty, price, fee) in enumerate(fills, start=1):
+        paper._append_fill(tmp_path, {
+            "seq": seq, "date": day, "symbol": symbol, "asset_type": "stock",
+            "side": side, "qty": qty, "price": price, "fee": fee, "kind": "fill",
+        })
+    paper.rebuild_positions(tmp_path)
+    monkeypatch.setattr(paper, "latest_close_prices", lambda _dir, symbols: {
+        "600000.SH": 13.0, "600001.SH": 12.0, "600002.SH": 21.0, "600003.SH": 12.0,
+    })
+
+    def daily_closes(_dir, symbols, day, *, before=False):
+        assert day == "2026-12-08"
+        if before:
+            return {symbol: 11.0 for symbol in symbols if symbol == "600000.SH"}
+        return {symbol: price for symbol, price in {
+            "600000.SH": 13.0, "600002.SH": 21.0, "600003.SH": 12.0,
+        }.items() if symbol in symbols}
+
+    monkeypatch.setattr(paper, "daily_close_prices", daily_closes)
+
+    overview = client.get("/api/paper/overview").json()
+    holdings = {row["symbol"]: row for row in overview["holdings"]}
+    assert holdings["600000.SH"]["qty"] == 300
+    assert holdings["600000.SH"]["daily_pnl"] == 490.0
+    assert holdings["600000.SH"]["daily_pnl_pct"] == 14.37
+    # No current-day quote/bar: leave the daily fields blank even though portfolio
+    # valuation can still use its existing latest-price fallback.
+    assert holdings["600001.SH"]["daily_pnl"] is None
+    assert holdings["600001.SH"]["daily_pnl_pct"] is None
+    # A current mark without the required previous close is also not estimable.
+    assert holdings["600003.SH"]["daily_pnl"] is None
+    assert holdings["600003.SH"]["daily_pnl_pct"] is None
+    assert holdings["600002.SH"]["daily_pnl"] == 90.0
+    assert holdings["600002.SH"]["daily_pnl_pct"] == 4.48
+    assert client.get("/api/paper/positions").json()["holdings"] == overview["holdings"]

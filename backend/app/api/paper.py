@@ -159,10 +159,20 @@ def _account_overview(request: Request, acc_id: str) -> dict:
     missing = {sym: asset for sym, asset in held.items() if sym not in marks}
     closes = paper.latest_close_prices(data_dir, missing) if missing else {}
     ov = paper.portfolio_view(acc_id, acc, positions, closes, live_quotes=marks)
-    ov["fees"] = {k: acc[k] for k in ("commission_pct", "stamp_tax_pct", "slippage_bps")}
     now = paper.cn_now()
     valuation_open = paper.valuation_session(now) and trading_day.cached_verdict(now) is not False
     ov["day_pnl"] = _current_day_pnl(data_dir, ov, acc, now.date().isoformat(), valuation_open)
+    holding_day = now.date().isoformat()
+    if not valuation_open and ov["day_pnl"] is not None:
+        holding_day = ov["day_pnl"]["as_of"]
+    holding_day_pnl = paper.holding_day_pnl(
+        data_dir, positions, marks, holding_day, acc_id,
+    )
+    for holding in ov["holdings"]:
+        holding["daily_pnl"], holding["daily_pnl_pct"] = holding_day_pnl.get(
+            holding["symbol"], (None, None),
+        )
+    ov["fees"] = {k: acc[k] for k in ("commission_pct", "stamp_tax_pct", "slippage_bps")}
     return ov
 
 
