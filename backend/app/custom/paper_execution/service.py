@@ -547,6 +547,36 @@ class ExecutionService:
                         raise ValueError("缺少不复权价格，不能下单")
                     if context.current["date"].min() != day or context.current["date"].max() != day:
                         raise ValueError("策略输入日期不一致，已停止下单")
+                    if snapshot.get("paper_close_confirmed_only") and (
+                        "blc_inputs_ready" not in context.current.columns
+                        or context.current["blc_inputs_ready"].dtype != pl.Boolean
+                        or not all(value is True for value in context.current["blc_inputs_ready"].to_list())
+                    ):
+                        try:
+                            exit_result = self.engine.run(
+                                snapshot["strategy_id"],
+                                context,
+                                pool=snapshot["symbols"],
+                                params=snapshot["params"],
+                                overrides=snapshot["overrides"],
+                            )
+                            check_revision(self.data_dir, self.engine, snapshot)
+                            self._daily_orders(
+                                state, exit_result, context.current, day.isoformat(),
+                                allow_entries=False,
+                            )
+                        except Exception as exit_exc:  # noqa: BLE001 — entry gating must not block safe local exits
+                            logger.debug(
+                                "paper close-confirmed exit-only evaluation unavailable for %s: %s",
+                                state["account"], type(exit_exc).__name__,
+                            )
+                        state.update(
+                            status="waiting",
+                            message="收盘确认所需的市场/题材输入尚未就绪，等待同步后重试",
+                        )
+                        state["checked_at"] = (fixed_now or cn_now()).isoformat()
+                        self._save(state)
+                        return
                     if (
                         self.engine.get(snapshot["strategy_id"]).execution_backend
                         != "matrix_native"
@@ -683,6 +713,17 @@ class ExecutionService:
                 custom_names.get(signal) or _signal_cn_name(signal)
                 for signal in signals
             ]
+        execution_constraints = None
+        gap_bounds = state["snapshot"].get("paper_open_gap_bounds")
+        if gap_bounds and side == "buy" and reason == "signal":
+            signal_date = datetime.fromisoformat(bar).date()
+            next_open = paper.next_trading_session(signal_date)
+            execution_constraints = {
+                "paper_open_gap_bounds": list(gap_bounds),
+                "paper_signal_close": float(price),
+                "paper_signal_date": bar,
+                "paper_next_open_date": next_open.isoformat() if next_open else None,
+            }
         order, error = paper.create_order(
             self.data_dir,
             symbol,
@@ -694,20 +735,21 @@ class ExecutionService:
             order_type=order_type,
             source=source,
             trade_reason=trade_reason,
+            execution_constraints=execution_constraints,
         )
         self._event(state, symbol, side, reason, error or "已提交委托", order)
         if order:
             orders.append(order)
         return order
 
-    def _daily_orders(self, state: dict, result, frame, day: str) -> None:
+    def _daily_orders(self, state: dict, result, frame, day: str, *, allow_entries: bool = True) -> None:
         snapshot = state["snapshot"]
         prices = {
             r["symbol"]: r["raw_close"] for r in frame.select("symbol", "raw_close").to_dicts()
         }
         if result.as_of.isoformat() != day:
             raise ValueError("策略结果日期不一致")
-        entries = {r["symbol"] for r in result.entry_signal_hits}
+        entries = {r["symbol"] for r in result.entry_signal_hits} if allow_entries else set()
         exits = {r["symbol"] for r in result.exit_signal_hits}
         entry_signals = {
             str(row["symbol"]): list(row.get("signals") or [])
@@ -802,6 +844,8 @@ class ExecutionService:
             available = max(0.0, acc["cash"] - reserved)
             capacity = max(0.0, equity * snapshot["max_exposure_pct"] - mv - reserved)
             target = equity * snapshot["max_exposure_pct"] / snapshot["max_positions"]
+            if snapshot.get("paper_max_position_pct") is not None:
+                target = min(target, equity * snapshot["paper_max_position_pct"])
             budget = min(available, capacity, target * len(selected))
             weights = (
                 [max(0.0, result.scores.get(s, 0.0)) for s in selected]
@@ -816,11 +860,14 @@ class ExecutionService:
             for symbol, weight in zip(selected, weights, strict=True):
                 allocation = min(budget * weight / total_weight, target, available, capacity)
                 price = prices[symbol]
+                budget_price = price
+                if snapshot.get("paper_open_gap_bounds"):
+                    budget_price *= 1 + snapshot["paper_open_gap_bounds"][1]
                 # 留出真实佣金和滑点，避免满额委托被资金预检整体拒绝。
                 qty = paper.qty_from_amount(
                     max(0.0, allocation - paper.MIN_COMMISSION)
                     / (1 + acc["commission_pct"] + acc["slippage_bps"] / 10000),
-                    price,
+                    budget_price,
                 )
                 if qty <= 0:
                     self._event(state, symbol, "buy", "signal", "预算不足一手，未下单")

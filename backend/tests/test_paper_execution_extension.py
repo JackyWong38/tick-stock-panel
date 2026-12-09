@@ -562,6 +562,48 @@ def test_preview_revision_prevents_stale_binding(env):
         env.service.bind("default", source, preview["revision"], now=NOW)
 
 
+def test_close_confirmed_waits_for_ready_inputs_then_caps_budget_at_max_open_gap(env):
+    env.path.write_text('''import polars as pl
+META = {"id": "demo", "name": "收盘确认", "params": [{"id": "threshold", "type": "float", "default": 8., "min": 0., "max": 20.}], "scoring": {}, "limit": 1,
+        "paper_close_confirmed_only": True, "paper_open_gap_bounds": [0.02, 0.05], "paper_max_position_pct": 0.2}
+BASIC_FILTER = {"enabled": False}
+ENTRY_SIGNALS = ["entry"]
+EXIT_SIGNALS = ["exit"]
+def filter(df, params):
+    return pl.col("close") > params["threshold"]
+''', encoding="utf-8")
+    env.engine.reload()
+    env.screener.frame = env.screener.frame.with_columns(pl.lit(False).alias("blc_inputs_ready"))
+    risk_tick = Mock()
+    env.service._risk_tick = risk_tick
+    source = {"config": {"strategy_id": "demo", "initial_capital": 100_000, "max_positions": 1}}
+    preview = env.service.preview(source)
+    assert preview["snapshot"]["paper_close_confirmed_only"] is True
+    assert preview["snapshot"]["paper_open_gap_bounds"] == [0.02, 0.05]
+    assert any("含端点" in item and "raw_open" in item for item in preview["differences"])
+    env.service.bind("default", source, preview["revision"], now=NOW)
+
+    env.service.tick(NOW)
+    waiting = env.service.get("default")
+    assert waiting["status"] == "waiting"
+    assert waiting["last_bar"] is None
+    assert paper.load_orders(env.root) == []
+    risk_tick.assert_called_once()
+
+    env.screener.frame = env.screener.frame.with_columns(pl.lit(True).alias("blc_inputs_ready"))
+    env.service.tick(NOW)
+    orders = paper.load_orders(env.root)
+    assert len(orders) == 1
+    constraints = orders[0]["execution_constraints"]
+    assert constraints["paper_signal_close"] == pytest.approx(10.0)
+    assert constraints["paper_signal_date"] == DAY.isoformat()
+    assert constraints["paper_open_gap_bounds"] == [0.02, 0.05]
+    worst_open_cost = orders[0]["qty"] * 10.5 * (1 + 5 / 10000) + paper.buy_fee(
+        orders[0]["qty"], 10.5 * (1 + 5 / 10000), paper.DEFAULT_COMMISSION_PCT
+    )
+    assert worst_open_cost <= 20_000
+
+
 def fill_buys(env, monkeypatch, day=27):
     from app.tickflow.repository import DataStore, KlineRepository
 

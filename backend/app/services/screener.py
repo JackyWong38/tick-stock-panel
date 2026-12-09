@@ -660,11 +660,26 @@ class ScreenerService:
                 notes.update(flow_notes)
             if sentiment_ids and history is not None:
                 features, themes_ready = scan_inputs.daily_sentiment_features(self.repo, current, history, as_of)
-                history = scan_inputs.join_dated(history, features)
+                from app.strategy.book_groups.leader_inputs import STRATEGY_ID, close_confirmation_features
+
+                matrix_features = features
+                if STRATEGY_ID in sentiment_ids:
+                    features, confirmation_notes = close_confirmation_features(self.repo, current, features, as_of)
+                    # The matrix stores numeric factors. Keep the actual readiness flag
+                    # Boolean in the current frame for the paper execution gate.
+                    matrix_features = features.with_columns(
+                        pl.col(name).cast(pl.Float32)
+                        for name in ("blc_inputs_ready", "blc_limit_up_verified", "blc_seal_ok")
+                        if name in features.columns
+                    )
+                    if confirmation_notes:
+                        notes[STRATEGY_ID] = confirmation_notes
+                history = scan_inputs.join_dated(history, matrix_features)
                 current = scan_inputs.join_dated(current, features)
                 has_book_matrix_features = True
                 if not themes_ready:
-                    notes.update({sid: ["目标日题材成分未就绪，题材确认条件保持待核验"] for sid in sentiment_ids})
+                    for sid in sentiment_ids:
+                        notes.setdefault(sid, []).append("目标日题材成分未就绪，题材确认条件保持待核验")
         # enriched 换代号: 供 engine.build_shared_matrix 的矩阵缓存做失效指纹
         # (取不到时 None → 缓存 fail-closed 不启用)
         try:

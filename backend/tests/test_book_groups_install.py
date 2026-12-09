@@ -12,7 +12,7 @@ from app.strategy.engine import StrategyEngine
 def test_combined_pack_imports_every_document_rule(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     groups = install.groups()
-    assert [len(group.strategy_ids) for group in groups] == [30, 11, 11]
+    assert [len(group.strategy_ids) for group in groups] == [30, 11, 12]
     uploads = [("book-groups.zip", install.build_pack(groups))]
     preview = inspect_resources(uploads)
     assert all(not entry["issues"] for entry in preview["entries"])
@@ -21,13 +21,15 @@ def test_combined_pack_imports_every_document_rule(tmp_path, monkeypatch):
         uploads, selected=[f"strategy:{sid}" for group in groups for sid in group.strategy_ids],
         overwrite=[], revision=preview["revision"], engine=engine,
     )
-    assert applied["counts"]["strategy"] == 52 and not engine.load_errors()
-    assert len(engine.list_strategies()) == 52
+    assert applied["counts"]["strategy"] == 53 and not engine.load_errors()
+    assert len(engine.list_strategies()) == 53
     assert engine.get("book_sentiment_e10").meta["timeframes"] == ["1m"]
     assert engine.get("book_sentiment_e06").meta["screener_only"] is True
     backtest = StrategyBacktestService(None, engine)
     with pytest.raises(ValueError, match="仅用于选股观察"):
         backtest._get_backtest_strategy("book_sentiment_e06")
+    with pytest.raises(ValueError, match="次日开盘价格校验"):
+        backtest._get_backtest_strategy("book_sentiment_e02_close_confirmation")
     assert backtest._get_backtest_strategy("book_wyckoff_w07").meta["id"] == "book_wyckoff_w07"
 
 

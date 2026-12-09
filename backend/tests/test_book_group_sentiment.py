@@ -8,6 +8,7 @@ import pytest
 from app.backtest.matrix import build_market_data_matrix
 from app.config import settings
 from app.services.resource_bundle import apply_resources, inspect_resources
+from app.strategy.book_groups.leader_confirmation import STRATEGY_ID as CONFIRMATION_ID
 from app.strategy.book_groups.sentiment import GROUP_NAME, STRATEGY_IDS, resources
 from app.strategy.book_groups.sentiment_rules import (
     SentimentMatrixStrategy,
@@ -32,9 +33,10 @@ def test_group_resources_are_python_sources_and_import_through_resource_api(tmp_
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     files = resources()
     assert len(STRATEGY_IDS) == 11
+    all_ids = (*STRATEGY_IDS, CONFIRMATION_ID)
     assert set(files) == {
         "_book_sentiment_rules.py",
-        *(f"{strategy_id}.py" for strategy_id in STRATEGY_IDS),
+        *(f"{strategy_id}.py" for strategy_id in all_ids),
     }
     for source in files.values():
         compile(source, "resource.py", "exec")
@@ -51,13 +53,13 @@ def test_group_resources_are_python_sources_and_import_through_resource_api(tmp_
     imported = apply_resources(
         uploads,
         engine=engine,
-        selected=[f"strategy:{strategy_id}" for strategy_id in STRATEGY_IDS],
+        selected=[f"strategy:{strategy_id}" for strategy_id in all_ids],
         overwrite=[],
         revision=preview["revision"],
     )
-    assert imported["counts"]["strategy"] == 11
+    assert imported["counts"]["strategy"] == 12
     assert not engine.load_errors()
-    for strategy_id in STRATEGY_IDS:
+    for strategy_id in all_ids:
         assert GROUP_NAME in engine.get(strategy_id).meta["tags"]
     assert engine.get("book_sentiment_e10").meta["timeframes"] == ["1m"]
     assert engine.get("book_sentiment_e10").filter_minute_history_fn is not None

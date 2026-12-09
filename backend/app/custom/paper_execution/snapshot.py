@@ -67,6 +67,18 @@ def number(value, name: str, low: float, high: float) -> float:
     return float(value)
 
 
+def _paper_open_gap_bounds(value) -> list[float] | None:
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError("paper_open_gap_bounds 必须是 [最小涨幅, 最大涨幅]")
+    low = number(value[0], "paper_open_gap_bounds 最小值", 0, 1)
+    high = number(value[1], "paper_open_gap_bounds 最大值", 0, 1)
+    if low > high:
+        raise ValueError("paper_open_gap_bounds 最小值不能大于最大值")
+    return [low, high]
+
+
 def _params(strategy, raw: dict) -> dict:
     definitions = {p["id"]: p for p in strategy.meta.get("params", [])}
     unknown = set(raw) - definitions.keys()
@@ -160,6 +172,17 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         raise ValueError("暂不支持研究策略跟单")
     if s.execution_backend == "composite":
         raise ValueError("暂不支持叠加策略跟单")
+    paper_close_confirmed_only = s.meta.get("paper_close_confirmed_only", False)
+    if not isinstance(paper_close_confirmed_only, bool):
+        raise ValueError("paper_close_confirmed_only 必须是布尔值")
+    if paper_close_confirmed_only and execution_mode != "close":
+        raise ValueError("该策略仅支持收盘确认后的日线模拟跟单")
+    paper_open_gap_bounds = _paper_open_gap_bounds(s.meta.get("paper_open_gap_bounds"))
+    if paper_open_gap_bounds is not None and not paper_close_confirmed_only:
+        raise ValueError("paper_open_gap_bounds 仅支持收盘确认策略")
+    paper_max_position_pct = s.meta.get("paper_max_position_pct")
+    if paper_max_position_pct is not None:
+        paper_max_position_pct = number(paper_max_position_pct, "paper_max_position_pct", 0.000001, 1)
     if minute_strategy and execution_mode != "intraday":
         raise ValueError("分钟策略仅支持盘中执行模式")
     timeframe = "1m" if minute_strategy else "1d"
@@ -340,6 +363,9 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         "max_positions": int(max_positions),
         "max_exposure_pct": number(raw.get("max_exposure_pct", 1.0), "最大敞口", 0, 1),
         "position_sizing": raw.get("position_sizing", "equal"),
+        "paper_close_confirmed_only": paper_close_confirmed_only,
+        "paper_open_gap_bounds": paper_open_gap_bounds,
+        "paper_max_position_pct": paper_max_position_pct,
         "dependencies": dependencies,
         "definition_revision": definition_revision(s),
         "source": source.get("label") or ("当前策略配置" if current else "回测配置"),
@@ -352,7 +378,26 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
 def execution_differences(snapshot: dict) -> list[str]:
     if snapshot.get("execution_mode") == "intraday" and snapshot.get("timeframe") == "1m":
         return MINUTE_INTRADAY_DIFFERENCES
-    return INTRADAY_DIFFERENCES if snapshot.get("execution_mode") == "intraday" else DIFFERENCES
+    differences = (
+        list(INTRADAY_DIFFERENCES)
+        if snapshot.get("execution_mode") == "intraday"
+        else list(DIFFERENCES)
+    )
+    if snapshot.get("paper_close_confirmed_only"):
+        differences.append("仅在当日行情及市场/题材输入完成同步后评估收盘信号；输入未就绪会等待并重试。")
+    bounds = snapshot.get("paper_open_gap_bounds")
+    if bounds:
+        differences.append(
+            f"买入只在次一交易日 raw_open 相对信号日 raw_close 涨幅含端点处于 "
+            f"{bounds[0] * 100:g}%–{bounds[1] * 100:g}% 时成交；越界、首个开盘缺少行情或涨停不可成交时取消，不跨后续开盘。"
+        )
+        differences.append("次一交易日由信号日收盘时已安装的交易日历确定；日历无法确认或错过该日时不成交。")
+        differences.append("开盘成交沿用现有盘后结算：按次一交易日 09:30 raw_open 计算，账本盘后写入；滑点、费用、T+1 与涨跌停规则仍生效。")
+    if snapshot.get("paper_max_position_pct") is not None:
+        differences.append(
+            f"单笔买入预算不超过总权益的 {snapshot['paper_max_position_pct'] * 100:g}%，并受账户敞口、现金和持仓数设置进一步限制。"
+        )
+    return differences
 
 
 def check_revision(data_dir: Path, engine, snapshot: dict) -> None:

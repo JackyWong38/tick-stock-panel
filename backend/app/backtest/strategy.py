@@ -886,6 +886,8 @@ class StrategyBacktestService:
         strategy = self.strategy_engine.get(strategy_id)
         if strategy.meta.get("screener_only"):
             raise ValueError("该策略仅用于选股观察，不能用观察候选模拟成交")
+        if strategy.meta.get("paper_close_confirmed_only"):
+            raise ValueError("该策略需要收盘封单证据和次日开盘价格校验，普通回测暂未支持")
         return strategy
 
     def __init__(

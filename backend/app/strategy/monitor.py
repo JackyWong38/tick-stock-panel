@@ -1240,6 +1240,8 @@ class MonitorRuleEngine:
             return []
         if s is None or getattr(s, "meta", {}).get("screener_only"):
             return []
+        if getattr(s, "meta", {}).get("paper_close_confirmed_only"):
+            return []
 
         # 运行策略: 复用当前 enriched DataFrame 跳过数据加载
         overrides = {}

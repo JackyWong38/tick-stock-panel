@@ -196,3 +196,84 @@ def test_naive_stamp_is_beijing_and_unparseable_stamp_keeps_old_behavior(data_di
     assert paper.settle_day(data_dir, DAY.isoformat())["filled"] == 1
     assert paper.get_order(data_dir, naive["id"])["status"] == "pending"
     assert paper.get_order(data_dir, broken["id"])["status"] == "filled"
+
+
+def _close_confirmed_order(data_dir: Path, signal_day: date, bounds=(0.02, 0.05)):
+    signal_close = 10.8
+    next_day = paper.next_trading_session(signal_day)
+    order, error = paper.create_order(
+        data_dir, SYM, "buy", qty=100, order_type="next_open", ref_price=signal_close,
+        execution_constraints={
+            "paper_open_gap_bounds": list(bounds), "paper_signal_close": signal_close,
+            "paper_signal_date": signal_day.isoformat(),
+            "paper_next_open_date": next_day.isoformat() if next_day else None,
+        },
+    )
+    assert error is None
+    return order
+
+
+@pytest.mark.parametrize("gap", [0.02, 0.05])
+def test_close_confirmed_open_gap_includes_both_endpoints(tmp_path, monkeypatch, gap):
+    next_day = paper.next_trading_session(DAY)
+    assert next_day is not None and next_day > DAY
+    bars = [(DAY - timedelta(days=1), 10.0, 10.0), (DAY, 10.2, 10.8),
+            (next_day, 10.8 * (1 + gap), 10.8 * (1 + gap))]
+    KlineRepository(DataStore(tmp_path)).append_daily(_frame(SYM, bars))
+    _freeze(monkeypatch, DAY, time(15, 5))
+    paper.create_account(tmp_path, 100_000)
+    order = _close_confirmed_order(tmp_path, DAY)
+
+    assert paper.settle_day(tmp_path, DAY.isoformat())["filled"] == 0
+    assert paper.settle_day(tmp_path, next_day.isoformat())["filled"] == 1
+    filled = paper.get_order(tmp_path, order["id"])
+    assert filled["ref_price"] == pytest.approx(10.8)
+    assert filled["fill_price"] == pytest.approx(paper.apply_slippage(10.8 * (1 + gap), "buy", 5.0))
+    assert filled["execution_at"] == f"{next_day.isoformat()}T09:30:00+08:00"
+
+
+@pytest.mark.parametrize("gap", [0.019, 0.051])
+def test_close_confirmed_open_gap_outside_bounds_expires(tmp_path, monkeypatch, gap):
+    next_day = paper.next_trading_session(DAY)
+    bars = [(DAY - timedelta(days=1), 10.0, 10.0), (DAY, 10.2, 10.8),
+            (next_day, 10.8 * (1 + gap), 10.8 * (1 + gap))]
+    KlineRepository(DataStore(tmp_path)).append_daily(_frame(SYM, bars))
+    _freeze(monkeypatch, DAY, time(15, 5))
+    paper.create_account(tmp_path, 100_000)
+    order = _close_confirmed_order(tmp_path, DAY)
+
+    assert paper.settle_day(tmp_path, next_day.isoformat())["expired"] == 1
+    expired = paper.get_order(tmp_path, order["id"])
+    assert expired["status"] == "expired"
+    assert ("低于允许下限" if gap < 0.02 else "高于允许上限") in expired["reason"]
+
+
+def test_close_confirmed_missed_session_does_not_fill_second_open(tmp_path, monkeypatch):
+    signal_day = date(2026, 9, 25)  # Friday; the exchange calendar points to Monday.
+    next_day = paper.next_trading_session(signal_day)
+    assert next_day == date(2026, 9, 28)
+    second_day = date(2026, 9, 29)
+    bars = [(signal_day - timedelta(days=1), 10.0, 10.0), (signal_day, 10.2, 10.8),
+            (next_day, 11.0, 11.0), (second_day, 11.0, 11.0)]
+    KlineRepository(DataStore(tmp_path)).append_daily(_frame(SYM, bars))
+    _freeze(monkeypatch, signal_day, time(15, 5))
+    paper.create_account(tmp_path, 100_000)
+    order = _close_confirmed_order(tmp_path, signal_day)
+
+    assert paper.settle_day(tmp_path, second_day.isoformat())["expired"] == 1
+    assert paper.get_order(tmp_path, order["id"])["status"] == "expired"
+    assert not paper.load_fills(tmp_path)
+
+
+def test_close_confirmed_limit_refusal_does_not_queue(tmp_path, monkeypatch):
+    next_day = paper.next_trading_session(DAY)
+    bars = [(DAY - timedelta(days=1), 10.0, 10.0), (DAY, 10.2, 10.8),
+            (next_day, 11.88, 11.88)]
+    KlineRepository(DataStore(tmp_path)).append_daily(_frame(SYM, bars))
+    _freeze(monkeypatch, DAY, time(15, 5))
+    paper.create_account(tmp_path, 100_000, queue_limit_orders=True)
+    order = _close_confirmed_order(tmp_path, DAY, bounds=(0.02, 0.15))
+
+    assert paper.settle_day(tmp_path, next_day.isoformat())["expired"] == 1
+    assert paper.get_order(tmp_path, order["id"])["status"] == "expired"
+    assert not paper.load_fills(tmp_path)

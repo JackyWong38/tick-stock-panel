@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from pprint import pformat
 
+from .leader_confirmation import STRATEGY_ID as CLOSE_CONFIRMATION_ID, render_strategy
+
 GROUP_NAME = "情绪流龙头战法"
 STRATEGY_IDS = tuple(f"book_sentiment_e{i:02d}" for i in range(1, 12))
 
@@ -74,4 +76,5 @@ def resources() -> dict[str, str]:
     for number, strategy_id in enumerate(STRATEGY_IDS, start=1):
         setup = f"E{number:02d}"
         result[f"{strategy_id}.py"] = _render_strategy(setup, strategy_id)
+    result[f"{CLOSE_CONFIRMATION_ID}.py"] = render_strategy()
     return result

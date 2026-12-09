@@ -35,8 +35,9 @@ import threading
 import uuid
 from copy import deepcopy
 from datetime import date as _date
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import time as _time
+from functools import lru_cache
 from pathlib import Path
 
 import polars as pl
@@ -501,6 +502,7 @@ def create_order(
     ref_price: float | None = None,
     source: str = "manual",
     trade_reason: dict | None = None,
+    execution_constraints: dict | None = None,
 ) -> tuple[dict | None, str | None]:
     """创建订单并校验。qty 与 amount 二选一 (amount 按参考价折算百股)。
 
@@ -587,6 +589,7 @@ def create_order(
             "trade_reason": deepcopy(trade_reason) if trade_reason is not None else {
                 "code": "manual_order", "label": "手动下单",
             } if source == "manual" else None,
+            "execution_constraints": deepcopy(execution_constraints) if execution_constraints is not None else None,
             "execution_date": None,
             "execution_at": None,
             "execution_time_kind": "unknown",
@@ -930,6 +933,10 @@ def _expire(data_dir: Path, order: dict, reason: str, account_id: str = DEFAULT_
 
 def _queue_or_expire(data_dir: Path, order: dict, acc: dict, reason: str, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     """涨跌停拒单处理: 排队开启 → 转 next_open 次日重试 (计顺延, 超限过期); 关 → 过期。"""
+    constraints = order.get("execution_constraints")
+    if isinstance(constraints, dict) and constraints.get("paper_open_gap_bounds") is not None:
+        _expire(data_dir, order, f"{reason}; 收盘确认买单只允许首个次日开盘, 不排队重试", account_id)
+        return
     postponed = int(order.get("postponed", 0))
     if acc.get("queue_limit_orders"):
         if postponed < MAX_POSTPONE_DAYS:
@@ -1129,6 +1136,83 @@ def _placed_after_price_time(order: dict, day: str) -> bool:
     return ts.time() >= price_time
 
 
+@lru_cache(maxsize=256)
+def next_trading_session(signal_date: _date) -> _date | None:
+    """Return the next exchange session known at the signal-day close."""
+    try:
+        from tivelo_market_cn.calendar import CNCalendar
+        from tivelo_market_cn.presets import compile_calendar, installed_calendar_presets
+
+        first = signal_date + timedelta(days=1)
+        last = min(first + timedelta(days=14), _date(first.year, 12, 31))
+        known_at = datetime.combine(signal_date, _time(15), tzinfo=CN_TZ)
+        for preset in installed_calendar_presets():
+            try:
+                version = compile_calendar(preset, venue_id="XSHG", start=first, end=last)
+                days = CNCalendar(version).trading_days(first, last, as_of=known_at)
+                if days:
+                    return days[0].trading_date
+            except Exception:  # noqa: BLE001 — unknown calendar versions cannot authorize a fill
+                continue
+    except Exception:  # noqa: BLE001 — without an authoritative calendar, fail closed
+        return None
+    return None
+
+
+def _close_open_gap_rejection(
+    data_dir: Path, order: dict, raw_open: float, day: str, account_id: str
+) -> str | None:
+    """Check a close-confirmed entry against its one permitted raw next open."""
+    constraints = order.get("execution_constraints")
+    if not isinstance(constraints, dict) or constraints.get("paper_open_gap_bounds") is None:
+        return None
+    if order.get("side") != "buy" or order.get("order_type") != "next_open":
+        return "收盘确认入场约束仅适用于次日开盘买单"
+    try:
+        signal_date = _date.fromisoformat(str(constraints["paper_signal_date"]))
+        next_open_date = _date.fromisoformat(str(constraints["paper_next_open_date"]))
+        signal_close = float(constraints["paper_signal_close"])
+        bounds = constraints["paper_open_gap_bounds"]
+        if (
+            not isinstance(bounds, (list, tuple))
+            or len(bounds) != 2
+            or isinstance(bounds[0], bool)
+            or isinstance(bounds[1], bool)
+        ):
+            raise ValueError
+        low, high = float(bounds[0]), float(bounds[1])
+        raw_open = float(raw_open)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "收盘确认开盘约束无效，已取消委托"
+    if (
+        not math.isfinite(signal_close)
+        or signal_close <= 0
+        or not math.isfinite(raw_open)
+        or raw_open <= 0
+        or not math.isfinite(low)
+        or not math.isfinite(high)
+        or low < 0
+        or high > 1
+        or low > high
+    ):
+        return "收盘确认开盘约束无效，已取消委托"
+    if _date.fromisoformat(day) <= signal_date:
+        return "收盘确认买单不能按信号日或更早开盘成交"
+    if _date.fromisoformat(day) != next_open_date:
+        return "委托不在信号日后的首个交易日开盘，已取消"
+    attempts = constraints.get("paper_open_attempts", 0)
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts != 0:
+        return "收盘确认买单已用完首个次日开盘机会，已取消委托"
+    constraints["paper_open_attempts"] = 1
+    save_order(data_dir, order, account_id)
+    gap = raw_open / signal_close - 1.0
+    if gap < low and not math.isclose(gap, low, rel_tol=0.0, abs_tol=1e-9):
+        return f"次日开盘涨幅 {gap * 100:.3f}% 低于允许下限 {low * 100:g}%，已取消委托"
+    if gap > high and not math.isclose(gap, high, rel_tol=0.0, abs_tol=1e-9):
+        return f"次日开盘涨幅 {gap * 100:.3f}% 高于允许上限 {high * 100:g}%，已取消委托"
+    return None
+
+
 def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
     """盘后管道阶段: 撮合顺延单 → 除权调整 → 定版净值。幂等 (重跑同日安全)。
 
@@ -1147,8 +1231,36 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
             key=_order_sort_key,
         )
         for order in pending_orders:
+            constraints = order.get("execution_constraints")
+            has_gap_bounds = (
+                isinstance(constraints, dict)
+                and constraints.get("paper_open_gap_bounds") is not None
+            )
+            if has_gap_bounds:
+                try:
+                    signal_day = _date.fromisoformat(str(constraints["paper_signal_date"]))
+                    next_open_date = _date.fromisoformat(str(constraints["paper_next_open_date"]))
+                except (KeyError, TypeError, ValueError):
+                    _expire(data_dir, order, "无法确认收盘信号后的首个交易日，已取消委托", account_id)
+                    summary["expired"] += 1
+                    continue
+                settle_date = _date.fromisoformat(day)
+                if next_open_date <= signal_day:
+                    _expire(data_dir, order, "收盘确认交易日历无效，已取消委托", account_id)
+                    summary["expired"] += 1
+                    continue
+                if settle_date < next_open_date:
+                    continue
+                if settle_date > next_open_date:
+                    _expire(data_dir, order, "已错过信号日后的首个交易日开盘，已取消委托", account_id)
+                    summary["expired"] += 1
+                    continue
             bar = read_daily_bar(data_dir, order["symbol"], order.get("asset_type", "stock"), day)
             if bar is None:
+                if has_gap_bounds:
+                    _expire(data_dir, order, "首个次日开盘缺少原始日线，已取消委托", account_id)
+                    summary["expired"] += 1
+                    continue
                 order["postponed"] = int(order.get("postponed", 0)) + 1
                 if order["postponed"] > MAX_POSTPONE_DAYS:
                     order["status"] = "expired"
@@ -1163,6 +1275,12 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
             # next_open 用开盘价; close 与 market 兜底用收盘价
             is_open = order["order_type"] == "next_open"
             raw = bar["open"] if is_open else bar["close"]
+            if has_gap_bounds:
+                rejection = _close_open_gap_rejection(data_dir, order, raw, day, account_id)
+                if rejection:
+                    _expire(data_dir, order, rejection, account_id)
+                    summary["expired"] += 1
+                    continue
             representative_time = _time(9, 30) if is_open else _time(15, 0)
             execution_at = datetime.combine(
                 _date.fromisoformat(day), representative_time, tzinfo=CN_TZ

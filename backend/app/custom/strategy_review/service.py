@@ -55,6 +55,8 @@ def _calendar(year: int) -> CNCalendar | None:
 def _timeframe(meta: dict) -> str | None:
     if meta.get("screener_only") or "stock" not in meta.get("asset_types", ["stock"]):
         return None
+    if meta.get("paper_close_confirmed_only"):
+        return None
     timeframes = meta.get("timeframes", ["1d"])
     if meta.get("execution_backend") == "minute_filter":
         return "1m" if "1m" in timeframes else None
@@ -158,6 +160,14 @@ class ReviewService:
                 ("last_run_date", "last_run_status", "last_error", "win_rate", "avg_return")
             )
             timeframe = _timeframe(meta)
+            message = item.get("last_error")
+            if timeframe is None:
+                if meta.get("screener_only"):
+                    message = "该策略仅用于选股观察"
+                elif meta.get("paper_close_confirmed_only"):
+                    message = "该策略的开盘价格约束由模拟盘验证"
+                else:
+                    message = "该策略的资产类型或周期暂不支持复盘"
             active.append(
                 item
                 | {
@@ -165,9 +175,7 @@ class ReviewService:
                     "name": meta.get("name") or sid,
                     "availability": "ready" if timeframe else "unsupported",
                     "timeframe": timeframe,
-                    "message": item.get("last_error")
-                    if timeframe
-                    else ("该策略仅用于选股观察" if meta.get("screener_only") else "该策略的资产类型或周期暂不支持复盘"),
+                    "message": message,
                 }
             )
         active.extend(

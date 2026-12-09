@@ -999,7 +999,7 @@ class StrategyEngine:
             )
 
         if s.execution_backend == "matrix_native":
-            return self._run_matrix_strategy(
+            result = self._run_matrix_strategy(
                 strategy_id,
                 s,
                 as_of,
@@ -1009,6 +1009,8 @@ class StrategyEngine:
                 context=context,
                 started_at=t0,
             )
+            result.warnings.extend(context.input_warnings.get(strategy_id, []))
+            return result
 
         if s.execution_backend == "composite":
             return self._run_composite_strategy(
