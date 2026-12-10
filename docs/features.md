@@ -246,6 +246,8 @@
 
 使用该区需要安装可选 Python 依赖 `futu`，并在 TSP 后端同一台电脑启动和登录 [富途 OpenD](https://openapi.futunn.com/futu-api-doc/quick/opend-base.html)。命令行环境可在 `backend` 运行 `uv sync --frozen --extra futu`，Windows 启动器也支持在 `.env` 设置 `BACKEND_EXTRAS=futu`。连接默认使用 `127.0.0.1:11111`，修改 OpenD 本机监听端口时可同时配置 `TSP_FUTU_OPEND_PORT`。查询通过行情接口，结果与投资框架和 AI 点评独立展示。
 
+Windows 的 `start-tsp.bat` 会从 `.venv/tools/futu-opend-*` 查找便携版 OpenD。若使用其他安装目录，可在 `.env` 设置 `TSP_FUTU_OPEND_EXE` 为可执行文件路径。OpenD 提示登录时在它自己的窗口操作。 `stop-tsp.bat` 会随面板关闭本次启动的 OpenD，已独立运行的实例可继续使用。
+
 ## AI 助手
 
 先在「设置 → AI 设置」验证模型连接，再从面板打开助手，也可使用 `⌘K` 或 `Ctrl+K`。查询结果可展开查看工具调用和返回内容。涉及写入的动作由确认卡和助手的授权设置控制。连接外部客户端见 [AI 接入指南](./ai-integration.md)。

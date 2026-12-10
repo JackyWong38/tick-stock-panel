@@ -23,6 +23,7 @@ param(
     # 进程重启, 也就不会反复做 1GB+ 的 enriched 全量预热。
     [switch]$NoReload,
     [switch]$Local,
+    [switch]$StartOpenD,
     [switch]$Stop
 )
 
@@ -165,6 +166,51 @@ function Log-Ok  ($m) { Write-Host "[dev] $m" -ForegroundColor Green }
 function Log-Warn($m) { Write-Host "[dev] $m" -ForegroundColor Yellow }
 function Log-Err ($m) { Write-Host "[dev] $m" -ForegroundColor Red }
 
+function Start-FutuOpenD {
+    if (Get-Process -Name 'FutuOpenD', 'OpenD' -ErrorAction SilentlyContinue) {
+        Log-Info 'OpenD is already running.'
+        return
+    }
+
+    try {
+        $path = $env:TSP_FUTU_OPEND_EXE
+        if (-not $path) { $path = Read-DotEnvValue $EnvFile 'TSP_FUTU_OPEND_EXE' }
+        if ($path) {
+            if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $Root $path }
+            $exe = Get-Item -LiteralPath $path
+            if ($exe.PSIsContainer) { throw 'TSP_FUTU_OPEND_EXE must point to the executable file.' }
+        } else {
+            $toolsDir = Join-Path $Root '.venv\tools'
+            $exe = Get-ChildItem -LiteralPath $toolsDir -Directory -Filter 'futu-opend-*' -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File -Recurse -Filter 'FutuOpenD.exe' } |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        }
+        if (-not $exe) {
+            Log-Warn 'OpenD was not found. Set TSP_FUTU_OPEND_EXE to its executable path.'
+            return
+        }
+
+        $arguments = @('-api_ip=127.0.0.1', '-no_monitor=1')
+        $port = $env:TSP_FUTU_OPEND_PORT
+        if (-not $port) { $port = Read-DotEnvValue $EnvFile 'TSP_FUTU_OPEND_PORT' }
+        if ($port) {
+            $portNumber = 0
+            if (-not [int]::TryParse($port, [ref]$portNumber) -or $portNumber -lt 1 -or $portNumber -gt 65535) {
+                throw 'TSP_FUTU_OPEND_PORT must be between 1 and 65535.'
+            }
+            $arguments += "-api_port=$portNumber"
+        }
+
+        # OpenD's console is interactive when the local configuration requires sign-in.
+        $process = Start-Process -FilePath $exe.FullName -WorkingDirectory $exe.DirectoryName `
+            -ArgumentList $arguments -WindowStyle Normal -PassThru
+        Log-Info "OpenD started (PID $($process.Id)). Complete sign-in in its console if prompted."
+        return $process
+    } catch {
+        Log-Warn "OpenD could not be started: $($_.Exception.Message)"
+    }
+}
+
 # ===== 1. Dependency check =====
 function Require-Cmd($cmd, $hint) {
     if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
@@ -286,7 +332,7 @@ Write-Host '|                                              |' -ForegroundColor B
 Write-Host "|  backend   http://${DisplayHost}:$BackendPort"  -ForegroundColor Blue
 Write-Host "|  frontend  http://${DisplayHost}:$FrontendPort" -ForegroundColor Blue
 Write-Host '|                                              |' -ForegroundColor Blue
-Write-Host '|  Ctrl-C closes both                          |' -ForegroundColor Blue
+Write-Host '|  Ctrl-C stops this session                   |' -ForegroundColor Blue
 Write-Host '+----------------------------------------------+' -ForegroundColor Blue
 Write-Host ''
 
@@ -335,7 +381,7 @@ function Cleanup-All {
     Log-Info 'shutting down...'
 
     # /T 结束整棵树 (uvicorn --reload 的父进程 + server 子进程 / pnpm + vite + esbuild)
-    foreach ($proc in @($backendProc, $frontendProc)) {
+    foreach ($proc in @($backendProc, $frontendProc, $openDProc)) {
         if ($proc -and -not $proc.HasExited) {
             $null = & cmd /c "taskkill /F /T /PID $($proc.Id) 2>nul"
         }
@@ -430,6 +476,7 @@ if ($Local) {
 }
 
 try {
+    $openDProc = if ($StartOpenD) { Start-FutuOpenD }
     # 每次启动重置本会话日志，后端自身的 backend.log 由应用轮转。
     foreach ($f in @($BackendOutLog, $BackendErrLog, $FrontendOutLog, $FrontendErrLog)) {
         Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue

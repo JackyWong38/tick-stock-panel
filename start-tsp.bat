@@ -8,7 +8,7 @@ if exist "%TSP_TOOLS%\" (
     set "npm_config_store_dir=%~dp0.venv\cache\pnpm"
 )
 set "UV_PYTHON=3.12"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0dev.ps1" -Local
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0dev.ps1" -Local -StartOpenD
 set "TSP_EXIT=%ERRORLEVEL%"
 if not "%TSP_EXIT%"=="0" pause
 exit /b %TSP_EXIT%
