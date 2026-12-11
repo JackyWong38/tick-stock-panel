@@ -98,6 +98,19 @@ function runButton(): HTMLButtonElement | undefined {
   return [...host.querySelectorAll('button')].find(b => b.textContent?.includes('运行回测'))
 }
 
+it('回测等待容量时显示排队状态和停止按钮', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(useBacktestTask).mockReturnValue({
+    id: 1, isPending: true, result: null, error: null, reconnecting: false,
+    progress: { phase: 'capacity_wait', day: 0, total: 0, date: '', equity: 0 },
+  })
+  await renderPage()
+  expect(host.textContent).toContain('已排队，等待计算容量')
+  expect(host.textContent).not.toContain('第 0/0 天')
+  expect([...host.querySelectorAll('button')].some(button => button.textContent?.trim() === '停止')).toBe(true)
+})
+
 it('叠加条件为空时隐藏回测过滤摘要', async () => {
   const { api } = await import('@/lib/api')
   vi.mocked(api.dataStatus).mockResolvedValue(busy)

@@ -1847,9 +1847,12 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   )
   const progress = backtestTask?.progress
   const progressPercent = progress && progress.total > 0 ? Math.min(100, progress.day / progress.total * 100) : null
-  const progressLabel = progress?.phase === 'dynamic_prepare' ? '正在读取原始日 K 和除权因子…'
-    : progress?.phase === 'dynamic_signals' ? '正在计算动态复权信号…'
-      : progress ? `回测中 · 第 ${progress.day}/${progress.total} 天 (${progress.date})` : '正在计算回测…'
+  const waitingForCapacity = progress?.phase === 'capacity_wait'
+  const progressLabel = waitingForCapacity ? '已排队，等待计算容量…'
+    : progress?.phase === 'preparing' ? '已获得计算容量，正在准备回测…'
+      : progress?.phase === 'dynamic_prepare' ? '正在读取原始日 K 和除权因子…'
+        : progress?.phase === 'dynamic_signals' ? '正在计算动态复权信号…'
+          : progress ? `回测中 · 第 ${progress.day}/${progress.total} 天 (${progress.date})` : '正在计算回测…'
 
   return (
     <div className="h-full min-h-0 overflow-hidden rounded-card border border-border bg-surface/80 grid grid-cols-1 xl:grid-cols-[18rem_minmax(0,1fr)]">
@@ -2572,7 +2575,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 <div className="mt-0.5 text-[11px] text-secondary">
                   {backtestTask?.reconnecting
                     ? '正在尝试恢复连接，若持续失败可停止后重试'
-                    : result ? '当前展示上次结果，完成后自动替换' : '正在加载回测数据…'}
+                    : waitingForCapacity ? '容量可用后自动开始，排队期间可以停止'
+                      : result ? '当前展示上次结果，完成后自动替换' : '正在加载回测数据…'}
                 </div>
               </div>
               {progressPercent !== null && (

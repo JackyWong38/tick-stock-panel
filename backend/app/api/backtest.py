@@ -540,6 +540,8 @@ _jobs_lock = threading.Lock()
 _JOB_TTL = 300  # 完成后保留 5 分钟
 _MAX_ACTIVE_JOBS = 32
 _MAX_FINISHED_JOBS = 16
+# 策略回测可取消及重连，等待时间与数据同步任务的默认上限对齐。
+_STRATEGY_CAPACITY_TIMEOUT_S = 1200
 
 
 def _drop_job(key: str) -> None:
@@ -617,7 +619,9 @@ def _start_job_thread(job: _BacktestJob, target) -> None:
         _finish_job(job, error="无法启动计算任务，请稍后重试")
 
 
-def _finish_job(job: _BacktestJob, *, result=None, error: str | None = None) -> None:
+def _finish_job(
+    job: _BacktestJob, *, result=None, error: str | None = None, retryable: bool = False,
+) -> None:
     """Publish the terminal state and proactively drop the reconnect entry after TTL."""
     finished_at = time.time()
     if result is not None and job.daily_data_revisions and job.daily_data_revisions != _daily_data_revisions():
@@ -628,7 +632,11 @@ def _finish_job(job: _BacktestJob, *, result=None, error: str | None = None) -> 
         job.error = error
         job.done = True
         job.finish_ts = finished_at
+        if retryable and _running_jobs.get(job.key) is job:
+            _drop_job(job.key)
     workload.record("backtest.task", "failed" if error else "completed")
+    if retryable:
+        return
 
     reference, key = weakref.ref(job), job.key
 
@@ -854,14 +862,23 @@ async def strategy_stream(
             def _run_backtest():
                 from app.services.heavy_job_limiter import (
                     HeavyJobCancelledError,
+                    HeavyJobLimitTimeoutError,
                     shared_heavy_job_limiter,
                 )
+                from app.services.shared_work import WorkBusyError
 
+                prep_progress = {"day": 0, "total": 0, "date": "", "equity": 0}
+                job.progress.append({**prep_progress, "phase": "capacity_wait"})
                 try:
                     with shared_heavy_job_limiter.slot(
                         "normal",
+                        timeout=_STRATEGY_CAPACITY_TIMEOUT_S,
                         cancel_event=job.cancel_event,
                     ):
+                        # 同步或修补可能在排队期间改变日K；绑定实际开算时的版本。
+                        if cfg.snapshot is None:
+                            job.daily_data_revisions = _daily_data_revisions()
+                        job.progress.append({**prep_progress, "phase": "preparing"})
                         task = make_worker_task("backtest", settings.data_dir, cfg)
                         workload.record("backtest.task", "executed")
                         result = run_worker_task(
@@ -872,6 +889,14 @@ async def strategy_stream(
                     _finish_job(job, result=result)
                 except HeavyJobCancelledError:
                     _finish_job(job, error="回测已取消")
+                except HeavyJobLimitTimeoutError:
+                    limit_minutes = _STRATEGY_CAPACITY_TIMEOUT_S // 60
+                    _finish_job(
+                        job, retryable=True,
+                        error=f"回测等待计算容量超过 {limit_minutes} 分钟，请在其他重任务结束或内存恢复后重试。",
+                    )
+                except WorkBusyError as exc:
+                    _finish_job(job, error=str(exc), retryable=True)
                 except Exception as e:
                     _finish_job(job, error=str(e))
 
@@ -911,6 +936,8 @@ async def strategy_stream(
                     msg = prog_list[cursor]
                     cursor += 1
                     yield f"event: progress\ndata: {json.dumps(msg, ensure_ascii=False, default=str)}\n\n"
+                if tick % 24 == 0:
+                    yield ": keepalive\n\n"
 
                 await asyncio.sleep(0.5)
 
