@@ -13,8 +13,9 @@ from app.custom.paper_execution.service import ExecutionService
 from app.data_providers.base import ProviderRequestError
 from app.enriched_generation import EnrichedGenerationUnavailableError
 from app.market_time import CN_TZ
-from app.services import kline_sync
+from app.services import daily_health, kline_sync
 from app.services.daily_health import DailyIntegrityError
+from app.services.data_integrity import IntegrityIssue
 from app.services.shared_work import WorkBusyError
 from app.strategy import config, paper, paper_auto
 from app.strategy.engine import StrategyDataContext, StrategyEngine
@@ -317,7 +318,43 @@ def test_transient_history_conflict_waits_then_retries_on_next_quote(env, monkey
     assert len(paper.load_orders(env.root)) == 2
 
 
-def test_known_daily_integrity_issue_still_blocks_execution(env, monkeypatch):
+def test_pending_index_repair_waits_without_orders_and_retries_after_repair(env, monkeypatch):
+    now = NOW.replace(hour=10, minute=15)
+    set_intraday_quotes(env, now)
+    bind_intraday(env)
+    previous = now.date() - timedelta(days=1)
+    daily_health.record_issues(env.root, [
+        IntegrityIssue(previous, "kline_index_daily", "snapshot", reason="盘后指数快照待重算"),
+    ])
+    real_context = env.screener.build_strategy_context
+
+    def guarded_context(engine, as_of, *args, **kwargs):
+        daily_health.assert_usable(env.root, "stock", end=as_of)
+        return real_context(engine, as_of, *args, **kwargs)
+
+    monkeypatch.setattr(env.screener, "build_strategy_context", guarded_context)
+    env.service.tick(now)
+    binding = env.service.get("default")
+    assert binding["enabled"] is True
+    assert binding["status"] == "waiting"
+    assert "指数日K" in binding["message"]
+    assert binding["last_bar"] is None
+    assert paper.load_orders(env.root) == []
+
+    daily_health.mark_enriched_ready(env.root, "index", start=previous, symbols=None)
+    env.service.tick(now + timedelta(seconds=10))
+    assert env.service.get("default")["status"] == "waiting"
+    assert paper.load_orders(env.root) == []
+
+    daily_health.complete(env.root, "index", start=previous, symbols=None)
+    next_tick = now + timedelta(seconds=15)
+    set_intraday_quotes(env, next_tick)
+    env.service.tick(next_tick)
+    assert env.service.get("default")["status"] == "running"
+    assert len(paper.load_orders(env.root)) == 2
+
+
+def test_unknown_daily_integrity_error_still_blocks_execution(env, monkeypatch):
     now = NOW.replace(hour=10, minute=15)
     set_intraday_quotes(env, now)
     bind_intraday(env)

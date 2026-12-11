@@ -114,6 +114,10 @@ class DailyIntegrityError(EnrichedGenerationUnavailableError):
     """已知原始日K异常或其依赖重算未完成, 与暂时正在发布区分。"""
 
 
+class DailyRepairPendingError(DailyIntegrityError):
+    """A recorded repair still blocks this read until all dependent data is ready."""
+
+
 def _path(root: Path) -> Path:
     return Path(root) / "user_data" / "daily_integrity_state.json"
 
@@ -181,7 +185,7 @@ def assert_usable(
                 or entry["symbol"] in symbols
             )
         ):
-            raise DailyIntegrityError(
+            raise DailyRepairPendingError(
                 f"{ASSET_LABELS[entry['asset_type']]}日K在 {entry['day']} 有未完成修补或重算, "
                 "请到 数据→自检/修补 完成后再计算"
             )

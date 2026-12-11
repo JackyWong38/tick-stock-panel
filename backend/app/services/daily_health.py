@@ -18,6 +18,9 @@ from tivelo_data.legacy.repository_state import (
     DailyIntegrityError as DailyIntegrityError,
 )
 from tivelo_data.legacy.repository_state import (
+    DailyRepairPendingError as DailyRepairPendingError,
+)
+from tivelo_data.legacy.repository_state import (
     _path,
     snapshot,
 )
