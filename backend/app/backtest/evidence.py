@@ -385,6 +385,8 @@ def _file_digest(path: Path) -> str | None:
 
 
 def runtime_version() -> dict:
+    from tivelo_backtest.legacy import simulator
+
     from app import __version__
 
     root = Path(__file__).resolve().parents[1]
@@ -398,6 +400,7 @@ def runtime_version() -> dict:
         name: _file_digest(root / name)  # 冻结发行版可能只携带字节码。
         for name in paths
     }
+    files["tivelo_backtest/legacy/simulator.py"] = _file_digest(Path(simulator.__file__))
     return {
         "application": __version__, "python": sys.version.split()[0],
         "polars": pl.__version__, "numpy": np.__version__,

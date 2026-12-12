@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { AutoscaleInfo, AutoscaleInfoProvider } from 'lightweight-charts'
 import type { StrategyBacktestResult } from '@/lib/api'
+import { getBenchmarkCoverage } from '../benchmarkCoverage'
 
 type Handler = (event: unknown) => void
 
@@ -60,6 +61,7 @@ vi.mock('@/lib/theme', () => ({ useChartTheme: () => ({ text: '#ccc', grid: '#33
 
 const mkResult = (p: Partial<StrategyBacktestResult> = {}): StrategyBacktestResult => ({
   run_id: 'r1',
+  config: { start: '2026-01-02', end: '2026-01-07' },
   equity_curve: [
     { date: '2026-01-02', value: 1_000_000, exposure: 0.8 },
     { date: '2026-01-05', value: 1_050_000, exposure: 1.0 },
@@ -74,7 +76,8 @@ const mkResult = (p: Partial<StrategyBacktestResult> = {}): StrategyBacktestResu
   ],
   benchmark_curve: [
     { date: '2026-01-02', close: 3200 },
-    { date: '2026-01-06', close: 3250 }, // 01-05 缺口 → whitespace
+    { date: '2026-01-05', close: 3230 },
+    { date: '2026-01-06', close: 3250 },
     { date: '2026-01-07', close: 3260 },
   ],
   stats: {},
@@ -106,7 +109,10 @@ afterEach(() => {
 async function render(result: StrategyBacktestResult) {
   const { StrategyNavChart } = await import('./StrategyNavChart')
   root ??= createRoot(host)
-  await act(async () => { root!.render(<StrategyNavChart result={result} />) })
+  const benchmarkComplete = getBenchmarkCoverage(
+    result.equity_curve, result.benchmark_curve, result.config?.start, result.config?.end,
+  ).status === 'complete'
+  await act(async () => { root!.render(<StrategyNavChart result={result} benchmarkComplete={benchmarkComplete} />) })
 }
 
 it('overlays position across the net value pane and starts drawdown at the upper edge', async () => {
@@ -134,12 +140,19 @@ it('overlays position across the net value pane and starts drawdown at the upper
   expect(fake.calls.applyOptions).toContainEqual({ leftPriceScale: { visible: true } })
 })
 
-it('aligns benchmark gaps as whitespace and derives position from cash when exposure missing', async () => {
+it('hides the benchmark when an effective strategy date is missing', async () => {
+  const partial = mkResult({ benchmark_curve: [
+    { date: '2026-01-02', value: 3200, close: 3200 },
+    { date: '2026-01-06', value: 3250, close: 3250 },
+    { date: '2026-01-07', value: 3260, close: 3260 },
+  ] })
+  await render(partial)
+  expect(fake.calls.addSeries.map(call => call.def)).toEqual(['area', 'baseline', 'baseline'])
+  expect(fake.calls.applyOptions).toContainEqual({ leftPriceScale: { visible: false } })
+})
+
+it('derives position from cash when exposure is missing', async () => {
   await render(mkResult())
-  // benchmark: 4 点, 01-05 为 whitespace (只有 time)
-  const benchmarkData = fake.series[1].setData.mock.calls[0][0]
-  expect(benchmarkData).toHaveLength(4)
-  expect(benchmarkData[1]).toEqual({ time: '2026-01-05' })
   // position: exposure*100 优先, 缺失日用 (1-cash/value)*100 推算 (990000 中 50万 现金 ≈ 49.49)
   const positionData = fake.series[2].setData.mock.calls[0][0]
   const positionValues = positionData.map((row: { value: number }) => row.value)

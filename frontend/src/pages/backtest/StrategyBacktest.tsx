@@ -49,6 +49,7 @@ import type { EntryFilters, ExtensionEntryCondition, MarketFilterSource } from '
 import { EntryFilterSettings } from './components/EntryFilterSettings'
 import { BacktestEvidencePanel } from './components/BacktestEvidencePanel'
 import { buildDailyNavItems, buildTradeKeyMap, buildTradesNavItems, type TradeNavItem } from './tradeNav'
+import { benchmarkCoverageMessage, getBenchmarkCoverage } from './benchmarkCoverage'
 
 const formatDate = (date: Date) => date.toISOString().slice(0, 10)
 const monthsAgo = (months: number) => {
@@ -1417,13 +1418,14 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     return null
   }
 
-  const benchmarkReturn = useMemo(() => {
-    const values = (result?.benchmark_curve ?? [])
-      .map(r => Number(r.close ?? r.value))
-      .filter(v => Number.isFinite(v) && v > 0)
-    if (values.length < 2) return null
-    return values[values.length - 1] / values[0] - 1
-  }, [result?.benchmark_curve])
+  const benchmarkCoverage = useMemo(() => getBenchmarkCoverage(
+    result?.equity_curve,
+    result?.benchmark_curve,
+    result?.config?.start,
+    result?.config?.end,
+  ), [result?.equity_curve, result?.benchmark_curve, result?.config?.start, result?.config?.end])
+  const benchmarkReturn = benchmarkCoverage.return
+  const benchmarkNotice = benchmarkCoverageMessage(benchmarkCoverage)
 
   const strategyReturn = pick('total_return') as number | null
   const excessReturn = strategyReturn != null && benchmarkReturn != null
@@ -1459,6 +1461,14 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     lines.push(`年化收益,${pct(s.annual_return)}`)
     lines.push(`同期基准,${pct(benchmarkReturn)}`)
     lines.push(`超额收益,${pct(excessReturn)}`)
+    if (benchmarkCoverage.status !== 'no-strategy-dates') {
+      lines.push(`基准覆盖状态,${benchmarkCoverage.status === 'complete' ? '完整覆盖' : '覆盖不完整'}`)
+      if (benchmarkCoverage.status === 'missing') {
+        lines.push(`基准缺失交易日,${csvEsc(benchmarkCoverage.missingDates.join('、'))}`)
+      } else if (benchmarkCoverage.status === 'unavailable') {
+        lines.push('基准缺失交易日,无有效上证数据')
+      }
+    }
     for (const [label, key] of [
       ['夏普比率', 'sharpe'], ['索提诺', 'sortino'], ['最大回撤', 'max_drawdown'],
       ['胜率', 'win_rate'], ['平均收益', 'avg_return'], ['中位数收益', 'median_return'],
@@ -2644,7 +2654,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               <Stat label={<MetricLabel label="中位数" metric="medianReturn" />} value={fmtPct(result.stats.median_return)} color={statValueColor(result.stats.median_return)} />
               <Stat label={<MetricLabel label="胜率" metric="winRate" />} value={fmtPct(result.stats.win_rate)} color={statValueColor(result.stats.win_rate)} />
               <Stat label={<MetricLabel label="盈亏比" metric="profitFactor" />} value={result.stats.profit_factor != null ? Number(result.stats.profit_factor).toFixed(2) : '—'} />
-              <Stat label={<MetricLabel label="超额(vs基准)" metric="excessReturn" />} value={fmtPct(result.stats.excess)} color={statValueColor(result.stats.excess)} />
+              <Stat label={<MetricLabel label="超额(vs基准)" metric="excessReturn" />} value={excessReturn != null ? fmtPct(excessReturn) : '—'} color={statValueColor(excessReturn)} />
               <Stat label={<MetricLabel label="夏普" metric="sharpe" />} value={result.stats.sharpe != null ? Number(result.stats.sharpe).toFixed(2) : '—'} />
               <Stat label={<MetricLabel label="最大回撤" metric="maxDrawdown" />} value={fmtPct(result.stats.max_drawdown)} color={statValueColor(result.stats.max_drawdown)} />
               <Stat label={<MetricLabel label="累计收益" metric="totalReturn" />} value={fmtPct(result.stats.total_return)} color={statValueColor(result.stats.total_return)} />
@@ -2656,14 +2666,22 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               <span>日均候选 <b className="text-foreground num">{result.stats.avg_daily_candidates ?? 0}</b></span>
               <span>最佳 <b className={`num ${priceColorClass(result.stats.best)}`}>{fmtPct(result.stats.best)}</b></span>
               <span>最差 <b className={`num ${priceColorClass(result.stats.worst)}`}>{fmtPct(result.stats.worst)}</b></span>
-              <span>基准(上证) <b className="text-foreground num">{fmtPct(result.stats.benchmark_return)}</b></span>
+              <span>基准(上证) <b className="text-foreground num">{benchmarkReturn != null ? fmtPct(benchmarkReturn) : '—'}</b></span>
             </div>
 
-            {/* 累计超额曲线 (复用 StrategyNavChart) */}
+            {benchmarkNotice && (
+              <div role="status" aria-live="polite" className="rounded-btn border border-amber-400/25 bg-amber-400/5 px-3 py-2 text-[11px] leading-5 text-secondary">
+                {benchmarkNotice}
+              </div>
+            )}
+
+            {/* 全量模拟累计收益曲线 */}
             {result.equity_curve.length > 1 && (
               <div className="rounded-card border border-border p-3">
-                <div className="mb-2 text-xs font-medium text-secondary">累计收益曲线(日均复利)</div>
-                <StrategyNavChart result={result} />
+                <div className="mb-2 text-xs font-medium text-secondary">
+                  累计收益曲线(日均复利)
+                </div>
+                <StrategyNavChart result={result} benchmarkComplete={benchmarkCoverage.status === 'complete'} />
               </div>
             )}
 
@@ -2791,6 +2809,12 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               </div>
             </div>
 
+            {benchmarkNotice && (
+              <div role="status" aria-live="polite" className="rounded-btn border border-amber-400/25 bg-amber-400/5 px-3 py-2 text-[11px] leading-5 text-secondary">
+                {benchmarkNotice}
+              </div>
+            )}
+
             {selectionStages.length > 0 && (
               <div className="flex flex-wrap items-center gap-y-2 rounded-card border border-border bg-base/35 px-3 py-2 text-[11px] text-secondary">
                 <span className="mr-2 font-medium text-foreground">选择漏斗</span>
@@ -2820,7 +2844,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             {/* 净值曲线 */}
             {result.equity_curve.length > 0 && (
               <div className="rounded-card border border-border overflow-hidden">
-                <StrategyNavChart result={result} />
+                <StrategyNavChart result={result} benchmarkComplete={benchmarkCoverage.status === 'complete'} />
               </div>
             )}
 
@@ -3406,6 +3430,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                   <div className="font-medium text-foreground">触发 / 成交 / 仓位关系</div>
                   <div className="mt-1">触发器决定什么时候产生买卖信号；评分只在多个买点同时出现时排序。</div>
                   <div>成交口径可分别设置建仓/清仓：默认建仓次日开盘（避免未来函数）、清仓当日收盘（持仓中可盘中/收盘卖）。</div>
+                  <div>仓位模拟先结算开盘卖单，再处理开盘买单。盘中风控和收盘卖单稍后结算。</div>
                   <div>退出优先级：止损/移动止损 &gt; 卖点信号 &gt; 到期平仓；到期只作兜底，不抢占卖点或风控。</div>
                   <div>最大持仓数控制同时持股数量，最大总仓位控制资金投入比例；剩余现金不等于可新增持仓名额。</div>
                   {matrixStrategy && <div className="text-accent">当前为 Matrix 策略，进出场信号由策略公式生成，不能用列信号覆盖。</div>}

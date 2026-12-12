@@ -16,6 +16,7 @@ import { timeKey } from '@/lib/lightweight-model'
 
 interface Props {
   result: StrategyBacktestResult
+  benchmarkComplete: boolean
 }
 
 const NAV_COLOR = '#3b82f6'
@@ -30,7 +31,7 @@ const axisMoneyFmt = (v: number) => {
   return moneyFmt.format(v)
 }
 
-export function StrategyNavChart({ result }: Props) {
+export function StrategyNavChart({ result, benchmarkComplete }: Props) {
   const ct = useChartTheme()
   // 图例点选显隐 (策略净值/回撤常显)。隐藏即从窗格移除, 窗格拓扑随之重建。
   const [hidden, setHidden] = useState<Set<string>>(new Set())
@@ -50,7 +51,8 @@ export function StrategyNavChart({ result }: Props) {
   // 行数据: 同一时间轴对齐净值/基准/仓位/回撤 (基准缺失日插 whitespace 保持缺口)
   const rows = useMemo(() => {
     if (result.equity_curve.length < 2) return []
-    const benchmarkByDate = new Map((result.benchmark_curve ?? []).map(r => [r.date.slice(0, 10), r.close ?? r.value]))
+    const benchmarkByDate = new Map((benchmarkComplete ? result.benchmark_curve ?? [] : [])
+      .map(r => [r.date.slice(0, 10), r.close ?? r.value]))
     const ddByDate = new Map(result.drawdown_curve.map(r => [r.date.slice(0, 10), r.value * 100]))
     return result.equity_curve.map(r => {
       const date = r.date.slice(0, 10)
@@ -65,7 +67,7 @@ export function StrategyNavChart({ result }: Props) {
         drawdown: ddByDate.get(date) ?? null,
       }
     })
-  }, [result.equity_curve, result.drawdown_curve, result.benchmark_curve, result.run_id])
+  }, [result.equity_curve, result.drawdown_curve, result.benchmark_curve, result.run_id, benchmarkComplete])
 
   const hasPosition = rows.some(r => r.position != null)
   const hasBenchmark = rows.some(r => r.benchmark != null)

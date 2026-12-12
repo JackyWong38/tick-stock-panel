@@ -48,6 +48,7 @@ vi.mock('@/lib/backtestTask', () => ({
   clearBacktest: vi.fn(),
   useBacktestTask: vi.fn(),
 }))
+vi.mock('./charts/StrategyNavChart', () => ({ StrategyNavChart: () => null }))
 
 let host: HTMLDivElement
 let root: Root
@@ -131,6 +132,44 @@ it('叠加条件为空时隐藏回测过滤摘要', async () => {
     .filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent?.trim())
   expect(unlabelledText).not.toContain('0')
   expect(filter.textContent).not.toContain('本次回测过滤')
+})
+
+it('部分基准覆盖时显示实际缺口并隐藏旧结果中的基准收益和超额', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(useBacktestTask).mockReturnValue({
+    id: 2, isPending: false, progress: null, error: null, reconnecting: false,
+    result: {
+      run_id: 'partial-benchmark',
+      config: { start: '2023-12-01', end: '2026-12-05' },
+      stats: { mode: 'full', total_return: 0.2, benchmark_return: 0.8, excess: 0.9 },
+      equity_curve: [
+        { date: '2023-12-01', value: 1 },
+        { date: '2023-12-04', value: 1.1 },
+        { date: '2026-12-04', value: 1.2 },
+      ],
+      drawdown_curve: [],
+      benchmark_curve: [
+        { date: '2025-12-01', value: 3200, close: 3200 },
+        { date: '2026-12-05', value: 3210, close: 3210 },
+      ],
+      trades: [], per_symbol_stats: [],
+      strategy_info: {
+        id: 'grouped', name: '观察组策略', description: '', entry_signals: [], exit_signals: [],
+        stop_loss: null, take_profit: null, trailing_stop: null,
+        trailing_take_profit_activate: null, trailing_take_profit_drawdown: null,
+        score_min: null, score_max: null, max_hold_days: null, source: 'custom',
+      },
+      elapsed_ms: 1, error: null,
+    } as StrategyBacktestResult,
+  })
+
+  await renderPage()
+  expect(host.textContent).toContain('上证基准未完整覆盖策略交易日')
+  expect(host.textContent).toContain('缺少 2023-12-01、2023-12-04、2026-12-04')
+  expect(host.textContent).toContain('实际基准日期 2025-12-01 至 2026-12-05')
+  expect(host.textContent).not.toContain('80.00%')
+  expect(host.textContent).not.toContain('90.00%')
 })
 
 it('预热/同步期间统计为 null: 不提示缺数据, 回测按钮可用', async () => {

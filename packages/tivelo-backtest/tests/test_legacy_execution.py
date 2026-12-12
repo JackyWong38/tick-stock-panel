@@ -139,6 +139,50 @@ def test_limit_down_exit_is_deferred_and_keeps_original_signal():
     assert result.equity_curve[-1]["value"] == 11_000
 
 
+@pytest.mark.parametrize("path", ["simulate_portfolio", "simulate_portfolio_legacy"])
+@pytest.mark.parametrize(
+    "exit_fill,opening_price,can_reinvest,expected_reason,exit_price",
+    [
+        ("open_t+1", 10.0, False, "stop_loss", 9.5),
+        ("open_t+1", 9.4, True, "stop_loss", 9.4),
+        ("close_t", 10.0, False, "signal", 9.8),
+        ("open_t+1", 10.0, True, "signal", 10.0),
+    ],
+)
+def test_opening_entries_wait_for_cash_and_slots_available_at_open(
+    path, exit_fill, opening_price, can_reinvest, expected_reason, exit_price,
+):
+    first, second = "600001.SH", "600002.SH"
+    event_day = (pl.col("symbol") == first) & (pl.col("date") == DAYS[2])
+    frame = panel((first, second)).with_columns(
+        pl.when(event_day).then(opening_price).otherwise(pl.col("open")).alias("open"),
+        pl.when(event_day).then(9.3).otherwise(pl.col("low")).alias("low"),
+        pl.when(event_day).then(9.8).otherwise(pl.col("close")).alias("close"),
+    )
+    entries = (frame["symbol"] == first) & (frame["date"] == DAYS[0])
+    entries |= (frame["symbol"] == second) & (frame["date"] == DAYS[1])
+    signal_day = DAYS[2] if exit_fill == "close_t" else DAYS[1]
+    exits = (frame["symbol"] == first) & (frame["date"] == signal_day)
+    if expected_reason == "stop_loss":
+        exits = pl.Series([False] * frame.height)
+    cfg = config(exit_fill=exit_fill, stop_loss_pct=None if exit_fill == "close_t" else 0.05)
+
+    result = getattr(LegacySimulator(), path)(frame, entries, exits, cfg)
+
+    original_trade = result.trades[0]
+    assert original_trade.exit_date == DAYS[2].isoformat()
+    assert original_trade.exit_reason == expected_reason
+    assert original_trade.exit_price == pytest.approx(exit_price)
+    if can_reinvest:
+        assert len(result.trades) == 2
+        assert result.trades[1].entry_date == DAYS[2].isoformat()
+        assert result.trades[1].entry_value <= original_trade.exit_value
+    else:
+        assert len(result.trades) == 1
+        assert result.equity_curve[2]["positions"] == 0
+        assert result.stats["execution"]["buy_no_slot"] == 1
+
+
 def test_equal_scores_with_cash_for_one_position_have_stable_symbol_order():
     frame = panel(("600002.SH", "600001.SH"))
     assert [trade.symbol for trade in run(frame).trades] == ["600001.SH"]

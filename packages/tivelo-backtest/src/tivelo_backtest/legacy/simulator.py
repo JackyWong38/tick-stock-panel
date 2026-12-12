@@ -144,6 +144,41 @@ class MatcherConfig:
         return self._commission_pct() + stamp + self.slippage_bps / 10000.0
 
 
+def _portfolio_risk_fill(
+    config: MatcherConfig,
+    entry_price: float,
+    peak_price: float,
+    open_price: float,
+    high_price: float,
+    low_price: float,
+    *,
+    opening: bool,
+) -> tuple[str, float] | None:
+    lines: list[tuple[float, str]] = []
+    if config.stop_loss_pct is not None:
+        lines.append((entry_price * (1 - abs(config.stop_loss_pct)), "stop_loss"))
+    if config.trailing_stop_pct is not None:
+        lines.append((peak_price * (1 - abs(config.trailing_stop_pct)), "trailing_stop"))
+    activate = config.trailing_take_profit_activate_pct
+    drawdown = config.trailing_take_profit_drawdown_pct
+    if activate is not None and drawdown is not None and peak_price > entry_price:
+        if peak_price / entry_price - 1 >= abs(activate):
+            lines.append((peak_price * (1 - abs(drawdown)), "trailing_take_profit"))
+    down_price = open_price if opening else low_price
+    if down_price > 0 and np.isfinite(down_price):
+        hit = [line for line in lines if np.isfinite(line[0]) and down_price <= line[0]]
+        if hit:
+            price, reason = max(hit, key=lambda line: line[0])
+            return reason, open_price if opening else price
+
+    if config.take_profit_pct is not None:
+        target = entry_price * (1 + abs(config.take_profit_pct))
+        up_price = open_price if opening else high_price
+        if np.isfinite(target) and np.isfinite(up_price) and up_price >= target:
+            return "take_profit", open_price if opening else target
+    return None
+
+
 @dataclass
 class TradeRecord:
     symbol: str
@@ -1715,6 +1750,65 @@ class LegacySimulator:
             _sell(time_id, asset_id, reason, signal_date, sold_today, override)
             return True
 
+        def _process_exits(
+            time_id: int,
+            date_text: str,
+            sold_today: set[int],
+            blocked_at_open: set[int],
+            *,
+            opening: bool,
+        ) -> None:
+            for asset_id, pos in list(positions.items()):
+                if pos["entry_date"] == date_text or asset_id in blocked_at_open:
+                    continue
+
+                pending = pos.get("pending_exit_reason")
+                risk = None
+                if not pending and matrix.tradable[time_id, asset_id] and pos["entry_price"] > 0:
+                    risk = _portfolio_risk_fill(
+                        config,
+                        pos["entry_price"],
+                        pos["max_high"],
+                        float(matrix.open[time_id, asset_id]),
+                        float(matrix.high[time_id, asset_id]),
+                        float(matrix.low[time_id, asset_id]),
+                        opening=opening,
+                    )
+                if risk is not None:
+                    reason, price = risk
+                    if not _try_sell(time_id, asset_id, reason, date_text, sold_today, price):
+                        if opening:
+                            blocked_at_open.add(asset_id)
+                    continue
+
+                # The optional crossing price or VWAP has no guaranteed opening fill.
+                scheduled_at_open = bool(pos.get("pending_exit_next_open")) or (
+                    config.exit_fill == "open_t+1"
+                    and (matrix.symbols[asset_id], date_text) not in minute_cache
+                )
+                if scheduled_at_open != opening:
+                    continue
+
+                signal_date = date_text
+                if pending:
+                    reason = str(pending)
+                    signal_date = str(pos.get("pending_exit_signal_date") or date_text)
+                elif matrix.exit[time_id, asset_id]:
+                    reason = "signal"
+                    signal_date = _signal_date(
+                        int(matrix.exit_signal_time[time_id, asset_id]), date_text
+                    )
+                elif config.max_hold_days is not None and pos["hold_days"] >= config.max_hold_days:
+                    reason = "max_hold"
+                elif time_id == time_count - 1:
+                    reason = "end"
+                else:
+                    continue
+
+                if not _try_sell(time_id, asset_id, reason, signal_date, sold_today):
+                    if opening:
+                        blocked_at_open.add(asset_id)
+
         for time_id, date_label in enumerate(matrix.timestamp_labels):
             date_text = date_label[:10]
             if time_id % 20 == 0:
@@ -1738,73 +1832,10 @@ class LegacySimulator:
             for pos in positions.values():
                 pos["hold_days"] += 1
 
-            for asset_id in list(positions):
-                pos = positions.get(asset_id)
-                if pos is None or pos.get("pending_exit_reason") or pos["entry_date"] == date_text:
-                    continue
-                if not matrix.tradable[time_id, asset_id] or pos["entry_price"] <= 0:
-                    continue
-                open_price = float(matrix.open[time_id, asset_id])
-                low_price = float(matrix.low[time_id, asset_id])
-                high_price = float(matrix.high[time_id, asset_id])
-                entry_price = float(pos["entry_price"])
-                peak_price = float(pos["max_high"])
-                risk_lines: list[tuple[float, str]] = []
-                if config.stop_loss_pct is not None:
-                    risk_lines.append((entry_price * (1 - abs(config.stop_loss_pct)), "stop_loss"))
-                if config.trailing_stop_pct is not None:
-                    risk_lines.append(
-                        (peak_price * (1 - abs(config.trailing_stop_pct)), "trailing_stop")
-                    )
-                activate = config.trailing_take_profit_activate_pct
-                drawdown = config.trailing_take_profit_drawdown_pct
-                if activate is not None and drawdown is not None and peak_price > entry_price:
-                    if peak_price / entry_price - 1 >= abs(float(activate)):
-                        risk_lines.append(
-                            (peak_price * (1 - abs(float(drawdown))), "trailing_take_profit")
-                        )
-                valid_lines = [(line, reason) for line, reason in risk_lines if _valid_price(line)]
-                if valid_lines:
-                    stop_price, reason = max(valid_lines, key=lambda item: item[0])
-                    override = None
-                    if _valid_price(open_price) and open_price <= stop_price:
-                        override = open_price
-                    elif _valid_price(low_price) and low_price <= stop_price:
-                        override = stop_price
-                    if override is not None:
-                        _try_sell(time_id, asset_id, reason, date_text, sold_today, override)
-                        continue
-                if config.take_profit_pct is not None:
-                    take_profit = entry_price * (1 + abs(float(config.take_profit_pct)))
-                    if _valid_price(open_price) and open_price >= take_profit:
-                        _try_sell(
-                            time_id, asset_id, "take_profit", date_text, sold_today, open_price
-                        )
-                    elif _valid_price(high_price) and high_price >= take_profit:
-                        _try_sell(
-                            time_id, asset_id, "take_profit", date_text, sold_today, take_profit
-                        )
-
-            for asset_id in list(positions):
-                pos = positions.get(asset_id)
-                if pos is None:
-                    continue
-                reason = ""
-                signal_date = date_text
-                if pos.get("pending_exit_reason"):
-                    reason = str(pos["pending_exit_reason"])
-                    signal_date = str(pos.get("pending_exit_signal_date") or date_text)
-                elif matrix.exit[time_id, asset_id]:
-                    reason = "signal"
-                    signal_date = _signal_date(
-                        int(matrix.exit_signal_time[time_id, asset_id]), date_text
-                    )
-                elif config.max_hold_days is not None and pos["hold_days"] >= config.max_hold_days:
-                    reason = "max_hold"
-                elif time_id == time_count - 1:
-                    reason = "end"
-                if reason:
-                    _try_sell(time_id, asset_id, reason, signal_date, sold_today)
+            blocked_at_open: set[int] = set()
+            _process_exits(time_id, date_text, sold_today, blocked_at_open, opening=True)
+            if config.entry_fill != "open_t+1":
+                _process_exits(time_id, date_text, sold_today, blocked_at_open, opening=False)
 
             if time_id < time_count - 1 and max_positions > 0:
                 candidates: list[tuple[int, float]] = []
@@ -1944,6 +1975,10 @@ class LegacySimulator:
                                 "pending_exit_next_open": False,
                                 "blocked_exit_days": 0,
                             }
+
+            # Later fills cannot fund a buy priced at the opening auction.
+            if config.entry_fill == "open_t+1":
+                _process_exits(time_id, date_text, sold_today, blocked_at_open, opening=False)
 
             for asset_id, pos in positions.items():
                 high_price = float(matrix.high[time_id, asset_id])
@@ -2403,23 +2438,49 @@ class LegacySimulator:
             _sell(sym, idx, reason, signal_date, sold_today, exit_price_override)
             return True
 
-        def _process_scheduled_exits(
+        def _process_exits(
             d_idx: int,
             d_str: str,
             row_by_symbol: dict[str, int],
             sold_today: set[str],
+            blocked_at_open: set[str],
+            *,
+            opening: bool,
         ) -> None:
-            for sym in list(positions.keys()):
-                pos = positions.get(sym)
-                if pos is None:
+            for sym, pos in list(positions.items()):
+                if pos["entry_date"] == d_str or sym in blocked_at_open:
                     continue
+
                 idx = row_by_symbol.get(sym)
-                reason = ""
+                pending = pos.get("pending_exit_reason")
+                risk = None
+                if not pending and idx is not None and not _is_suspended(idx) and pos["entry_price"] > 0:
+                    risk = _portfolio_risk_fill(
+                        config,
+                        pos["entry_price"],
+                        pos["max_high"],
+                        float(open_prices[idx]),
+                        float(high_prices[idx]),
+                        float(low_prices[idx]),
+                        opening=opening,
+                    )
+                if risk is not None:
+                    reason, price = risk
+                    if not _try_sell(sym, idx, reason, d_str, sold_today, price):
+                        if opening:
+                            blocked_at_open.add(sym)
+                    continue
+
+                scheduled_at_open = (
+                    config.exit_fill == "open_t+1" and (sym, d_str) not in minute_cache
+                )
+                if scheduled_at_open != opening:
+                    continue
+
                 signal_date = d_str
-                if pos.get("pending_exit_reason"):
-                    reason = str(pos["pending_exit_reason"])
+                if pending:
+                    reason = str(pending)
                     signal_date = str(pos.get("pending_exit_signal_date") or d_str)
-                # 卖点信号优先于到期: 策略主动离场先于 max_hold 兜底。
                 elif idx is not None and ext[idx]:
                     reason = "signal"
                     signal_date = str(exit_signal_dates[idx] or d_str)
@@ -2427,72 +2488,12 @@ class LegacySimulator:
                     reason = "max_hold"
                 elif d_idx == len(all_dates) - 1:
                     reason = "end"
-                if reason:
-                    _try_sell(sym, idx, reason, signal_date, sold_today)
-
-        def _process_risk_exits(
-            d_str: str, row_by_symbol: dict[str, int], sold_today: set[str]
-        ) -> None:
-            for sym in list(positions.keys()):
-                pos = positions.get(sym)
-                if pos is None or pos.get("pending_exit_reason"):
+                else:
                     continue
-                if pos.get("entry_date") == d_str:
-                    continue
-                idx = row_by_symbol.get(sym)
-                if idx is None or pos["entry_price"] <= 0:
-                    continue
-                open_price = float(open_prices[idx])
-                low_price = float(low_prices[idx])
-                high_price = float(high_prices[idx])
-                entry_price = float(pos["entry_price"])
-                peak_price = float(pos.get("max_high", entry_price))
-                risk_lines: list[tuple[float, str]] = []
 
-                if config.stop_loss_pct is not None:
-                    risk_lines.append((entry_price * (1 - abs(config.stop_loss_pct)), "stop_loss"))
-
-                if config.trailing_stop_pct is not None and peak_price > 0:
-                    risk_lines.append(
-                        (peak_price * (1 - abs(config.trailing_stop_pct)), "trailing_stop")
-                    )
-
-                activate_pct = getattr(config, "trailing_take_profit_activate_pct", None)
-                drawdown_pct = getattr(config, "trailing_take_profit_drawdown_pct", None)
-                if (
-                    activate_pct is not None
-                    and drawdown_pct is not None
-                    and peak_price > entry_price
-                ):
-                    peak_profit = peak_price / entry_price - 1
-                    if peak_profit >= abs(float(activate_pct)):
-                        # 回撤止盈触发线: 相对峰值价回撤 drawdown 个点 (纯峰值口径)
-                        # 启动门槛用成本基准的浮盈率, 触发线用峰值基准, 与 trailing_stop 同口径
-                        take_profit_line = peak_price * (1 - abs(float(drawdown_pct)))
-                        risk_lines.append((take_profit_line, "trailing_take_profit"))
-
-                # 止损/移损/回撤止盈: 价格跌破风控线触发
-                risk_lines = [(line, reason) for line, reason in risk_lines if _valid_price(line)]
-                if risk_lines:
-                    stop_price, reason = max(risk_lines, key=lambda item: item[0])
-                    exit_price_override = None
-                    if _valid_price(open_price) and open_price <= stop_price:
-                        exit_price_override = open_price
-                    elif _valid_price(low_price) and low_price <= stop_price:
-                        exit_price_override = stop_price
-                    if exit_price_override is not None:
-                        _try_sell(sym, idx, reason, d_str, sold_today, exit_price_override)
-                        continue
-
-                # 固定止盈: 价格涨破止盈线触发
-                tp_pct = getattr(config, "take_profit_pct", None)
-                if tp_pct is not None:
-                    tp_line = entry_price * (1 + abs(float(tp_pct)))
-                    if _valid_price(tp_line):
-                        if _valid_price(open_price) and open_price >= tp_line:
-                            _try_sell(sym, idx, "take_profit", d_str, sold_today, open_price)
-                        elif _valid_price(high_price) and high_price >= tp_line:
-                            _try_sell(sym, idx, "take_profit", d_str, sold_today, tp_line)
+                if not _try_sell(sym, idx, reason, signal_date, sold_today):
+                    if opening:
+                        blocked_at_open.add(sym)
 
         def _process_entries(
             d_str: str,
@@ -2654,13 +2655,14 @@ class LegacySimulator:
             for pos in positions.values():
                 pos["hold_days"] += 1
 
-            # 统一执行顺序 (不分口径): 风控(止损/移动止损/止盈) → 计划出场(signal/max_hold/end) → 建仓。
-            # 风控是保护性离场, 必须最先; 计划出场次之; 建仓最后 (卖出释放的现金/仓位先用于满足新买)。
-            # 当天新建仓不会被风控误杀 (_process_risk_exits 跳过 entry_date == d_str 的仓位)。
-            _process_risk_exits(d_str, row_by_symbol, sold_today)
-            _process_scheduled_exits(d_idx, d_str, row_by_symbol, sold_today)
+            blocked_at_open: set[str] = set()
+            _process_exits(d_idx, d_str, row_by_symbol, sold_today, blocked_at_open, opening=True)
+            if config.entry_fill != "open_t+1":
+                _process_exits(d_idx, d_str, row_by_symbol, sold_today, blocked_at_open, opening=False)
             if d_idx < len(all_dates) - 1:
                 _process_entries(d_str, idxs, sold_today)
+            if config.entry_fill == "open_t+1":
+                _process_exits(d_idx, d_str, row_by_symbol, sold_today, blocked_at_open, opening=False)
 
             for sym, pos in positions.items():
                 idx = row_by_symbol.get(sym)
