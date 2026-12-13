@@ -971,7 +971,9 @@ def _run_all_progressive(
             params_map=params_map,
             overrides_map=overrides_map,
         )
-        if timeframe == "1m" and exact_date and not _has_exact_minute_history(context, as_of):
+        if (timeframe == "1m" and exact_date
+                and not set(ordered_ids) <= getattr(context, "strategy_minute_history", {}).keys()
+                and not _has_exact_minute_history(context, as_of)):
             for sid in ordered_ids:
                 handle.fail_one(sid, "目标日期无分钟K数据")
             return
@@ -1205,7 +1207,9 @@ def run_all(request: Request, body: Optional[dict] = None):
         with strategy_run_queue.MANAGER.execution():
             context = svc.build_strategy_context(engine, as_of, all_ids, timeframe=timeframe,
                                                  params_map=params_map, overrides_map=overrides_map)
-            if timeframe == "1m" and body.get("exact_date") is True and not _has_exact_minute_history(context, as_of):
+            if (timeframe == "1m" and body.get("exact_date") is True
+                    and not set(all_ids) <= getattr(context, "strategy_minute_history", {}).keys()
+                    and not _has_exact_minute_history(context, as_of)):
                 raise ValueError("目标日期无分钟K数据")
             result = engine.run_all(context, params_map=params_map, overrides_map=overrides_map, strategy_ids=all_ids)
             screener_work.assert_current(repo, engine, asset_type, identity)

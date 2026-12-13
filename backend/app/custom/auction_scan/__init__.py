@@ -40,6 +40,8 @@ EXTENSION_API_VERSION = BACKEND_EXTENSION_API_VERSION
 
 COLLECTOR_ID = "auction_scan.market_925"
 EXT_CONFIG_ID = "ext_auction_scan"
+LEADER_COLLECTOR_ID = "auction_scan.leader_final"
+LEADER_CONFIG_ID = "ext_leader_board_auction"
 
 MIN_OPEN_GAP_PCT = 0.05       # 高开幅度 ≥ 5% (小数制，与全仓库 change_pct 同口径)
 MIN_AUCTION_VOL_RATIO = 10.0  # 竞价量比 ≥ 10
@@ -330,9 +332,59 @@ def ensure_auction_scan_config(data_dir: Path) -> ExtConfig:
     return config
 
 
+class LeaderAuctionCollector(ExtCollector):
+    label = "龙头接力竞价终态"
+    description = "盘前保存昨日主线候选的竞价终态原始证据"
+    default_mode = "timeseries"
+    default_fields = (
+        {"name": "trade_date", "dtype": "string", "label": "交易日"},
+        {"name": "auction_at", "dtype": "string", "label": "竞价终态可得时间"},
+        {"name": "auction_amount", "dtype": "float", "label": "竞价成交额（元）"},
+        {"name": "auction_price", "dtype": "float", "label": "竞价成交价"},
+    )
+
+    def collect(self, context: ExtCollectorContext) -> ExtCollectorResult:
+        from app.services.screener import ScreenerService
+        from app.strategy.leader_board import AUCTION_START, OPEN, prepare_auction
+
+        now = cn_now().replace(tzinfo=None)
+        day = context.target_date
+        if context.repository is None or day != now.date() or not AUCTION_START <= now.time() < OPEN:
+            return ExtCollectorResult(skipped_reason="仅允许交易日 09:25–09:30 采集竞价终态")
+        history = ScreenerService(context.repository)._load_enriched_history(day, 5)
+        frame, message = prepare_auction(context.repository, history, day, cn_now().replace(tzinfo=None))
+        if frame.is_empty():
+            return ExtCollectorResult(skipped_reason=message)
+        rows = tuple({**row, "trade_date": day.isoformat(), "auction_at": row["auction_at"].isoformat()}
+                     for row in frame.select("symbol", "auction_at", "auction_amount", "auction_price").to_dicts())
+        return ExtCollectorResult(rows=rows, message=message)
+
+
+def ensure_leader_auction_config(data_dir: Path) -> ExtConfig:
+    store = ExtConfigStore(data_dir)
+    existing = store.get(LEADER_CONFIG_ID)
+    if existing is not None:
+        return existing
+    config = ExtConfig(
+        id=LEADER_CONFIG_ID, label=LeaderAuctionCollector.label, mode="timeseries",
+        description=LeaderAuctionCollector.description,
+        fields=[ExtField.from_dict(field) for field in LeaderAuctionCollector.default_fields],
+        pull=PullConfig(url="", collector=LEADER_COLLECTOR_ID, enabled=False, schedule_time="09:26",
+                        schedule_period="daily", schedule_trading_only=True, time_window_start="09:25",
+                        time_window_end="09:30", timeout_seconds=60),
+    )
+    try:
+        store.create(config)
+    except FileExistsError:
+        return store.get(LEADER_CONFIG_ID) or config
+    return config
+
+
 def setup(registrar: BackendExtensionRegistrar) -> None:
     registrar.register_ext_collector(COLLECTOR_ID, AuctionScanCollector())
+    registrar.register_ext_collector(LEADER_COLLECTOR_ID, LeaderAuctionCollector())
 
 
 def startup(context: ExtensionContext) -> None:
     ensure_auction_scan_config(context.data_dir)
+    ensure_leader_auction_config(context.data_dir)

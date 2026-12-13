@@ -168,6 +168,7 @@ class StrategyDataContext:
     data_generation: str | None = None
     prepared_observations: dict[str, list[dict]] = field(default_factory=dict)
     input_warnings: dict[str, list[str]] = field(default_factory=dict)
+    strategy_minute_history: dict[str, pl.DataFrame] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1042,6 +1043,7 @@ class StrategyEngine:
 
         # 普通策略只读目标日期；历史策略读取调用方注入的历史窗口。
         if s.execution_backend == "minute_filter":
+            history = context.strategy_minute_history.get(strategy_id, history)
             # 分钟策略: 读取调用方注入的当日分钟K窗口。无 date 列, 不按 as_of 过滤,
             # 每个命中行自带最后K线时间戳 (last_datetime)。
             if history is None:
@@ -1055,6 +1057,7 @@ class StrategyEngine:
                     as_of=as_of,
                     strategy_id=strategy_id,
                     exit_signal_hits=exit_signal_hits,
+                    warnings=context.input_warnings.get(strategy_id, []),
                 )
             # 盘中信号列注入(csgi_): 实盘扫描与分钟回测共用本路径 — 与监控评估
             # 同一特征构造器, 单点注入保证三处口径一致。
@@ -1122,6 +1125,7 @@ class StrategyEngine:
                 as_of=as_of,
                 strategy_id=strategy_id,
                 exit_signal_hits=exit_signal_hits,
+                warnings=context.input_warnings.get(strategy_id, []),
             )
 
         # 基础过滤: 策略默认 basic_filter 兜底, 用户 override 优先覆盖。

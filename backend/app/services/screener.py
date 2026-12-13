@@ -603,19 +603,37 @@ class ScreenerService:
         if current is None:
             current = self._load_enriched_for_date(as_of)
         if timeframe == "1m":
+            from app.strategy import leader_board
+
+            leader_ids = set(strategy_ids).intersection(leader_board.STRATEGY_IDS) if self.asset_type == "stock" else set()
             # 分钟策略数据源是本地当日分钟K分区 (单分区文件直读), 与日线
             # enriched 历史窗口无关, 不走 required_history_bars 日线路径。
-            history = minute_history if minute_history is not None else self._load_minute_history(as_of, current)
+            history = minute_history
+            if history is None:
+                history = (pl.DataFrame() if leader_ids and leader_ids == set(strategy_ids)
+                           else self._load_minute_history(as_of, current))
             # 策略声明 META["daily_history_bars"] 时额外装配日线 enriched 窗口,
             # 供分钟策略叠加日线维度条件 (如 N 日内涨停过)。
             daily_history = None
             notes = {}
+            strategy_minute_history = {}
             if engine is not None:
                 daily_bars = engine.minute_daily_history_bars(strategy_ids)
                 if scan_inputs.SENTIMENT_MINUTE in strategy_ids:
                     daily_bars = max(daily_bars, 23)
                 if daily_bars > 0:
                     daily_history = self._load_enriched_history(as_of, daily_bars)
+                if leader_ids:
+                    prepared, note = leader_board.prepare_scan(self.repo, daily_history, as_of)
+                    strategy_minute_history.update(dict.fromkeys(leader_ids, prepared))
+                    notes.update({sid: [note] for sid in leader_ids})
+                    enhanced = leader_ids & leader_board.FLOW_STRATEGIES.keys()
+                    if enhanced and not prepared.is_empty():
+                        from app.strategy.leader_board_flow_inputs import enrich_minutes
+
+                        flow_minutes, flow_note = enrich_minutes(self.repo, prepared, as_of)
+                        strategy_minute_history.update(dict.fromkeys(enhanced, flow_minutes))
+                        notes.update({sid: [note, flow_note] for sid in enhanced})
                 if scan_inputs.SENTIMENT_MINUTE in strategy_ids:
                     history, auction_ready = scan_inputs.attach_auction(self.repo, history, daily_history, as_of)
                     notes[scan_inputs.SENTIMENT_MINUTE] = [
@@ -632,6 +650,7 @@ class ScreenerService:
                 market=None,
                 cache_key=cache_key,
                 input_warnings=notes,
+                strategy_minute_history=strategy_minute_history,
             )
         history_bars = engine.required_history_bars(
             strategy_ids,

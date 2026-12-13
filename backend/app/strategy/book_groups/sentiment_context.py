@@ -9,12 +9,13 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, date, datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
 
-from app.market_time import cn_today
+from app.market_time import cn_now, cn_today
 from app.services.auction_benchmark import get_auction_benchmark
 from app.services.ext_data import ExtConfigStore
 from app.services.market_overview_builder import (
@@ -67,6 +68,7 @@ _SENTIMENT_METRIC_KEYS = (
 )
 _BJ = ZoneInfo("Asia/Shanghai")
 logger = logging.getLogger(__name__)
+_AUCTION_CACHE_LOCK = Lock()
 
 
 def _auction_detail_cache_path(data_dir: Path, target_trade_date: str) -> Path:
@@ -141,6 +143,15 @@ def load_auction_snapshot(
     *,
     target_trade_date: date,
     candidate_symbols: Sequence[str],
+    allow_request: bool = True,
+) -> dict[str, Any]:
+    # The E10 scanner and scheduled leader collector can update the same day file.
+    with _AUCTION_CACHE_LOCK:
+        return _load_auction_snapshot(data_dir, target_trade_date, candidate_symbols, allow_request)
+
+
+def _load_auction_snapshot(
+    data_dir: Path, target_trade_date: date, candidate_symbols: Sequence[str], allow_request: bool,
 ) -> dict[str, Any]:
     """Load final auction details for at most 100 candidates, caching ready data per day.
 
@@ -176,7 +187,7 @@ def load_auction_snapshot(
         return response_meta
     if not missing:
         return response_meta
-    if target != cn_today().isoformat():
+    if not allow_request or target != cn_today().isoformat():
         response_meta["state"] = "no_historical_endpoint"
         return response_meta
 
@@ -187,6 +198,7 @@ def load_auction_snapshot(
 
     try:
         raw = _request_auction_snapshot(provider, missing)
+        received_at = cn_now().isoformat(timespec="milliseconds")
     except Exception as exc:  # noqa: BLE001 — optional data must not break strategy context.
         logger.info("E10 竞价快照不可用 (%s)", type(exc).__name__)
         response_meta["state"] = "request_failed"
@@ -213,6 +225,7 @@ def load_auction_snapshot(
                 "auction_phase": phase,
                 "data_status": status,
                 "timestamp": timestamp,
+                "received_at": received_at,
             }
         queried_symbols.update(missing)
         # Persist only immutable, final, ready snapshots. Temporary not_ready results retry next call.
