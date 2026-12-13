@@ -485,3 +485,38 @@ def test_prepare_builds_same_day_theme_features_and_joinable_e10_minute_fields(
     joined = context.attach_e10_minute_features(minute, prepared)
     assert joined["auction_volume"].item() == 3000
     assert joined["e10_entry_confirmed"].item() is True
+
+
+def test_prepare_minute_features_keeps_auction_fields_after_sparse_candidates(tmp_path, monkeypatch):
+    day = date(2026, 12, 9)
+    candidates = [f"{600000 + offset:06}.SH" for offset in range(100)]
+    late_symbol = "601999.SH"
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    monkeypatch.setattr(context, "_theme_snapshots_from_repo", lambda *_: ([], False))
+
+    prepared = context.prepare_sentiment_context(
+        repo,
+        pl.DataFrame(),
+        target_trade_date=day,
+        market_overview=_overview(),
+        auction_benchmark={
+            "state": "ok", "trade_date": day.isoformat(),
+            "items": [{"thscode": late_symbol, "auction_pct": 9.988, "tags": ["算力"]}],
+        },
+        candidate_symbols=candidates,
+        sentiment_indices=[],
+        fetch_auction=False,
+    )
+
+    features = prepared["minute_features"]
+    assert features.height == 101
+    assert features["auction_pct"].null_count() == 100
+    joined = context.attach_e10_minute_features(pl.DataFrame({
+        "symbol": [late_symbol],
+        "datetime": [datetime(2026, 12, 9, 9, 35)],
+    }), prepared)
+    row = joined.row(0, named=True)
+    assert row["auction_pct"] == 9.988
+    assert row["benchmark_auction_pct"] == 9.988
+    assert row["auction_tags"] == ["算力"]
+    assert row["e10_entry_confirmed"] is None

@@ -1042,7 +1042,10 @@ def prepare_sentiment_context(
         }
     )
     context["daily_features"] = pl.DataFrame(daily_rows) if daily_rows else pl.DataFrame()
-    context["minute_features"] = pl.DataFrame(minute_rows) if minute_rows else pl.DataFrame()
+    # Benchmark rows can follow 100 candidates with no auction values or tags.
+    context["minute_features"] = (
+        pl.DataFrame(minute_rows, infer_schema_length=None) if minute_rows else pl.DataFrame()
+    )
     return context
 
 
