@@ -111,6 +111,7 @@ def build_router() -> APIRouter:
             service = ExecutionService(
                 data_dir, engine, ScreenerService(repo), getattr(app.state, "quote_service", None),
                 getattr(app.state, "capabilities", None),
+                depth=getattr(app.state, "depth_service", None),
             )
 
             def refresh_watch():

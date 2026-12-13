@@ -15,9 +15,15 @@ from app import definitions
 from app.backtest.strategy import StrategyBacktestConfig
 from app.services.resource_bundle import collect_resources
 from app.strategy import config as strategy_config
+from app.strategy import leader_board
 from app.strategy.engine import StrategyEngine
 from app.strategy.paper import MAX_POSITION_SYMBOLS
 from app.strategy.scoring import effective_scoring, effective_scoring_directions
+
+LEADER_BOARD_COUNTS = {**leader_board.STRATEGIES, **leader_board.FLOW_STRATEGIES}
+LEADER_BOARD_STRATEGY_IDS = frozenset(leader_board.STRATEGY_IDS)
+LEADER_BOARD_POSITION_PCT = {1: 0.02, 2: 0.01}
+LEADER_BOARD_MAX_EXPOSURE_PCT = 0.05
 
 DIFFERENCES = [
     "日线买卖点在收盘数据确认后评估，委托交给原模拟仓按次日开盘撮合；不回填历史信号。",
@@ -165,9 +171,26 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     if not isinstance(sid, str) or not sid:
         raise ValueError("请选择策略或有效的策略回测配置")
     s = engine.get(sid)
-    if s.meta.get("screener_only"):
-        raise ValueError("该策略仅用于选股观察，不能绑定模拟跟单")
+    leader_board_binding = sid in LEADER_BOARD_STRATEGY_IDS
+    leader_board_count = LEADER_BOARD_COUNTS.get(sid) if leader_board_binding else None
     minute_strategy = s.execution_backend == "minute_filter"
+    if leader_board_binding:
+        if execution_mode != "intraday":
+            raise ValueError("打板观察卡仅支持直接绑定当前策略的盘中模式")
+        if (
+            source.get("strategy_id") != sid
+            or source.get("candidate_id") is not None
+            or source.get("config") is not None
+        ):
+            raise ValueError("打板观察卡仅支持直接绑定当前策略，不支持回测候选或收盘配置")
+        if (
+            s.meta.get("id") != sid
+            or s.meta.get("screener_only") is not True
+            or not minute_strategy
+        ):
+            raise ValueError("打板策略定义与观察卡执行契约不匹配，不能绑定模拟盘")
+    elif s.meta.get("screener_only"):
+        raise ValueError("该策略仅用于选股观察，不能绑定模拟跟单")
     if s.meta.get("research_only"):
         raise ValueError("暂不支持研究策略跟单")
     if s.execution_backend == "composite":
@@ -183,6 +206,13 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     paper_max_position_pct = s.meta.get("paper_max_position_pct")
     if paper_max_position_pct is not None:
         paper_max_position_pct = number(paper_max_position_pct, "paper_max_position_pct", 0.000001, 1)
+    if leader_board_binding:
+        strategy_position_cap = LEADER_BOARD_POSITION_PCT[leader_board_count]
+        paper_max_position_pct = (
+            min(paper_max_position_pct, strategy_position_cap)
+            if paper_max_position_pct is not None
+            else strategy_position_cap
+        )
     if minute_strategy and execution_mode != "intraday":
         raise ValueError("分钟策略仅支持盘中执行模式")
     timeframe = "1m" if minute_strategy else "1d"
@@ -282,6 +312,11 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     cooldown_days = None
     if execution_mode == "intraday":
         entry_pct_equity = number(source.get("entry_pct_equity"), "每笔权益比例", 0.000001, 100)
+        if leader_board_binding:
+            entry_pct_equity = min(
+                entry_pct_equity,
+                LEADER_BOARD_POSITION_PCT[leader_board_count] * 100,
+            )
         cooldown_days = source.get("cooldown_days")
         if isinstance(cooldown_days, bool) or not isinstance(cooldown_days, int) or cooldown_days < 0:
             raise ValueError("冷却天数必须是非负自然日整数")
@@ -323,6 +358,9 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         number(
             value, key, 0, {"slippage_bps": 200, "commission_pct": 0.01, "stamp_tax_pct": 0.05}[key]
         )
+    max_exposure_pct = number(raw.get("max_exposure_pct", 1.0), "最大敞口", 0, 1)
+    if leader_board_binding:
+        max_exposure_pct = min(max_exposure_pct, LEADER_BOARD_MAX_EXPOSURE_PCT)
     # 复用资源依赖闭包，不另写策略/因子/信号解析器。额外加入冻结覆盖配置引用。
     roots = [{"kind": "strategy", "id": sid}]
     catalog = definitions.catalog(data_dir)
@@ -356,12 +394,12 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         "symbols": symbols,
         "asset_type": "stock",
         "timeframe": timeframe,
-        "entry_fill": "market" if execution_mode == "intraday" else "open_t+1",
-        "exit_fill": "market" if execution_mode == "intraday" else "open_t+1",
+        "entry_fill": "leader_limit" if leader_board_binding else "market" if execution_mode == "intraday" else "open_t+1",
+        "exit_fill": "leader_limit" if leader_board_binding else "market" if execution_mode == "intraday" else "open_t+1",
         "fees": fees,
         "initial_capital": number(raw.get("initial_capital", 1_000_000), "初始资金", 1, 1e12),
         "max_positions": int(max_positions),
-        "max_exposure_pct": number(raw.get("max_exposure_pct", 1.0), "最大敞口", 0, 1),
+        "max_exposure_pct": max_exposure_pct,
         "position_sizing": raw.get("position_sizing", "equal"),
         "paper_close_confirmed_only": paper_close_confirmed_only,
         "paper_open_gap_bounds": paper_open_gap_bounds,
@@ -372,10 +410,22 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     }
     if execution_mode == "intraday":
         snapshot.update(execution_mode=execution_mode, entry_pct_equity=entry_pct_equity, cooldown_days=cooldown_days)
+    if leader_board_binding:
+        snapshot["paper_leader_board"] = int(leader_board_count)
     return {"snapshot": snapshot, "revision": digest(snapshot), "differences": execution_differences(snapshot)}
 
 
 def execution_differences(snapshot: dict) -> list[str]:
+    if snapshot.get("paper_leader_board") in (1, 2):
+        board_count = snapshot["paper_leader_board"]
+        per_trade_pct = LEADER_BOARD_POSITION_PCT[board_count] * 100
+        return [
+            "仅评估当日新鲜分钟信号，买卖按打板策略限价规则撮合；当日新鲜对手盘口深度足够整笔委托数量才计为成交，不回放历史信号。",
+            f"单笔权益比例取用户设置与策略上限较小值，当前最多 {per_trade_pct:g}%；账户总敞口最多 5%。",
+            "每日新开最多 2 只、同题材最多 1 只；成交数量还受现金、费用、涨跌停与 T+1 约束。",
+            "出场保护复用打板策略专属判定，按专属止损、炸板/转弱、盈利回撤和晋级时限处理；不启用通用模拟盘止盈止损。",
+            "冻结策略、依赖、买入冷却与执行限制；持续模拟仓无回测期末强平。",
+        ]
     if snapshot.get("execution_mode") == "intraday" and snapshot.get("timeframe") == "1m":
         return MINUTE_INTRADAY_DIFFERENCES
     differences = (

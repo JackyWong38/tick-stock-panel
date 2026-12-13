@@ -1596,7 +1596,8 @@ export interface PaperOrder extends PaperExecutionInfo {
   asset_type: string
   side: 'buy' | 'sell'
   qty: number
-  order_type: 'market' | 'next_open' | 'close'
+  /** Read model includes the internal, service-created leader order type. */
+  order_type: 'market' | 'next_open' | 'close' | 'leader_limit'
   status: 'pending' | 'filled' | 'cancelled' | 'expired'
   ref_price?: number | null
   postponed: number

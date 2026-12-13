@@ -315,6 +315,12 @@ class DepthService:
         if persist and enriched_date:
             self._persist(enriched_date)
 
+    def get_execution_depth(self, symbols: list[str]) -> dict:
+        """Fetch live books for a bounded set of simulator orders."""
+        if not symbols or not self._has_capability():
+            return {}
+        return self._call_depth_batch(symbols)
+
     def _call_depth_batch(self, symbols: list[str]) -> dict:
         """按独立五档路由取数; 所有 provider 共用分片限速且失败不跨源回退。"""
         from app.services import preferences

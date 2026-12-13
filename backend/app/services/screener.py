@@ -594,6 +594,7 @@ class ScreenerService:
         market=None,
         cache_key: str | None = None,
         minute_history: pl.DataFrame | None = None,
+        leader_minute_loader=None,
     ):
         """按调用方要求装配标准策略数据上下文，不解释策略公式。"""
         from app.strategy.book_groups import scan_inputs
@@ -624,7 +625,8 @@ class ScreenerService:
                 if daily_bars > 0:
                     daily_history = self._load_enriched_history(as_of, daily_bars)
                 if leader_ids:
-                    prepared, note = leader_board.prepare_scan(self.repo, daily_history, as_of)
+                    minute_options = {"minute_loader": leader_minute_loader} if leader_minute_loader else {}
+                    prepared, note = leader_board.prepare_scan(self.repo, daily_history, as_of, **minute_options)
                     strategy_minute_history.update(dict.fromkeys(leader_ids, prepared))
                     notes.update({sid: [note] for sid in leader_ids})
                     enhanced = leader_ids & leader_board.FLOW_STRATEGIES.keys()

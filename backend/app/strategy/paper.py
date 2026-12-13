@@ -208,6 +208,41 @@ def _iso_beijing(value: datetime | str | int | float | None) -> str | None:
         return None
 
 
+def _parse_beijing_datetime(value: datetime | str | None) -> datetime | None:
+    """Parse an ISO timestamp as Beijing wall time, treating legacy naive values as local."""
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+        return parsed.replace(tzinfo=CN_TZ) if parsed.tzinfo is None else parsed.astimezone(CN_TZ)
+    except (TypeError, ValueError):
+        return None
+
+
+def _leader_limit_constraints(
+    side: str, ref_price: float | None, constraints: dict | None,
+) -> tuple[datetime, datetime, float, float] | None:
+    """Validate the immutable price/time envelope carried by a leader-limit order."""
+    if side not in ("buy", "sell") or not isinstance(constraints, dict):
+        return None
+    created = _parse_beijing_datetime(constraints.get("leader_created_at"))
+    expires = _parse_beijing_datetime(constraints.get("leader_expires_at"))
+    try:
+        up = float(constraints["leader_limit_up"])
+        down = float(constraints["leader_limit_down"])
+        reference = float(ref_price)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if (
+        created is None or expires is None
+        or not all(math.isfinite(v) and v > 0 for v in (up, down, reference))
+        or down >= up
+        or created.date() != expires.date()
+        or expires < created
+        or not math.isclose(reference, up if side == "buy" else down, rel_tol=0.0, abs_tol=1e-6)
+    ):
+        return None
+    return created, expires, up, down
+
+
 def _representative_execution(order: dict | None, fill: dict) -> tuple[str | None, str, bool]:
     """回填可由原撮合规则证明的历史开/收盘代表时刻; 即时单不猜时间。"""
     if not order:
@@ -506,7 +541,7 @@ def create_order(
 ) -> tuple[dict | None, str | None]:
     """创建订单并校验。qty 与 amount 二选一 (amount 按参考价折算百股)。
 
-    order_type: market(即时, 盘中钩子撮合) / next_open / close。
+    order_type: market(即时, 盘中钩子撮合) / next_open / close / leader_limit(打板专用显式撮合)。
     ETF 即时单自动转 next_open (盘中钩子只喂股票快照)。
     返回 (order, None) 或 (None, 错误信息)。
     """
@@ -518,13 +553,19 @@ def create_order(
             return None, "账户已冻结, 拒绝新订单"
         if side not in ("buy", "sell"):
             return None, f"side 非法: {side!r}"
-        if order_type not in ("market", "next_open", "close"):
+        if order_type == "leader_limit" and not str(source).startswith(STRATEGY_EXECUTION_SOURCE_PREFIX):
+            return None, "leader_limit 仅允许策略执行服务创建"
+        if order_type not in ("market", "next_open", "close", "leader_limit"):
             return None, f"order_type 非法: {order_type!r}"
+        if order_type == "leader_limit" and _leader_limit_constraints(side, ref_price, execution_constraints) is None:
+            return None, "打板限价单缺少有效的限价与当日有效时间约束"
         symbol = (symbol or "").strip()
         if not symbol:
             return None, "symbol 不能为空"
         if asset_type is None:
             asset_type = "etf" if symbol.endswith((".SH", ".SZ")) and symbol.split(".")[0].startswith(("51", "56", "58", "15")) else "stock"
+        if order_type == "leader_limit" and asset_type != "stock":
+            return None, "leader_limit 仅支持股票"
 
         # ETF 即时单 → 次日开盘 (盘中钩子只喂股票快照)
         if order_type == "market" and asset_type == "etf":
@@ -546,7 +587,8 @@ def create_order(
         if side == "buy":
             # 买入资金预检 (按参考价上界估算, 撮合时二次校验)
             est_price = float(ref_price) if ref_price else 0.0
-            if est_price > 0 and qty * est_price * (1 + acc["slippage_bps"] / 10000) + buy_fee(qty, est_price, acc["commission_pct"]) > acc_cash:
+            slippage = 0.0 if order_type == "leader_limit" else acc["slippage_bps"] / 10000
+            if est_price > 0 and qty * est_price * (1 + slippage) + buy_fee(qty, est_price, acc["commission_pct"]) > acc_cash:
                 return None, f"可用资金不足 (需约 {qty * est_price:.0f}, 可用 {acc_cash:.0f})"
         else:
             held = sell_capacity(data_dir, symbol, account_id)
@@ -793,6 +835,9 @@ def _fill_order(
     execution_at: str | None = None,
     execution_time_kind: str = "unknown",
     execution_time_is_representative: bool = False,
+    apply_execution_slippage: bool = True,
+    enforce_daily_price_limits: bool = True,
+    execution_evidence: dict | None = None,
 ) -> dict | None:
     """按指定 raw 价成交一笔订单 (费用/滑点/资金与持仓校验), 返回 fill 或 None。
 
@@ -802,18 +847,22 @@ def _fill_order(
     acc = get_account(data_dir, account_id)
     symbol, side, qty = order["symbol"], order["side"], int(order["qty"])
     asset_type = order.get("asset_type", "stock")
-    price = apply_slippage(raw_price, side, float(acc["slippage_bps"]))
+    price = (
+        apply_slippage(raw_price, side, float(acc["slippage_bps"]))
+        if apply_execution_slippage else float(raw_price)
+    )
 
     # 涨跌停检查 (基于上一交易日 raw close; 无上日收盘则跳过检查 — 新股/数据缺失)
-    prev = _prev_close(data_dir, symbol, asset_type, day)
-    if prev is not None:
-        up, down = limit_prices(prev, symbol, asset_type)
-        if side == "buy" and price >= up:
-            _queue_or_expire(data_dir, order, acc, f"触及涨停 {up} 买不进 (模拟)", account_id)
-            return None
-        if side == "sell" and price <= down:
-            _queue_or_expire(data_dir, order, acc, f"触及跌停 {down} 卖不出 (模拟)", account_id)
-            return None
+    if enforce_daily_price_limits:
+        prev = _prev_close(data_dir, symbol, asset_type, day)
+        if prev is not None:
+            up, down = limit_prices(prev, symbol, asset_type)
+            if side == "buy" and price >= up:
+                _queue_or_expire(data_dir, order, acc, f"触及涨停 {up} 买不进 (模拟)", account_id)
+                return None
+            if side == "sell" and price <= down:
+                _queue_or_expire(data_dir, order, acc, f"触及跌停 {down} 卖不出 (模拟)", account_id)
+                return None
 
     fee = buy_fee(qty, price, acc["commission_pct"]) if side == "buy" else sell_fee(qty, price, acc["commission_pct"], acc["stamp_tax_pct"])
     gross = qty * price
@@ -866,11 +915,13 @@ def _fill_order(
         "fee": fee,
         "kind": "fill",
         "execution_date": day,
-        "execution_at": booked_at if execution_time_kind == "intraday" else _iso_beijing(execution_at),
+        "execution_at": (_iso_beijing(execution_at) or booked_at) if execution_time_kind == "intraday" else _iso_beijing(execution_at),
         "execution_time_kind": execution_time_kind,
         "execution_time_is_representative": bool(execution_time_is_representative),
         "trade_reason": trade_reason_for_order(order),
     }
+    if execution_evidence is not None:
+        fill["leader_fill_evidence"] = deepcopy(execution_evidence)
     _append_fill(data_dir, fill, account_id)
 
     order["status"] = "filled"
@@ -881,6 +932,8 @@ def _fill_order(
     order["execution_at"] = fill["execution_at"]
     order["execution_time_kind"] = execution_time_kind
     order["execution_time_is_representative"] = bool(execution_time_is_representative)
+    if execution_evidence is not None:
+        order["leader_fill_evidence"] = deepcopy(execution_evidence)
     save_order(data_dir, order, account_id)
 
     # 现金按台账重放结果定版 (重放是权威, 避免双写不一致)
@@ -1023,6 +1076,139 @@ def evaluate_intraday(
             if fill is not None:
                 events.append(_fill_event(fill, account_id))
     return events
+
+
+def match_leader_limit(
+    data_dir: Path,
+    order_id: str,
+    price: float,
+    now: datetime,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    evidence: dict | None = None,
+) -> dict | None:
+    """Explicitly fill one same-day leader-limit order at a verified visible-book price.
+
+    The service must validate the live order book and available position before calling.
+    This function rechecks the stored time/price envelope and all normal paper-account
+    constraints. ``evidence`` is copied into the append-only fill row for audit.
+    Repeated calls after a partially completed write repair the materialized account from
+    the existing fill instead of appending a second fill for the order.
+    """
+    with PAPER_LOCK:
+        order = get_order(data_dir, order_id, account_id)
+        if order is None:
+            raise ValueError(f"订单不存在: {order_id}")
+        if order.get("order_type") != "leader_limit":
+            raise ValueError("显式打板撮合只接受 leader_limit 订单")
+        previous_fills = [
+            f for f in load_fills(data_dir, account_id)
+            if f.get("kind", "fill") == "fill" and f.get("order_id") == order_id
+        ]
+        if len(previous_fills) > 1:
+            raise ValueError("订单已有多笔成交台账，拒绝再次撮合")
+        if previous_fills:
+            fill = previous_fills[0]
+            if (
+                fill.get("symbol") != order.get("symbol")
+                or fill.get("side") != order.get("side")
+                or int(fill.get("qty", -1)) != int(order.get("qty", -2))
+            ):
+                raise ValueError("已有成交台账与订单内容不一致，拒绝自动修复")
+            order.update({
+                "status": "filled",
+                "filled_at": fill.get("ts"),
+                "fill_price": fill.get("price"),
+                "fees": fill.get("fee"),
+                "execution_date": fill.get("date"),
+                "execution_at": fill.get("execution_at"),
+                "execution_time_kind": fill.get("execution_time_kind", "intraday"),
+                "execution_time_is_representative": bool(fill.get("execution_time_is_representative")),
+            })
+            if isinstance(fill.get("leader_fill_evidence"), dict):
+                order["leader_fill_evidence"] = deepcopy(fill["leader_fill_evidence"])
+            save_order(data_dir, order, account_id)
+            rebuild_positions(data_dir, account_id)
+            return fill
+
+        if order.get("status") != "pending":
+            raise ValueError(f"订单状态为 {order.get('status')}, 不可撮合")
+        acc = get_account(data_dir, account_id)
+        if acc is None:
+            raise ValueError("模拟账户不存在")
+        if acc.get("status") != "active":
+            raise ValueError("账户已冻结，拒绝撮合")
+
+        limits = _leader_limit_constraints(
+            order.get("side"), order.get("ref_price"), order.get("execution_constraints"),
+        )
+        if limits is None:
+            raise ValueError("打板限价订单的时间或价格约束无效")
+        created, expires, limit_up, limit_down = limits
+        order_created = _parse_beijing_datetime(order.get("created_at"))
+        current = _parse_beijing_datetime(now)
+        if order_created is None or current is None:
+            raise ValueError("订单或撮合时刻缺少有效的北京时区时间")
+        if order_created.date() != created.date() or current.date() != created.date():
+            raise ValueError("打板限价订单仅可在创建日撮合")
+        if current < created or current > expires:
+            raise ValueError("打板限价订单尚未生效或已过期")
+        if not in_continuous_session(current):
+            raise ValueError("打板限价订单仅可在连续竞价时段撮合")
+        if isinstance(price, bool):
+            raise ValueError("盘口成交价无效")
+        try:
+            execution_price = float(price)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("盘口成交价无效") from None
+        if not math.isfinite(execution_price) or execution_price <= 0:
+            raise ValueError("盘口成交价必须为正数")
+        reference = float(order["ref_price"])
+        if order["side"] == "buy" and execution_price > reference:
+            raise ValueError("买入盘口成交价高于涨停限价")
+        if order["side"] == "sell" and execution_price < reference:
+            raise ValueError("卖出盘口成交价低于最低接受价")
+        if not limit_down <= execution_price <= limit_up:
+            raise ValueError("盘口成交价超出当日涨跌停范围")
+        if evidence is not None and not isinstance(evidence, dict):
+            raise ValueError("盘口成交证据必须为对象")
+
+        return _fill_order(
+            data_dir,
+            order,
+            execution_price,
+            current.date().isoformat(),
+            account_id,
+            execution_at=current.isoformat(),
+            execution_time_kind="intraday",
+            apply_execution_slippage=False,
+            enforce_daily_price_limits=False,
+            execution_evidence=evidence,
+        )
+
+
+def expire_leader_limit(
+    data_dir: Path,
+    order_id: str,
+    reason: str,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+) -> tuple[dict | None, str | None]:
+    """Expire a pending leader-limit order with an auditable reason; repeated expiry is safe."""
+    with PAPER_LOCK:
+        order = get_order(data_dir, order_id, account_id)
+        if order is None:
+            return None, f"订单不存在: {order_id}"
+        if order.get("order_type") != "leader_limit":
+            return None, "仅可过期 leader_limit 订单"
+        if order.get("status") == "expired":
+            return order, None
+        if order.get("status") != "pending":
+            return None, f"订单状态为 {order.get('status')}, 不可过期"
+        detail = str(reason or "").strip()
+        if not detail:
+            return None, "过期原因不能为空"
+        _expire(data_dir, order, detail, account_id)
+        return order, None
 
 
 # ── 行情读取 (结算用, 与账户无关) ───────────────────────
@@ -1231,6 +1417,26 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
             key=_order_sort_key,
         )
         for order in pending_orders:
+            if order.get("order_type") == "leader_limit":
+                limits = _leader_limit_constraints(
+                    order.get("side"), order.get("ref_price"), order.get("execution_constraints"),
+                )
+                if limits is None:
+                    _expire(data_dir, order, "打板限价订单约束无效，结算时安全过期", account_id)
+                    summary["expired"] += 1
+                    continue
+                created, expires, _limit_up, _limit_down = limits
+                settle_date = _date.fromisoformat(day)
+                if settle_date < created.date():
+                    continue
+                reason = (
+                    "打板限价订单当日盘口撮合窗口已结束，订单过期"
+                    if settle_date >= expires.date()
+                    else "打板限价订单已到创建日结算，订单过期"
+                )
+                _expire(data_dir, order, reason, account_id)
+                summary["expired"] += 1
+                continue
             constraints = order.get("execution_constraints")
             has_gap_bounds = (
                 isinstance(constraints, dict)

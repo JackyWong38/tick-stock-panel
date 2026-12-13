@@ -40,6 +40,7 @@ const ORDER_TYPE_LABEL: Record<string, string> = {
   market: '即时',
   next_open: '次日开盘',
   close: '当日收盘',
+  leader_limit: '打板限价',
 }
 
 const STATUS_LABEL: Record<string, string> = {

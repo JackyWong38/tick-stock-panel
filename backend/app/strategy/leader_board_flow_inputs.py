@@ -119,7 +119,7 @@ def _reconciled_delta(trades: pl.DataFrame, expected: float) -> tuple[float | No
 
 
 def enrich_minutes(repo, frame: pl.DataFrame, day: date) -> tuple[pl.DataFrame, str]:
-    from app.services.data_integrity import _trading_calendar
+    from app.strategy.leader_board import trading_sessions
 
     cutoff = cn_now().replace(tzinfo=None)
     if day == cutoff.date():
@@ -127,7 +127,7 @@ def enrich_minutes(repo, frame: pl.DataFrame, day: date) -> tuple[pl.DataFrame, 
     if frame.is_empty():
         return frame, "等待当前分钟结束并进入下一分钟"
     symbols = frame["symbol"].unique().to_list()
-    days = sorted(session for session in (_trading_calendar() or ()) if session < day)[-5:]
+    days = sorted(session for session in trading_sessions(day) if session < day)[-5:]
     history = repo.get_minute_for_backtest(symbols, days)
     reference = historical_volume(history, days)
     tape = read_tape(repo.store.data_dir, symbols, day, cutoff)

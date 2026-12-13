@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from datetime import date, datetime, time, timedelta
+from functools import lru_cache
 
 import polars as pl
 
@@ -18,6 +19,35 @@ STRATEGY_IDS = (*STRATEGIES, *FLOW_STRATEGIES)
 AUCTION_START = time(9, 25)
 OPEN = time(9, 30)
 THEMES = "tsp_concept_mainline_leaders"
+
+
+@lru_cache(maxsize=32)
+def _published_sessions(day: date) -> frozenset[date]:
+    from tivelo_contracts.errors import TiveloError
+    from tivelo_market_cn.calendar import CNCalendar
+    from tivelo_market_cn.presets import compile_calendar, installed_calendar_presets
+
+    start = day - timedelta(days=21)
+    as_of = datetime.combine(day, AUCTION_START, CN_TZ)
+    for preset in installed_calendar_presets():
+        try:
+            version = compile_calendar(preset, venue_id="XSHG", start=start, end=day)
+            sessions = CNCalendar(version).trading_days(start, day, as_of=as_of)
+        except TiveloError:
+            continue
+        return frozenset(session.trading_date for session in sessions)
+    return frozenset()
+
+
+def trading_sessions(day: date) -> set[date] | frozenset[date]:
+    from app.services.data_integrity import _trading_calendar
+
+    calendar = _trading_calendar()
+    if calendar and min(calendar) <= day <= max(calendar):
+        return calendar
+    # The provider's rolling list can be unavailable or end before the live session.
+    # A versioned exchange calendar can still prove the immediately preceding session.
+    return _published_sessions(day)
 
 
 def prior_pool(daily: pl.DataFrame, themes: pl.DataFrame, previous: date) -> pl.DataFrame:
@@ -112,9 +142,7 @@ def prepare_auction(repo, daily: pl.DataFrame | None, day: date, now: datetime) 
     prior = daily.filter(pl.col("date") < day)["date"].max()
     if prior is None:
         return pl.DataFrame(), "缺少上一交易日截面"
-    from app.services.data_integrity import _trading_calendar
-
-    calendar = _trading_calendar()
+    calendar = trading_sessions(day)
     if not calendar or day not in calendar or max((d for d in calendar if d < day), default=None) != prior:
         return pl.DataFrame(), "无法核对上一交易日或日线截面滞后"
     data_dir = repo.store.data_dir
@@ -142,7 +170,7 @@ def prepare_auction(repo, daily: pl.DataFrame | None, day: date, now: datetime) 
     return auction, f"已核对 {auction.height} 只前收与竞价终态，仅输出选股观察"
 
 
-def prepare_scan(repo, daily: pl.DataFrame | None, day: date) -> tuple[pl.DataFrame, str]:
+def prepare_scan(repo, daily: pl.DataFrame | None, day: date, *, minute_loader=None) -> tuple[pl.DataFrame, str]:
     now = cn_now().replace(tzinfo=None)
     cutoff = min(now, datetime.combine(day, time(15)))
     auction, note = prepare_auction(repo, daily, day, now)
@@ -150,9 +178,12 @@ def prepare_scan(repo, daily: pl.DataFrame | None, day: date) -> tuple[pl.DataFr
         return auction, note
     if cutoff.time() < FIRST_BAR:
         return pl.DataFrame(), f"已采集 {auction.height} 只竞价终态，等待 09:31 首根完整分钟线"
-    if not minute_basis_is_raw(repo.store.data_dir):
-        return pl.DataFrame(), "缺少已标记为原始价格的目标日分钟数据"
-    minutes = repo.get_minute_for_backtest(auction["symbol"].to_list(), [day])
+    symbols = sorted(auction["symbol"].to_list())
+    minutes = minute_loader(symbols) if minute_loader is not None else pl.DataFrame()
+    if minutes.is_empty():
+        if not minute_basis_is_raw(repo.store.data_dir):
+            return pl.DataFrame(), "缺少已标记为原始价格的目标日分钟数据"
+        minutes = repo.get_minute_for_backtest(symbols, [day])
     if minutes.is_empty():
         return minutes, "等待目标日未复权分钟 K 线"
     # Use only the confirmed minute prefix. 09:30 is commonly an opening snapshot.
@@ -164,20 +195,21 @@ def prepare_scan(repo, daily: pl.DataFrame | None, day: date) -> tuple[pl.DataFr
 
 
 def exit_reason(*, as_of: datetime, first_sell_day: date, sellable_qty: int, forced_exit_pending: bool,
-                mark: float, entry_price: float, peak_since_sellable: float, prior_close: float,
-                entry_day_sealed: bool, session_age: int, current_limit: float) -> str | None:
+                mark: float, entry_price: float, peak_since_sellable: float, prior_close: float | None,
+                entry_day_sealed: bool | None, session_age: int, current_limit: float) -> str | None:
     """Decision only. An executable quote and broker acknowledgement are separate."""
     if as_of.date() < first_sell_day or sellable_qty <= 0 or not (
         OPEN <= as_of.time() < time(11, 30) or time(13) <= as_of.time() < time(14, 57)
     ):
         return None
-    if not all(math.isfinite(x) and x > 0 for x in (mark, entry_price, peak_since_sellable, prior_close, current_limit)):
+    if not all(math.isfinite(x) and x > 0 for x in (mark, entry_price, peak_since_sellable, current_limit)):
         return None
     if forced_exit_pending:
         return "续报未完成退出"
     if mark <= entry_price * 0.96:
         return "保护止损"
-    if session_age == 1 and (not entry_day_sealed or mark <= prior_close * 0.97):
+    weak_open = prior_close is not None and math.isfinite(prior_close) and prior_close > 0 and mark <= prior_close * 0.97
+    if session_age == 1 and (entry_day_sealed is False or weak_open):
         return "买入日炸板或次日转弱"
     if peak_since_sellable >= entry_price * 1.05 and mark <= peak_since_sellable * 0.975:
         return "盈利回撤"

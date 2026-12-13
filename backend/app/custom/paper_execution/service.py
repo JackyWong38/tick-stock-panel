@@ -29,13 +29,14 @@ PREFIX = STRATEGY_EXECUTION_SOURCE_PREFIX
 
 
 class ExecutionService:
-    def __init__(self, data_dir: Path, engine, screener, quotes=None, capabilities=None):
+    def __init__(self, data_dir: Path, engine, screener, quotes=None, capabilities=None, *, depth=None):
         self.data_dir = Path(data_dir)
         self.root = self.data_dir / "user_data" / "extensions" / "paper_execution"
         self.engine = engine
         self.screener = screener
         self.quotes = quotes
         self.capabilities = capabilities
+        self.depth = depth
         self._minute_pool_cache: dict[tuple, tuple[float, pl.DataFrame, str | None]] = {}
         # 与 worker/API 串行；重计算不持 PAPER_LOCK，只有检查与下单持核心锁。
         self.lock = threading.RLock()
@@ -446,6 +447,10 @@ class ExecutionService:
             if enabled:
                 check_revision(self.data_dir, self.engine, state["snapshot"])
                 self._check_account(state)
+            elif state["snapshot"].get("paper_leader_board"):
+                for order in paper.load_orders(self.data_dir, account):
+                    if order["status"] == "pending" and order["order_type"] == "leader_limit":
+                        paper.expire_leader_limit(self.data_dir, order["id"], "打板模拟已暂停", account_id=account)
             state.update(
                 enabled=enabled,
                 status="waiting" if enabled else "paused",
@@ -488,7 +493,9 @@ class ExecutionService:
 
     def _tick_account(self, state: dict, fixed_now: datetime | None, results: dict) -> None:
         now = fixed_now or cn_now()
-        intraday = state["snapshot"].get("execution_mode") == "intraday"
+        snapshot = state["snapshot"]
+        intraday = snapshot.get("execution_mode") == "intraday"
+        leader_board = snapshot.get("paper_leader_board")
         if intraday and not in_continuous_session(now):
             waiting = "等待下一个连续竞价时段"
             if state.get("status") != "waiting" or state.get("message") != waiting:
@@ -509,6 +516,13 @@ class ExecutionService:
                         {s: i.get("price") for s, i in state["exits"].items()},
                         attempt_day=now.date().isoformat(),
                     )
+            if leader_board:
+                from .leader_execution import evaluate
+
+                evaluate(self, state, fixed_now, results)
+                state["checked_at"] = (fixed_now or cn_now()).isoformat()
+                self._save(state)
+                return
             self._risk_tick(state, fixed_now)
             if intraday:
                 self._intraday_orders(state, fixed_now, results)
@@ -661,6 +675,9 @@ class ExecutionService:
         qty: int,
         order_type="next_open",
         signals: list[str] | None = None,
+        execution_constraints: dict | None = None,
+        trade_label: str | None = None,
+        trade_detail: str | None = None,
     ) -> dict | None:
         token = hashlib.sha256(
             f"{state['revision']}|{bar}|{symbol}|{side}|{reason}".encode()
@@ -701,8 +718,8 @@ class ExecutionService:
             detail = f"最长持有 {int(overrides['max_hold_days'])} 个交易日"
         trade_reason = {
             "code": reason_code,
-            "label": reason_label,
-            "detail": detail,
+            "label": trade_label or reason_label,
+            "detail": trade_detail or detail,
             "strategy_id": state["snapshot"]["strategy_id"],
             "strategy_name": strategy_name,
         }
@@ -716,7 +733,6 @@ class ExecutionService:
                 custom_names.get(signal) or _signal_cn_name(signal)
                 for signal in signals
             ]
-        execution_constraints = None
         gap_bounds = state["snapshot"].get("paper_open_gap_bounds")
         if gap_bounds and side == "buy" and reason == "signal":
             signal_date = datetime.fromisoformat(bar).date()
@@ -903,12 +919,13 @@ class ExecutionService:
             "改用普通分钟源的实时股票池。"
         )
 
-    def _minute_pool_bars(self, symbols: list[str], now: datetime) -> tuple[pl.DataFrame, str | None]:
+    def _minute_pool_bars(self, symbols: list[str], now: datetime, *, raw=False) -> tuple[pl.DataFrame, str | None]:
         from app.data_providers.base import ProviderRequestError
         from app.services.kline_sync import (
             fetch_intraday_monitor_batch,
             intraday_monitor_support,
             minute_source_stamp,
+            sync_minute_batch,
         )
         from app.services.shared_work import WorkBusyError
 
@@ -924,14 +941,20 @@ class ExecutionService:
             source_stamp = minute_source_stamp()
         except Exception:  # noqa: BLE001 — a changed or unreadable source must wait
             return pl.DataFrame(), "无法确认当前普通分钟数据源，请核对数据源设置"
-        key = (now.date(), source, source_stamp, tuple(symbols))
+        key = (now.date(), source, source_stamp, tuple(symbols), raw)
         cached = self._minute_pool_cache.get(key)
         if cached and fetched_at - cached[0] <= 55:
             return cached[1], cached[2]
 
         error = None
         try:
-            frame = fetch_intraday_monitor_batch(symbols, self.capabilities, now=now)
+            if raw:
+                frame = sync_minute_batch(
+                    symbols, start_time=now.replace(hour=9, minute=30, second=0, microsecond=0),
+                    end_time=now, raw_basis=True,
+                )
+            else:
+                frame = fetch_intraday_monitor_batch(symbols, self.capabilities, now=now)
             if minute_source_stamp() != source_stamp:
                 return pl.DataFrame(), "分钟数据源在取数期间发生变化，请重新预览后重试"
         except WorkBusyError:

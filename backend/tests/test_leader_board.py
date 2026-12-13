@@ -134,6 +134,13 @@ def test_resources_declare_only_observation_strategies(monkeypatch):
         assert namespace["filter_minute_history"](pl.DataFrame(), {}).is_empty()
 
 
+def test_current_session_can_be_verified_when_provider_calendar_has_not_advanced(monkeypatch):
+    monkeypatch.setattr(data_integrity, "_trading_calendar", lambda: {PRIOR})
+    sessions = leader_board.trading_sessions(DAY)
+    assert DAY in sessions
+    assert max(day for day in sessions if day < DAY) == PRIOR
+
+
 @pytest.mark.parametrize("boards", [1, 2])
 def test_host_scans_exact_unadjusted_minutes_with_resources(tmp_path, monkeypatch, boards):
     specs = strategy_group()

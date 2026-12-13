@@ -12,6 +12,12 @@ const input = 'mt-1 w-full rounded-btn border border-border bg-base px-3 py-2 te
 const button = 'rounded-btn border border-border px-3 py-1.5 text-xs hover:bg-elevated disabled:opacity-40'
 const reasonLabels: Record<string, string> = { signal: '策略买卖点', stop_loss: '止损', take_profit: '止盈', trailing_stop: '移动止损', trailing_take_profit: '移动止盈', max_hold: '持仓到期' }
 const stockSymbolPattern = /^\d{6}\.(SH|SZ|BJ)$/
+const genericRiskFields = new Set(['stop_loss', 'take_profit', 'trailing_stop', 'trailing_take_profit_activate', 'trailing_take_profit_drawdown', 'max_hold_days'])
+
+function leaderBoardCount(snapshot: ExecutionPreview['snapshot']): 1 | 2 | null {
+  const value = (snapshot as ExecutionPreview['snapshot'] & { paper_leader_board?: number }).paper_leader_board
+  return value === 1 || value === 2 ? value : null
+}
 
 function parseSymbolPool(value: string) {
   return value.split(/[,，;；\s]+/).map(symbol => symbol.trim()).filter(Boolean)
@@ -21,22 +27,35 @@ function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
   const s = preview.snapshot
   const intraday = s.execution_mode === 'intraday'
   const minuteIntraday = intraday && s.timeframe === '1m'
+  const boards = leaderBoardCount(s)
+  const leaderBoard = boards !== null
+  const shownOverrides = leaderBoard
+    ? Object.fromEntries(Object.entries(s.overrides).filter(([key]) => !genericRiskFields.has(key)))
+    : s.overrides
+  const timing = leaderBoard
+    ? '当日分钟信号确认 → 打板策略限价委托'
+    : minuteIntraday ? '当日分钟信号确认 → 新鲜报价市价委托' : intraday ? '盘中信号确认 → 新鲜快照市价委托' : '收盘确认 → 次日开盘'
   return <div className="space-y-3 rounded-card border border-border bg-base/40 p-3 text-xs">
     <div className="flex flex-wrap items-center gap-2"><strong>{s.name}</strong><span className="text-muted">{s.source}</span><code className="text-[10px] text-muted">快照 {preview.revision.slice(0, 10)}</code></div>
     <dl className="grid grid-cols-2 gap-x-4 gap-y-2">
-      <div><dt className="text-muted">买卖时序</dt><dd>{minuteIntraday ? '当日分钟信号确认 → 新鲜报价市价委托' : intraday ? '盘中信号确认 → 新鲜快照市价委托' : '收盘确认 → 次日开盘'}</dd></div>
+      <div><dt className="text-muted">买卖时序</dt><dd>{timing}</dd></div>
       <div><dt className="text-muted">策略周期</dt><dd>{s.timeframe === '1m' ? '1 分钟' : '日线'}</dd></div>
       <div><dt className="text-muted">仓位</dt><dd>最多 {s.max_positions} 仓 · 敞口 {(s.max_exposure_pct * 100).toFixed(2)}%</dd></div>
+      {leaderBoard && <>
+        <div><dt className="text-muted">打板档位</dt><dd>{boards === 1 ? '一进二' : '二进三'}</dd></div>
+        <div className="col-span-2"><dt className="text-muted">打板仓位约束</dt><dd>单笔最多权益的 {boards === 1 ? '2%' : '1%'} · 账户敞口最多 5% · 每日新开最多 2 只、同题材最多 1 只</dd></div>
+      </>}
       {intraday && <>
         <div><dt className="text-muted">每笔仓位</dt><dd>{s.entry_pct_equity == null ? '—' : `下单时权益的 ${s.entry_pct_equity.toFixed(2)}%`}</dd></div>
         <div><dt className="text-muted">买入冷却</dt><dd>{s.cooldown_days} 个自然日</dd></div>
       </>}
       <div><dt className="text-muted">初始资金</dt><dd>{s.initial_capital.toLocaleString('zh-CN')} 元</dd></div>
       <div><dt className="text-muted">股票池</dt><dd>{s.symbols ? `${s.symbols.length} 只` : '全市场 A 股'}</dd></div>
-      <div className="col-span-2 break-words"><dt className="text-muted">买点 / 卖点</dt><dd>{s.overrides.entry_signals.join('、') || '策略候选入场'} / {s.overrides.exit_signals.join('、') || '无显式卖点，按风控退出'}</dd></div>
+      <div className="col-span-2 break-words"><dt className="text-muted">买点 / 卖点</dt><dd>{s.overrides.entry_signals.join('、') || '策略候选入场'} / {s.overrides.exit_signals.join('、') || (leaderBoard ? '按打板策略出场保护判定' : '无显式卖点，按风控退出')}</dd></div>
       <div className="col-span-2"><dt className="text-muted">费用</dt><dd>佣金万 {(s.fees.commission_pct * 10000).toFixed(2)} · 印花税千 {(s.fees.stamp_tax_pct * 1000).toFixed(2)} · 滑点 {s.fees.slippage_bps} bps</dd></div>
     </dl>
-    <details><summary className="cursor-pointer text-accent">完整参数、过滤、评分与风控</summary><pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all text-[10px] text-secondary">{JSON.stringify({ params: s.params, overrides: s.overrides }, null, 2)}</pre></details>
+    {leaderBoard && <p className="text-[11px] leading-relaxed text-muted">出场保护复用打板策略专属判定（保护止损、炸板或转弱、盈利回撤、晋级时限）；本绑定不启用通用模拟盘止盈止损。</p>}
+    <details><summary className="cursor-pointer text-accent">{leaderBoard ? '完整策略参数、过滤与评分' : '完整参数、过滤、评分与风控'}</summary><pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all text-[10px] text-secondary">{JSON.stringify({ params: s.params, overrides: shownOverrides }, null, 2)}</pre></details>
     <details><summary className="cursor-pointer text-muted">与历史回测的差异</summary><ul className="mt-2 list-disc space-y-1 pl-4 text-[11px] leading-relaxed text-muted">{preview.differences.map(d => <li key={d}>{d}</li>)}</ul></details>
   </div>
 }
@@ -115,7 +134,7 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
       }} /></label>{task?.result && !task.result.error && <button className={button} disabled={busy} onClick={() => { reset(); setReport(sourceFromReport(task.result)) }}>使用最近完成的回测结果</button>}{report && <div className="text-accent">已读取 {String(report.config?.strategy_id)}</div>}</div>}
       <button className={`${button} flex items-center gap-1 text-accent`} disabled={!source || busy} onClick={() => { if (source) { setPreview(null); previewM.mutate(source) } }}><FileInput className="h-3.5 w-3.5" />{previewM.isPending ? '核对中…' : '预览并核对参数'}</button>
       {preview && <SnapshotDetails preview={preview.value} />}
-      {preview && <><label className="flex items-start gap-2 text-[11px] leading-relaxed text-muted"><input type="checkbox" className="mt-0.5" checked={disableLegacy} disabled={busy} onChange={e => setDisableLegacy(e.target.checked)} />绑定时停用本账户的旧事件跟单规则，避免两套来源重复下单。</label><p className="text-[11px] text-muted">日线收盘确认、买卖次日开盘；保护性风控使用新鲜实时快照。仅支持当前可准确解释的配置，不支持项会在预览时说明。</p></>}
+      {preview && <><label className="flex items-start gap-2 text-[11px] leading-relaxed text-muted"><input type="checkbox" className="mt-0.5" checked={disableLegacy} disabled={busy} onChange={e => setDisableLegacy(e.target.checked)} />绑定时停用本账户的旧事件跟单规则，避免两套来源重复下单。</label><p className="text-[11px] text-muted">{leaderBoardCount(preview.value.snapshot) ? '打板退出保护复用策略专属判定；本绑定不启用通用模拟盘止盈止损。' : '日线收盘确认、买卖次日开盘；保护性风控使用新鲜实时快照。仅支持当前可准确解释的配置，不支持项会在预览时说明。'}</p></>}
     </div>
     {(preview || error) && <div className="shrink-0 space-y-2 border-t border-border bg-surface px-5 py-3">
       {error && <div role="alert" className="rounded-btn bg-danger/10 p-2 text-xs text-danger">{error}</div>}
@@ -150,7 +169,7 @@ export function StrategyExecutionPanel({ account }: { account: string }) {
     {query.isError && <div role="alert" className="text-xs text-danger">{query.error.message}<button className={`${button} ml-2`} onClick={() => query.refetch()}>重试</button></div>}
     {!query.isPending && !query.isError && !binding && <p className="text-[11px] leading-relaxed text-muted">绑定回测配置，按策略买点开仓、卖点平仓。直接读取逐股信号，支持多标的同时触发，运行不依赖页面保持打开。</p>}
     {binding && <>
-      <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="truncate text-xs font-medium">{binding.snapshot.name} · {executionStatusLabel(binding)}</div><p className="mt-1 text-[11px] leading-relaxed text-muted">{binding.message}</p>{binding.risk_message && <p className="mt-1 text-[11px] text-muted">{binding.risk_message}</p>}</div><button className={`${button} flex shrink-0 items-center gap-1`} disabled={toggle.isPending} onClick={() => toggle.mutate()}>{binding.enabled ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}{binding.enabled ? '暂停' : '恢复'}</button></div>
+      <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="truncate text-xs font-medium">{binding.snapshot.name} · {executionStatusLabel(binding)}</div><p className="mt-1 text-[11px] leading-relaxed text-muted">{binding.message}</p>{!leaderBoardCount(binding.snapshot) && binding.risk_message && <p className="mt-1 text-[11px] text-muted">{binding.risk_message}</p>}</div><button className={`${button} flex shrink-0 items-center gap-1`} disabled={toggle.isPending} onClick={() => toggle.mutate()}>{binding.enabled ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}{binding.enabled ? '暂停' : '恢复'}</button></div>
       <div className="text-[10px] text-muted">最近处理信号日：{binding.last_bar || '尚未处理'} · 快照 {binding.revision.slice(0, 10)}</div>
       <details><summary className="cursor-pointer text-xs text-accent">参数与差异</summary><div className="mt-2"><SnapshotDetails preview={binding} /></div></details>
       <p className="text-[10px] leading-relaxed text-muted">请勿在本账户手动下单或启用旧规则；检测到其他来源委托会暂停跟单。暂停不撤销已有委托，请在订单列表处理。</p>
