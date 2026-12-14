@@ -1,4 +1,4 @@
-"""Launch the unmodified DSA checkout with the local TSP model route."""
+"""Launch the unmodified DSA checkout with Panel's model and public news search."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 
+from dsa_free_search import configure_search_environment, install_search_api, search_base
 
 TOKEN_FILENAME = ".tsp-ai-bridge-token"
 CONFIG_FILENAME = ".tsp-litellm-config.yaml"
@@ -112,12 +113,19 @@ def main() -> int:
 
     @wraps(setup_env)
     def setup_shared_env(override: bool = False):
+        if os.environ.get("SEARXNG_BASE_URLS") == search_base(arguments.web_port):
+            os.environ.pop("SEARXNG_BASE_URLS", None)
         result = setup_env(override=override)
         # DSA reloads .env after its settings page saves unrelated settings.
         os.environ.update(overrides)
+        configure_search_environment(arguments.web_port)
         return result
 
     config.setup_env = setup_shared_env
+    setup_shared_env()
+    from api.app import app
+
+    install_search_api(app)
     entrypoint = checkout / "main.py"
     sys.argv = [str(entrypoint), "--serve-only", "--host", "127.0.0.1", "--port", str(arguments.web_port)]
     runpy.run_path(str(entrypoint), run_name="__main__")
