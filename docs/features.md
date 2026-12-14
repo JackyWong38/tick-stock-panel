@@ -258,7 +258,7 @@ Windows 的 `start-tsp.bat` 会从 `.venv/tools/futu-opend-*` 查找便携版 Op
 
 侧栏的「每日股票分析」接入 [Daily Stock Analysis](https://github.com/ZhuLinsen/daily_stock_analysis) 的原版工作台。站内可使用手动分析、历史报告、Agent 问股、持仓、决策信号、选股、数据中心、回测、提醒、用量和设置。定时任务及通知渠道在工作台自己的「设置」中管理。
 
-在 Windows 上运行项目根目录的 `start-dsa.bat`，再打开侧栏入口。首次运行会检出固定版本 `v3.35.0`，创建独立 Python 环境并构建前端，需要 Git、uv、Node.js 和 npm。已有的本地 Panel 工具目录可提供 uv 和 Python。分析服务只监听本机 `3020` 端口，关闭启动窗口或按 `Ctrl+C` 即可停止。Panel 使用自定义前端端口时，运行 `scripts/start-dsa.ps1 -PanelPort <Panel 前端端口>`。
+在 Windows 上运行项目根目录的 `start-dsa.bat`，再打开侧栏入口。首次运行会检出固定版本 `v3.36.0`，创建独立 Python 环境并构建前端，需要 Git、uv、Node.js 和 npm。已有 `v3.35.0` 安装会在追踪的源码无本地修改时升级，并重新校验依赖和构建前端。配置与分析数据留在原目录。已有的本地 Panel 工具目录可提供 uv 和 Python。分析服务只监听本机 `3020` 端口，关闭启动窗口或按 `Ctrl+C` 即可停止。Panel 使用自定义前端端口时，运行 `scripts/start-dsa.ps1 -PanelPort <Panel 前端端口>`。
 
 首次进入时按上游提示设置工作台管理员密码。分析与 Agent 问股自动使用 TSP 当前的 Chat Completions 配置，经本机桥接调用，后续在 TSP 保存新配置即可。工作台的数据源、持仓和通知设置由 DSA 管理，运行数据保存在 `data/daily-stock-analysis/`。使用自定义 TSP 后端端口时，在启动脚本传入 `-BackendPort`。侧栏页也提供独立窗口入口。
 
