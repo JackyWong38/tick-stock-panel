@@ -24,6 +24,7 @@ from pathlib import Path
 from app.market_time import cn_now
 from app.services.fs_utils import atomic_write_text
 from app.strategy import paper
+from app.strategy.paper_exit_detail import exit_detail
 
 logger = logging.getLogger(__name__)
 
@@ -244,11 +245,6 @@ def _resolve_side(rule: dict, ev: dict) -> str | None:
     return None
 
 
-def _held_qty(data_dir: Path, symbol: str, account_id: str) -> int:
-    p = paper.load_positions(data_dir, account_id).get(symbol)
-    return int(p["qty"]) if p else 0
-
-
 def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.DEFAULT_ACCOUNT_ID) -> list[dict]:
     """监控事件 → 自动下单。返回本次创建的订单列表 (被拒订单只记日志)。
 
@@ -278,6 +274,7 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                     continue
                 if _in_cooldown(data_dir, rule, symbol, int(rule.get("cooldown_days", 0)), account_id):
                     continue
+                position = None
                 if side == "buy":
                     max_positions = int(rule.get("max_positions", 0))
                     if max_positions > 0:
@@ -290,9 +287,10 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                             continue
                     qty = _sizing_qty(data_dir, rule, float(price), account_id)
                 else:
+                    position = paper.load_positions(data_dir, account_id).get(symbol)
                     # auto 的出场卖出 = 全平该标的 (策略出场语义); 固定 sell 规则仍按 sizing。
                     if rule.get("side") == "auto":
-                        qty = _held_qty(data_dir, symbol, account_id)
+                        qty = int(position["qty"]) if position else 0
                         if qty <= 0:
                             continue  # 未持仓, 出场信号无意义
                     else:
@@ -306,6 +304,11 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                 if qty <= 0:
                     logger.info("paper auto %s: %s 金额不足以一手 (价 %s)", rule["name"], symbol, price)
                     continue
+                reason = _trade_reason(rule, ev)
+                if side == "sell":
+                    reason["detail"] = exit_detail(
+                        paper._iso_beijing(ev.get("ts")), price, position, rule=reason["detail"],
+                    )
                 order, err = paper.create_order(
                     data_dir, symbol, side,
                     account_id=account_id,
@@ -313,7 +316,7 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                     order_type=rule["order_type"],
                     ref_price=float(price),
                     source=f"auto:{rule['id']}",
-                    trade_reason=_trade_reason(rule, ev),
+                    trade_reason=reason,
                 )
                 if err:
                     logger.info("paper auto %s: %s 下单被拒: %s", rule["name"], symbol, err)

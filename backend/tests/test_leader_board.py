@@ -81,6 +81,48 @@ def test_exit_intents_are_t1_and_preserve_unfilled_latched_exit():
     assert exit_reason(as_of=datetime.combine(DAY, time(10)), **{**kwargs, "forced_exit_pending": False}) == "保护止损"
 
 
+def test_exit_decisions_expose_the_same_frozen_rule_thresholds():
+    base = dict(first_sell_day=DAY, sellable_qty=100, forced_exit_pending=False,
+                entry_price=11.0, peak_since_sellable=11.0, prior_close=11.0,
+                entry_day_sealed=True, session_age=1, current_limit=12.1)
+    stop = leader_board.exit_decision(
+        as_of=datetime.combine(DAY, time(10), CN_TZ), mark=10.5, **base,
+    )
+    assert stop["reason"] == exit_reason(
+        as_of=datetime.combine(DAY, time(10), CN_TZ), mark=10.5, **base,
+    )
+    assert stop["threshold"]["price"] == pytest.approx(10.56)
+
+    unsealed = leader_board.exit_decision(
+        as_of=datetime.combine(DAY, time(10), CN_TZ), mark=10.8,
+        **{**base, "entry_day_sealed": False}, entry_day_close=10.9, entry_limit=11.0,
+    )
+    assert unsealed["reason"] == "买入日炸板或次日转弱"
+    assert unsealed["threshold"]["entry_day_close"] == 10.9
+    assert unsealed["threshold"]["entry_limit"] == 11.0
+
+    weak = leader_board.exit_decision(
+        as_of=datetime.combine(DAY, time(10), CN_TZ), mark=10.6, **base,
+    )
+    assert weak["reason"] == "买入日炸板或次日转弱"
+    assert weak["threshold"]["weak_open_price"] == pytest.approx(10.67)
+
+    unpromoted = leader_board.exit_decision(
+        as_of=datetime.combine(DAY, time(10, 30), CN_TZ), mark=11.0,
+        **{**base, "session_age": 2},
+    )
+    assert unpromoted["reason"] == "未晋级到时退出"
+    assert unpromoted["threshold"]["price"] == 12.1
+    assert unpromoted["threshold"]["time"] == "10:30:00"
+
+    expired = leader_board.exit_decision(
+        as_of=datetime.combine(DAY, time(14, 50), CN_TZ), mark=11.0,
+        **{**base, "session_age": 2},
+    )
+    assert expired["reason"] == "持有到期"
+    assert expired["threshold"]["time"] == "14:50:00"
+
+
 def test_optimizer_uses_aligned_holdout_and_only_proposes_shadow():
     groups = parameter_grid(1)
     variants = {}

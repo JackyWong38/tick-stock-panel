@@ -63,6 +63,10 @@ def test_auto_sell_amount_above_holding_sells_whole_position(holding_500):
     assert len(orders) == 1
     assert orders[0]["side"] == "sell"
     assert orders[0]["qty"] == 500
+    detail = orders[0]["trade_reason"]["detail"]
+    assert "触发价 12 元" in detail
+    assert "触发时持仓 500 股" in detail
+    assert "持仓均价" in detail
 
 
 def test_auto_sell_cap_excludes_pending_sell_orders(holding_500):

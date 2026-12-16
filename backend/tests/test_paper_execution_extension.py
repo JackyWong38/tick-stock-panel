@@ -708,6 +708,8 @@ def test_entry_day_sell_intent_survives_restart_and_queues_before_next_open(env,
     sells = [o for o in paper.load_orders(env.root) if o["side"] == "sell"]
     assert len(sells) == 6
     assert all(o["order_type"] == "next_open" for o in sells)
+    assert all("触发于 2026-10-27" in o["trade_reason"]["detail"] for o in sells)
+    assert all("信号日收盘价 10 元" in o["trade_reason"]["detail"] for o in sells)
     assert paper.settle_day(env.root, "2026-10-28")["filled"] == 6
 
 
@@ -746,7 +748,13 @@ def test_risk_uses_raw_prices_and_fresh_per_symbol_timestamp(env, monkeypatch):
         for o in sells
     )
     assert all(o["trade_reason"]["code"] == "stop_loss" for o in sells)
-    assert all(o["trade_reason"]["detail"] == "固定止损阈值 5%" for o in sells)
+    for order in sells:
+        detail = order["trade_reason"]["detail"]
+        assert "触发价 ≤ 风控线 9.50" in detail
+        assert "设定阈值 5.00%" in detail
+        assert "触发于 2026-10-28 10:00:00" in detail
+        assert "触发价 9.4 元" in detail
+        assert "持仓均价" in detail
     # 原账务照常撮合、记录真实费用；扩展没有创建第二份成交。
     assert len(paper.evaluate_intraday(env.root, {o["symbol"]: 9.4 for o in sells})) == 6
     assert all(p["qty"] == 0 for p in paper.load_positions(env.root).values())
@@ -775,6 +783,20 @@ def test_max_hold_uses_trading_bars_not_calendar_days(env, monkeypatch):
     set_bar(env, 28, exit=False)
     env.service.tick(NOW.replace(day=28))
     assert not [o for o in paper.load_orders(env.root) if o["side"] == "sell"]
+
+
+def test_hold_limit_records_observed_days_and_configured_limit(env, monkeypatch):
+    bind(env, overrides={"max_hold_days": 1})
+    env.service.tick(NOW)
+    fill_buys(env, monkeypatch, day=28)
+    env.screener.repo = SimpleNamespace(get_daily_batch=lambda symbols, *_args, **_kwargs: pl.DataFrame({
+        "symbol": symbols, "date": [DAY.replace(day=28)] * len(symbols),
+    }))
+    set_bar(env, 28, exit=False)
+    env.service.tick(NOW.replace(day=28))
+    sells = [o for o in paper.load_orders(env.root) if o["side"] == "sell"]
+    assert len(sells) == 6
+    assert all("已持有 1 个交易日，达到 1 个交易日上限" in o["trade_reason"]["detail"] for o in sells)
 
 
 def test_fee_drift_and_manual_orders_pause_only_managed_account(env):

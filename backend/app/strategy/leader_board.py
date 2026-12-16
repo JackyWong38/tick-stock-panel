@@ -19,6 +19,12 @@ STRATEGY_IDS = (*STRATEGIES, *FLOW_STRATEGIES)
 AUCTION_START = time(9, 25)
 OPEN = time(9, 30)
 THEMES = "tsp_concept_mainline_leaders"
+STOP_LOSS_RATIO = 0.96
+WEAK_OPEN_RATIO = 0.97
+TRAILING_ACTIVATE_RATIO = 1.05
+TRAILING_DRAWDOWN_RATIO = 0.975
+MAX_HOLD_START = time(14, 50)
+UNPROMOTED_START = time(10, 30)
 
 
 @lru_cache(maxsize=32)
@@ -194,10 +200,11 @@ def prepare_scan(repo, daily: pl.DataFrame | None, day: date, *, minute_loader=N
     return minutes.join(auction, on="symbol", how="inner"), note
 
 
-def exit_reason(*, as_of: datetime, first_sell_day: date, sellable_qty: int, forced_exit_pending: bool,
-                mark: float, entry_price: float, peak_since_sellable: float, prior_close: float | None,
-                entry_day_sealed: bool | None, session_age: int, current_limit: float) -> str | None:
-    """Decision only. An executable quote and broker acknowledgement are separate."""
+def exit_decision(*, as_of: datetime, first_sell_day: date, sellable_qty: int, forced_exit_pending: bool,
+                  mark: float, entry_price: float, peak_since_sellable: float, prior_close: float | None,
+                  entry_day_sealed: bool | None, session_age: int, current_limit: float,
+                  entry_day_close: float | None = None, entry_limit: float | None = None) -> dict | None:
+    """Return the original exit rule and its evaluated threshold as one decision."""
     if as_of.date() < first_sell_day or sellable_qty <= 0 or not (
         OPEN <= as_of.time() < time(11, 30) or time(13) <= as_of.time() < time(14, 57)
     ):
@@ -205,16 +212,57 @@ def exit_reason(*, as_of: datetime, first_sell_day: date, sellable_qty: int, for
     if not all(math.isfinite(x) and x > 0 for x in (mark, entry_price, peak_since_sellable, current_limit)):
         return None
     if forced_exit_pending:
-        return "续报未完成退出"
-    if mark <= entry_price * 0.96:
-        return "保护止损"
-    weak_open = prior_close is not None and math.isfinite(prior_close) and prior_close > 0 and mark <= prior_close * 0.97
+        return {"reason": "续报未完成退出", "threshold": {"kind": "pending_exit"}}
+    stop_price = entry_price * STOP_LOSS_RATIO
+    if mark <= stop_price:
+        return {"reason": "保护止损", "threshold": {
+            "kind": "price", "operator": "<=", "price": stop_price,
+            "basis_price": entry_price, "ratio": STOP_LOSS_RATIO,
+        }}
+    weak_price = prior_close * WEAK_OPEN_RATIO if (
+        prior_close is not None and math.isfinite(prior_close) and prior_close > 0
+    ) else None
+    weak_open = weak_price is not None and mark <= weak_price
     if session_age == 1 and (entry_day_sealed is False or weak_open):
-        return "买入日炸板或次日转弱"
-    if peak_since_sellable >= entry_price * 1.05 and mark <= peak_since_sellable * 0.975:
-        return "盈利回撤"
-    if as_of.time() >= time(14, 50) and session_age >= 2:
-        return "持有到期"
-    if as_of.time() >= time(10, 30) and mark < current_limit:
-        return "未晋级到时退出"
+        return {"reason": "买入日炸板或次日转弱", "threshold": {
+            "kind": "weak_exit", "weak_open_price": weak_price,
+            "weak_open_ratio": WEAK_OPEN_RATIO,
+            "entry_day_sealed": entry_day_sealed,
+            "entry_day_close": entry_day_close,
+            "entry_limit": entry_limit,
+            "prior_close": prior_close,
+            "weak_open_triggered": weak_open,
+        }}
+    activation_price = entry_price * TRAILING_ACTIVATE_RATIO
+    trailing_price = peak_since_sellable * TRAILING_DRAWDOWN_RATIO
+    if peak_since_sellable >= activation_price and mark <= trailing_price:
+        return {"reason": "盈利回撤", "threshold": {
+            "kind": "trailing_price", "operator": "<=", "price": trailing_price,
+            "activation_price": activation_price, "peak_price": peak_since_sellable,
+            "activation_ratio": TRAILING_ACTIVATE_RATIO,
+            "drawdown_ratio": TRAILING_DRAWDOWN_RATIO,
+        }}
+    if as_of.time() >= MAX_HOLD_START and session_age >= 2:
+        return {"reason": "持有到期", "threshold": {
+            "kind": "time", "operator": ">=", "time": MAX_HOLD_START.isoformat(),
+            "minimum_session_age": 2,
+        }}
+    if as_of.time() >= UNPROMOTED_START and mark < current_limit:
+        return {"reason": "未晋级到时退出", "threshold": {
+            "kind": "price_and_time", "operator": "<", "price": current_limit,
+            "time": UNPROMOTED_START.isoformat(),
+        }}
     return None
+
+
+def exit_reason(*, as_of: datetime, first_sell_day: date, sellable_qty: int, forced_exit_pending: bool,
+                mark: float, entry_price: float, peak_since_sellable: float, prior_close: float | None,
+                entry_day_sealed: bool | None, session_age: int, current_limit: float) -> str | None:
+    """Decision only. An executable quote and broker acknowledgement are separate."""
+    decision = exit_decision(
+        as_of=as_of, first_sell_day=first_sell_day, sellable_qty=sellable_qty,
+        forced_exit_pending=forced_exit_pending, mark=mark, entry_price=entry_price,
+        peak_since_sellable=peak_since_sellable, prior_close=prior_close,
+        entry_day_sealed=entry_day_sealed, session_age=session_age, current_limit=current_limit,
+    )
+    return decision["reason"] if decision else None

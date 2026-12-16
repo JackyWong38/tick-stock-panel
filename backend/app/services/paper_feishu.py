@@ -61,6 +61,9 @@ def enqueue_fill(account_id: str, account: dict, fill: dict) -> None:
     side = "买入" if fill["side"] == "buy" else "卖出"
     reason = fill.get("trade_reason") or {}
     reason_text = " · ".join(str(reason[key]) for key in ("strategy_name", "label", "detail") if reason.get(key))
+    signals = reason.get("signal_labels") or reason.get("signals")
+    if fill["side"] == "sell" and signals:
+        reason_text = " · ".join(filter(None, (reason_text, "命中卖点 " + "、".join(map(str, signals)))))
     execution_time = fill.get("execution_at")
     if execution_time:
         execution_time = datetime.fromisoformat(execution_time).isoformat(sep=" ", timespec="seconds")

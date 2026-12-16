@@ -21,6 +21,7 @@ from app.services.fs_utils import atomic_write_text
 from app.services.shared_work import WorkBusyError
 from app.strategy import paper, paper_auto
 from app.strategy.paper import STRATEGY_EXECUTION_SOURCE_PREFIX
+from app.strategy.paper_exit_detail import exit_detail, price_text
 
 from .snapshot import check_revision, digest, execution_differences, make_snapshot
 
@@ -796,6 +797,7 @@ class ExecutionService:
                         symbol, {
                             "reason": "signal", "bar": day, "price": prices.get(symbol),
                             "signals": exit_signals.get(symbol, []),
+                            "detail": exit_detail(day, prices.get(symbol), pos, basis="信号日收盘价"),
                         }
                     )
                 elif (
@@ -803,7 +805,13 @@ class ExecutionService:
                     and hold_days.get(symbol, 0) >= snapshot["overrides"]["max_hold_days"]
                 ):
                     state["exits"].setdefault(
-                        symbol, {"reason": "max_hold", "bar": day, "price": prices.get(symbol)}
+                        symbol, {
+                            "reason": "max_hold", "bar": day, "price": prices.get(symbol),
+                            "detail": exit_detail(
+                                day, prices.get(symbol), pos, basis="信号日收盘价",
+                                rule=_holding_limit_detail(hold_days[symbol], snapshot["overrides"]["max_hold_days"]),
+                            ),
+                        }
                     )
             self._save(state)
             self._sell_intents(state, positions, orders, prices, attempt_day=day)
@@ -990,7 +998,13 @@ class ExecutionService:
                 if max_hold_days and hold_days.get(symbol, 0) >= max_hold_days:
                     state["exits"].setdefault(
                         symbol,
-                        {"reason": "max_hold", "bar": today_text, "price": prices.get(symbol)},
+                        {
+                            "reason": "max_hold", "bar": today_text, "price": prices.get(symbol),
+                            "detail": exit_detail(
+                                now.isoformat(), prices.get(symbol), positions[symbol],
+                                rule=_holding_limit_detail(hold_days[symbol], max_hold_days),
+                            ),
+                        },
                     )
             if state.get("exits"):
                 self._save(state)
@@ -1266,6 +1280,11 @@ class ExecutionService:
                         symbol, {
                             "reason": reason, "bar": str(quote_stamp), "price": prices[symbol],
                             "signals": exit_signals.get(symbol, []),
+                            "detail": exit_detail(
+                                decision_time.isoformat(), prices[symbol], positions[symbol],
+                                rule=_holding_limit_detail(hold_days[symbol], max_hold_days)
+                                if reason == "max_hold" else None,
+                            ),
                         }
                     )
             exits = exit_hits | set(state["exits"])
@@ -1426,6 +1445,8 @@ class ExecutionService:
                 else 0
             )
             if qty:
+                bar = str(intent.get("bar") or "")
+                trigger_at = paper._iso_beijing(int(bar)) if bar.isdigit() else bar
                 self._submit(
                     state,
                     orders,
@@ -1437,6 +1458,7 @@ class ExecutionService:
                     qty=qty,
                     order_type="market" if market else "next_open",
                     signals=intent.get("signals"),
+                    trade_detail=intent.get("detail") or exit_detail(trigger_at, intent.get("price")),
                 )
 
     def _risk_tick(self, state: dict, fixed_now: datetime | None) -> None:
@@ -1516,10 +1538,27 @@ class ExecutionService:
                 # T+1 与回测一样：入场日不触发保护性卖出，但记录后续观测峰值。
                 if buy["date"] >= day.isoformat():
                     continue
-                reason = risk_reason(state["snapshot"]["overrides"], entry, peak, price)
-                if reason:
+                trigger = _risk_trigger(risk, entry, peak, price)
+                if trigger:
+                    reason, threshold = trigger
+                    operator = "≥" if reason == "take_profit" else "≤"
+                    rule = f"触发价 {operator} 风控线 {price_text(threshold)} 元，风控基准 {price_text(entry)} 元"
+                    if reason != "trailing_take_profit":
+                        rule += f"，设定阈值 {abs(risk[reason]):.2%}"
+                    else:
+                        rule += (
+                            f"，启动涨幅 {risk['trailing_take_profit_activate']:.2%}"
+                            f"，设定回撤 {risk['trailing_take_profit_drawdown']:.2%}"
+                        )
+                    if reason in ("trailing_stop", "trailing_take_profit"):
+                        rule += f"，观测峰值 {price_text(peak)} 元，较峰值回撤 {max(0.0, 1 - price / peak):.2%}"
+                    else:
+                        rule += f"，较风控基准 {price / entry - 1:+.2%}"
                     state["exits"].setdefault(
-                        symbol, {"reason": reason, "bar": day.isoformat(), "price": price}
+                        symbol, {
+                            "reason": reason, "bar": day.isoformat(), "price": price,
+                            "detail": exit_detail(now.isoformat(), price, pos, rule=rule),
+                        }
                     )
             self._save(state)
             self._sell_intents(
@@ -1534,6 +1573,15 @@ def _price(value) -> float | None:
 
 
 def risk_reason(risk: dict, entry: float, peak: float, price: float) -> str | None:
+    trigger = _risk_trigger(risk, entry, peak, price)
+    return trigger[0] if trigger else None
+
+
+def _holding_limit_detail(held_days: int, available_days: int) -> str:
+    return f"已持有 {held_days} 个交易日，达到 {available_days} 个交易日上限"
+
+
+def _risk_trigger(risk: dict, entry: float, peak: float, price: float) -> tuple[str, float] | None:
     """实时观测点的风控阈值；不假定已知两次快照之间的高低点顺序。"""
     lines = []
     if risk.get("stop_loss") is not None:
@@ -1547,7 +1595,9 @@ def risk_reason(risk: dict, entry: float, peak: float, price: float) -> str | No
     if lines:
         threshold, reason = max(lines, key=lambda v: v[0])
         if price <= threshold:
-            return reason
-    if risk.get("take_profit") is not None and price >= entry * (1 + abs(risk["take_profit"])):
-        return "take_profit"
+            return reason, threshold
+    if risk.get("take_profit") is not None:
+        threshold = entry * (1 + abs(risk["take_profit"]))
+        if price >= threshold:
+            return "take_profit", threshold
     return None

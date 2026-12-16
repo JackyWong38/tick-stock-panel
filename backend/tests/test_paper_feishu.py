@@ -81,7 +81,8 @@ def test_only_selected_new_intraday_and_settlement_fills_enqueue(tmp_path, monke
     sell, error = paper.create_order(
         tmp_path, SYMBOL, "sell", qty=100, order_type="next_open", account_id="alpha",
         source="strategy-exec:token:take_profit",
-        trade_reason={"code": "take_profit", "label": "止盈卖出", "strategy_name": "示例策略"},
+        trade_reason={"code": "take_profit", "label": "止盈卖出", "strategy_name": "示例策略",
+                      "detail": "触发价 10.8 元", "signal_labels": ["跌破分时均线"]},
     )
     assert sell and error is None, error
     assert paper.settle_day(tmp_path, next_day.isoformat(), "alpha")["filled"] == 1
@@ -89,6 +90,7 @@ def test_only_selected_new_intraday_and_settlement_fills_enqueue(tmp_path, monke
     _, _, title, body, _ = submit.call_args.args
     assert title == "模拟盘卖出成交"
     assert "09:30:00+08:00（开收盘撮合时刻）" in body and "示例策略 · 止盈卖出" in body
+    assert "触发价 10.8 元" in body and "命中卖点 跌破分时均线" in body
 
     assert paper.settle_day(tmp_path, next_day.isoformat(), "alpha")["filled"] == 0
     assert len(paper.day_fill_events(tmp_path, next_day.isoformat(), "alpha")) == 1

@@ -87,6 +87,20 @@ def _bind(service, sid):
     return service.bind("default", source, revision, now=ENTRY)
 
 
+def _fill_entry(data, service):
+    _bind(service, "leader_board_1_to_2")
+    service.tick(data.now)
+    data.now += timedelta(seconds=8)
+    data.ask = 11.0
+    data.book_lag = 10
+    service.tick(data.now)
+    data.now += timedelta(seconds=8)
+    data.book_lag = 0
+    service.tick(data.now)
+    service.tick(data.now)
+    assert paper.load_fills(service.data_dir)[0]["side"] == "buy"
+
+
 def test_batch_creation_binds_all_four_cards_to_independent_accounts(env):
     _data, service = env
     metadata = service.data_dir / "user_data" / "strategy_pool.json"
@@ -160,6 +174,92 @@ def test_fill_requires_fresh_depth_after_submission_and_sell_respects_t1(env):
     buy, sell = paper.load_fills(service.data_dir)
     assert sell["price"] == 10.39 and sell["qty"] == buy["qty"]
     assert sell["execution_date"] == SELL.date().isoformat()
+
+
+def test_exit_detail_is_frozen_across_expired_order_retry(env):
+    data, service = env
+    _fill_entry(data, service)
+    data.now, data.mark, data.bars = SELL, 10.4, pl.DataFrame()
+    service.tick(data.now)
+
+    first, = [o for o in paper.load_orders(service.data_dir) if o["side"] == "sell"]
+    detail = first["trade_reason"]["detail"]
+    assert first["trade_reason"]["label"] == "保护止损"
+    assert "首次触发时间 2026-12-14 09:31:10+0800" in detail
+    assert "实际报价 10.4000 元" in detail
+    assert "买入基准 11.0000 元" in detail
+    assert "有效触发价 10.5600 元" in detail
+    assert "可卖以来峰值" in detail and "触发时持仓" in detail
+    assert service.get("default")["exits"][SYMBOL]["detail"] == detail
+
+    data.now += timedelta(seconds=31)
+    service.tick(data.now)
+    sells = [o for o in paper.load_orders(service.data_dir) if o["side"] == "sell"]
+    assert len(sells) == 2
+    expired = next(o for o in sells if o["status"] == "expired")
+    pending = next(o for o in sells if o["status"] == "pending")
+    assert expired["trade_reason"]["detail"] == pending["trade_reason"]["detail"] == detail
+    assert service.get("default")["exits"][SYMBOL]["detail"] == detail
+
+
+def test_legacy_exit_intent_without_detail_remains_submittable(env):
+    data, service = env
+    _fill_entry(data, service)
+    state = service._load("default")
+    state["exits"][SYMBOL] = {
+        "reason": "stop_loss", "label": "保护止损", "at": SELL.isoformat(),
+    }
+    service._save(state)
+
+    data.now, data.mark, data.bars = SELL, 10.4, pl.DataFrame()
+    service.tick(data.now)
+    sell, = [o for o in paper.load_orders(service.data_dir) if o["side"] == "sell"]
+    detail = sell["trade_reason"]["detail"]
+    assert sell["trade_reason"]["label"] == "保护止损"
+    assert "兼容旧版退出意图" in detail
+    assert "首次报价及触发阈值未保存" in detail
+    assert "首次触发时间 2026-12-14 09:31:10+0800" in detail
+    assert service.get("default")["exits"][SYMBOL]["detail"] == detail
+
+
+@pytest.mark.parametrize(
+    ("mark", "entry_close", "evidence"),
+    [
+        (10.6, 11.0, "次日转弱的前收基准 11.0000 元，转弱阈值 10.6700 元"),
+        (10.8, 10.9, "买入日收盘 10.9000 元，低于买入日涨停价 11.0000 元"),
+    ],
+)
+def test_weak_exit_detail_records_the_triggering_evidence(env, monkeypatch, mark, entry_close, evidence):
+    data, service = env
+    _fill_entry(data, service)
+    monkeypatch.setattr(paper, "read_daily_bar", lambda *_: {"close": entry_close})
+    data.now, data.mark, data.bars = SELL, mark, pl.DataFrame()
+    service.tick(data.now)
+
+    sell, = [o for o in paper.load_orders(service.data_dir) if o["side"] == "sell"]
+    assert sell["trade_reason"]["label"] == "买入日炸板或次日转弱"
+    assert evidence in sell["trade_reason"]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("when", "label", "threshold"),
+    [
+        (SELL.replace(hour=10, minute=30), "未晋级到时退出", "报价 < 涨停价 12.1000 元，并已到 10:30:00 检查时点"),
+        (SELL.replace(day=15, hour=14, minute=50), "持有到期", "到期时点 >= 14:50:00"),
+    ],
+)
+def test_time_based_exit_details_record_trading_day_and_threshold(env, when, label, threshold):
+    data, service = env
+    _fill_entry(data, service)
+    data.now, data.mark, data.bars = when, 11.0, pl.DataFrame()
+    service.tick(data.now)
+
+    sell, = [o for o in paper.load_orders(service.data_dir) if o["side"] == "sell"]
+    detail = sell["trade_reason"]["detail"]
+    assert sell["trade_reason"]["label"] == label
+    assert f"触发交易日 {when.date().isoformat()}" in detail
+    assert f"时段 {when.strftime('%H:%M:%S')}" in detail
+    assert threshold in detail
 
 
 @pytest.mark.parametrize("exit_mode", ["open", "timeout"])

@@ -106,6 +106,72 @@ def _best(book: dict, side: str) -> tuple[float, int] | None:
     return (price, int(size * paper.LOT_SIZE)) if price is not None and size is not None else None
 
 
+def _price_text(value) -> str:
+    return f"{value:.4f}" if isinstance(value, (int, float)) and math.isfinite(value) else "未记录"
+
+
+def _exit_detail(*, at, mark, entry, peak, first_sell_day, session_age, threshold,
+                 position_qty, available_qty, queued_qty, order_qty) -> str:
+    when = _stamp(at)
+    time_text = when.strftime("%Y-%m-%d %H:%M:%S%z") if when else str(at or "未知")
+    parts = [
+        f"首次触发时间 {time_text}",
+        f"实际报价 {_price_text(mark)} 元",
+        f"买入基准 {_price_text(entry)} 元",
+        f"可卖以来峰值 {_price_text(peak)} 元",
+    ]
+    kind = threshold.get("kind")
+    if kind == "price":
+        parts.append(
+            f"有效触发价 {_price_text(threshold['price'])} 元"
+            f"（报价 {threshold['operator']} 买入基准 {_price_text(threshold['basis_price'])}"
+            f" × {threshold['ratio'] * 100:g}%）"
+        )
+    elif kind == "weak_exit":
+        close, limit = threshold.get("entry_day_close"), threshold.get("entry_limit")
+        if threshold.get("entry_day_sealed") is False:
+            parts.append(
+                "买入日收盘 " + _price_text(close) + " 元"
+                "，低于买入日涨停价 " + _price_text(limit) + " 元"
+            )
+        if threshold.get("weak_open_triggered"):
+            parts.append(
+                "次日转弱的前收基准 " + _price_text(threshold.get("prior_close"))
+                + " 元，转弱阈值 " + _price_text(threshold.get("weak_open_price"))
+                + " 元（报价 <= 前收基准 × "
+                + f"{threshold['weak_open_ratio'] * 100:g}%）"
+            )
+        if threshold.get("entry_day_sealed") is None:
+            parts.append("首日封板状态未知")
+    elif kind == "trailing_price":
+        parts.append(
+            f"有效回撤触发价 {_price_text(threshold['price'])} 元"
+            f"（峰值 {_price_text(threshold['peak_price'])} 元 × "
+            f"{threshold['drawdown_ratio'] * 100:g}%，激活价 "
+            f"{_price_text(threshold['activation_price'])} 元）"
+        )
+    elif kind == "time":
+        parts.append(
+            f"到期时点 {threshold['operator']} {threshold['time']}，"
+            f"要求持有至少 {threshold['minimum_session_age']} 个可卖交易日"
+        )
+    elif kind == "price_and_time":
+        parts.append(
+            f"未晋级时的报价 {threshold['operator']} 涨停价 {_price_text(threshold['price'])} 元，"
+            f"并已到 {threshold['time']} 检查时点"
+        )
+    elif kind == "pending_exit":
+        parts.append("已有退出意图等待完成")
+    parts.extend((
+        f"触发交易日 {when.date().isoformat() if when else '未知'}，"
+        f"时段 {when.strftime('%H:%M:%S') if when else '未知'}，"
+        f"可卖交易日序号至少 {session_age}（首个可卖日 {first_sell_day.isoformat()}）",
+        f"触发时持仓 {position_qty} 股，可卖容量 {available_qty} 股，"
+        f"待卖预留 {queued_qty} 股，本次委托 {order_qty} 股",
+    ))
+    return "。".join(parts)
+
+
 def _manage_orders(service, state, now, fixed_now, quotes, orders, shared):
     waiting = []
     for order in _pending(orders):
@@ -201,8 +267,8 @@ def _submit_exits(service, state, now, quotes, positions, orders):
             continue
         if not (leader_board.OPEN <= now.time() < time(11, 30) or time(13) <= now.time() < time(14, 57)):
             continue
-        qty, queued = paper.sell_capacity(service.data_dir, symbol, state["account"]) or (0, 0)
-        qty = ((qty - queued) // paper.LOT_SIZE) * paper.LOT_SIZE
+        available_qty, queued = paper.sell_capacity(service.data_dir, symbol, state["account"]) or (0, 0)
+        qty = ((available_qty - queued) // paper.LOT_SIZE) * paper.LOT_SIZE
         if qty <= 0 or symbol in pending_sells:
             continue
         buys = [(i, f) for i, f in enumerate(fills) if f.get("symbol") == symbol and f.get("side") == "buy"]
@@ -222,10 +288,10 @@ def _submit_exits(service, state, now, quotes, positions, orders):
         ) else entry
         peak = max(peak, quote[0])
         state["risk"][symbol] = {"entry_order": buy["order_id"], "peak": peak, "factor": factor}
+        second = paper.next_trading_session(first_sell_day)
+        age = 1 if now.date() == first_sell_day else 2 if second and now.date() >= second else 0
         intent = state["exits"].get(symbol)
         if intent is None:
-            second = paper.next_trading_session(first_sell_day)
-            age = 1 if now.date() == first_sell_day else 2 if second and now.date() >= second else 0
             reference = previous.get("entry_close")
             if age == 1 and reference is None:
                 bar = paper.read_daily_bar(service.data_dir, symbol, "stock", buy["date"])
@@ -233,20 +299,51 @@ def _submit_exits(service, state, now, quotes, positions, orders):
             state["risk"][symbol]["entry_close"] = reference
             constraints = by_id.get(buy["order_id"], {}).get("execution_constraints") or {}
             entry_limit = _price(constraints.get("leader_limit_up"))
-            reason = leader_board.exit_reason(
+            entry_day_close = reference / factor if reference else None
+            decision = leader_board.exit_decision(
                 as_of=now, first_sell_day=first_sell_day, sellable_qty=qty, forced_exit_pending=False,
                 mark=quote[0], entry_price=entry, peak_since_sellable=peak,
-                prior_close=reference / factor if reference else None,
+                prior_close=entry_day_close,
                 entry_day_sealed=reference >= entry_limit if reference and entry_limit else None,
                 session_age=age, current_limit=quote[2],
+                entry_day_close=reference, entry_limit=entry_limit,
             )
-            if reason is None:
+            if decision is None:
                 continue
-            intent = {"reason": _EXIT_CODES[reason], "label": reason, "at": now.isoformat()}
+            reason = decision["reason"]
+            detail = _exit_detail(
+                at=now, mark=quote[0], entry=entry, peak=peak, first_sell_day=first_sell_day,
+                session_age=age, threshold=decision["threshold"], position_qty=position["qty"],
+                available_qty=available_qty, queued_qty=queued, order_qty=qty,
+            )
+            intent = {
+                "reason": _EXIT_CODES[reason], "label": reason, "at": now.isoformat(),
+                "detail": detail,
+            }
             state["exits"][symbol] = intent
             service._save(state)
-        _place(service, state, orders, symbol, "sell", now, quote, qty, intent["reason"],
-               intent["label"], f"退出触发于 {intent['at']}，等待可验证的买方盘口")
+        elif not intent.get("detail"):
+            # Older persisted intents only have reason/label/at. Preserve that
+            # trigger timestamp and freeze a clearly marked migration detail.
+            detail = _exit_detail(
+                at=intent.get("at"), mark=quote[0], entry=entry, peak=peak,
+                first_sell_day=first_sell_day, session_age=age,
+                threshold={"kind": "pending_exit"}, position_qty=position["qty"],
+                available_qty=available_qty, queued_qty=queued, order_qty=qty,
+            )
+            intent["detail"] = (
+                f"兼容旧版退出意图（原因 {intent.get('label') or intent.get('reason') or '未知'}）。"
+                "首次报价及触发阈值未保存。本次重挂快照记录如下。" + detail
+            )
+            state["exits"][symbol] = intent
+            service._save(state)
+        label = intent.get("label") or next(
+            (name for name, code in _EXIT_CODES.items() if code == intent.get("reason")),
+            "打板退出",
+        )
+        reason_code = intent.get("reason") or _EXIT_CODES.get(label, "leader_weak_exit")
+        _place(service, state, orders, symbol, "sell", now, quote, qty, reason_code,
+               label, intent["detail"])
 
 
 def _entry_rows(service, state, frame, now, shared):
