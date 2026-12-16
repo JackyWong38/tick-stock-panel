@@ -29,6 +29,8 @@ def bridge(monkeypatch, tmp_path):
     def upstream(request):
         body = json.loads(request.content)
         requests.append((request, body))
+        if current.get("reject_thinking") and "thinking" in body:
+            return httpx.Response(400, json={"error": {"message": "unsupported parameter", "param": "thinking"}})
         if body.get("stream"):
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=b"data: [DONE]\n\n")
         return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [{"id": "lookup"}]}}]})
@@ -75,3 +77,25 @@ def test_bridge_uses_live_panel_model_and_keeps_streaming_tool_contract(bridge):
     assert str(requests[0][0].url) == "https://opencode.ai/inference/go/openai/v1/chat/completions"
     assert requests[0][0].headers["authorization"] == "Bearer upstream-key"
     assert requests[0][0].headers["x-opencode-session"] == requests[1][0].headers["x-opencode-session"]
+
+
+@pytest.mark.parametrize("reject_thinking", [False, True])
+def test_bridge_prefers_json_content_for_deepseek_flash(bridge, reject_thinking):
+    requests, current = bridge
+    current.update(model="deepseek-v4.1-flash", reject_thinking=reject_thinking)
+    client = TestClient(app, client=("127.0.0.1", 5100), headers={"Authorization": f"Bearer {BRIDGE_TOKEN}"})
+    body = {
+        "messages": [{"role": "user", "content": "Return one JSON ranking"}],
+        "response_format": {"type": "json_object"},
+        "max_tokens": 10,
+    }
+    assert client.post(dsa_ai.CHAT_PATH, json=body).status_code == 200
+    assert requests[0][1]["thinking"] == {"type": "disabled"}
+    assert requests[0][1]["response_format"] == body["response_format"]
+    if reject_thinking:
+        assert len(requests) == 2
+        assert "thinking" not in requests[1][1]
+    else:
+        assert len(requests) == 1
+        assert client.post(dsa_ai.CHAT_PATH, json={**body, "thinking": {"type": "enabled"}}).status_code == 200
+        assert requests[1][1]["thinking"] == {"type": "enabled"}

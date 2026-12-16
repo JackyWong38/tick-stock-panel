@@ -99,6 +99,19 @@ async def chat_completions(request: Request) -> Response:
         return _error(400, str(exc))
 
     messages = ai.prepare_tool_messages(messages, model=model, base_url=base_url)
+    response_format = payload.get("response_format")
+    prefer_json_answer = (
+        not stream
+        and isinstance(response_format, dict)
+        and response_format.get("type") == "json_object"
+        and "thinking" not in payload
+        and "reasoning_effort" not in payload
+        and model.strip().lower() == "deepseek-v4.1-flash"
+        and ai._is_opencode_go_url(base_url)
+    )
+    # This model can spend the entire completion budget on reasoning before
+    # emitting any JSON. Use its supported final-answer mode for JSON requests.
+    upstream_payload = {**payload, "thinking": {"type": "disabled"}} if prefer_json_answer else payload
     # Tool calls append history. Keep the routing ID stable across those requests.
     first_user = next((message.get("content") for message in messages if message.get("role") == "user"), None)
     digest = hashlib.sha256(json.dumps(first_user, sort_keys=True).encode()).hexdigest()
@@ -106,10 +119,17 @@ async def chat_completions(request: Request) -> Response:
     try:
         with ai.ai_request_session(f"dsa:{digest}"):
             client = await client_stack.enter_async_context(ai._openai_client(key, 180.0))
-            context = client.with_streaming_response.chat.completions.create(
-                model=model, messages=messages, stream=stream, extra_body=payload,
-            )
-            upstream = await client_stack.enter_async_context(context)
+            create = client.with_streaming_response.chat.completions.create
+            try:
+                upstream = await client_stack.enter_async_context(
+                    create(model=model, messages=messages, stream=stream, extra_body=upstream_payload)
+                )
+            except APIStatusError as exc:
+                if not prefer_json_answer or not ai._is_thinking_body_rejected(exc):
+                    raise
+                upstream = await client_stack.enter_async_context(
+                    create(model=model, messages=messages, stream=stream, extra_body=payload)
+                )
         if not stream:
             content = await upstream.read()
             await client_stack.aclose()

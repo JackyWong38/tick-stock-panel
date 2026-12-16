@@ -1,4 +1,4 @@
-"""Launch the unmodified DSA checkout with Panel's model and public news search."""
+"""Launch DSA with Panel's shared model and local data-source defaults."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import runpy
 import secrets
 import sys
 import tempfile
+from collections.abc import Mapping
 from functools import wraps
 from pathlib import Path
 
@@ -17,7 +18,23 @@ from dsa_free_search import configure_search_environment, install_search_api, se
 
 TOKEN_FILENAME = ".tsp-ai-bridge-token"
 CONFIG_FILENAME = ".tsp-litellm-config.yaml"
-ROUTE_ALIAS = "tsp-shared"
+# DSA qualifies the screening model by provider before its exact router lookup.
+ROUTE_ALIAS = "openai/tsp-shared"
+SCREENING_SOURCE_KEY = "SNAPSHOT_SOURCE_PRIORITY"
+
+
+def screening_defaults(env: Mapping[str, str]) -> dict[str, str]:
+    # The direct Datacenter feed includes volume ratio, which Sina's feed lacks.
+    sources = "em_datacenter,sina,efinance,akshare_em"
+    if any(env.get(key, "").strip() for key in ("TUSHARE_TOKEN", "TUSHARE_API_TOKEN")):
+        sources = f"tushare,{sources}"
+    defaults = {
+        SCREENING_SOURCE_KEY: sources,
+        # A full candidate ranking can exceed the upstream 2,048-token default.
+        "LLM_MAX_TOKENS": "6144",
+        "LLM_TIMEOUT_SEC": "150",
+    }
+    return {key: value for key, value in defaults.items() if not env.get(key)}
 
 
 def _read_or_create_token(path: Path) -> str:
@@ -67,7 +84,7 @@ def prepare(checkout: Path, backend_port: int) -> tuple[Path, str]:
             {
                 "model_name": ROUTE_ALIAS,
                 "litellm_params": {
-                    "model": f"openai/{ROUTE_ALIAS}",
+                    "model": ROUTE_ALIAS,
                     "api_base": base_url,
                     "api_key": "os.environ/TSP_AI_BRIDGE_TOKEN",
                     "timeout": 180,
@@ -108,16 +125,24 @@ def main() -> int:
 
     sys.path.insert(0, str(checkout))
     from src import config  # The original DSA checkout is installed alongside Panel.
+    from src.services.screening.config import resolve_screening_env
 
     setup_env = config.setup_env
+    applied_screening_defaults: dict[str, str] = {}
 
     @wraps(setup_env)
     def setup_shared_env(override: bool = False):
+        nonlocal applied_screening_defaults
         if os.environ.get("SEARXNG_BASE_URLS") == search_base(arguments.web_port):
             os.environ.pop("SEARXNG_BASE_URLS", None)
+        for key, value in applied_screening_defaults.items():
+            if os.environ.get(key) == value:
+                os.environ.pop(key)
         result = setup_env(override=override)
         # DSA reloads .env after its settings page saves unrelated settings.
         os.environ.update(overrides)
+        applied_screening_defaults = screening_defaults(resolve_screening_env())
+        os.environ.update(applied_screening_defaults)
         configure_search_environment(arguments.web_port)
         return result
 
