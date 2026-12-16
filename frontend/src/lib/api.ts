@@ -3153,7 +3153,42 @@ export interface AiSettingsPayload {
   round_checkpoint?: number
 }
 
+export type Bagholder50ViewKey = 'holdings_today' | 'avoid_tomorrow'
+
+export interface Bagholder50Item {
+  ts_code: string
+  name: string
+  today_return: number
+  bagholder_rank: number
+  bagholder_score: number
+}
+
+export interface Bagholder50View {
+  status: 'ready' | 'not_ready'
+  signal_date: string | null
+  trade_date: string | null
+  items: Bagholder50Item[]
+}
+
+export interface Bagholder50Summary {
+  latest_date: string
+  latest_point: number
+  annualized_return: number | null
+  recent_returns: Record<'1d' | '5d' | '20d', number | null>
+  published_at: string
+  expected_update_time: string
+  selected_view: Bagholder50ViewKey
+  views: Record<Bagholder50ViewKey, Bagholder50View>
+}
+
+export interface Bagholder50History {
+  points: Array<{ date: string; close: number }>
+  publication_start: string | null
+}
+
 export const api = {
+  bagholder50Summary: () => request<Bagholder50Summary>('/api/custom/bagholder50', { quiet: true }),
+  bagholder50History: () => request<Bagholder50History>('/api/custom/bagholder50/history', { quiet: true }),
   futuResearch: (symbol: string) => request<FutuResearch>(
     `/api/custom/investment-review/research?symbol=${encodeURIComponent(symbol)}`, { quiet: true, timeoutMs: 30_000 },
   ),
