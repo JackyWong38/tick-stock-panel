@@ -1,0 +1,19 @@
+Bagholder 50 upstream notice
+
+Upstream project: https://github.com/toocoldcc/bagholder50
+Pinned source revision: 163f3837ff54113b8a345cc5504c298de884cac8
+Upstream license: MIT. See LICENSE for the complete notice and terms.
+Upstream copyright: Copyright (c) 2026 toocoldcc (冷西西).
+
+TSP integration changes:
+- Tushare SDK calls in scripts/fetch_tushare.py are adapted to the
+  documented HTTPS REST endpoint at https://api.tushare.pro.
+- Missing or mismatched trading dates from daily inputs are rejected.
+  A legitimately empty top_list date remains supported.
+- New parquet, CSV, metadata, and manifest files are written atomically.
+- The optional --research-exports flag writes scores_latest.csv and
+  selection_factors.csv and adds their hashes to the manifest.
+- Output verification includes the optional research exports.
+
+The Bagholder 50 methodology and base computation remain attributed to the
+upstream project.

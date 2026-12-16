@@ -1,0 +1,38 @@
+{
+  "model_name": "bagholder50_index",
+  "display_name_cn": "冷西西韭菜50指数",
+  "display_name_en": "Bagholder 50",
+  "methodology_version": "2026-08-12",
+  "status": "public_theoretical_equal_weight_index",
+  "base_date": "2016-01-04",
+  "base_point": 1000,
+  "selection": {
+    "components": [
+      "price_chase_20",
+      "turn_spike",
+      "toplist_cnt_20",
+      "elg_net_20"
+    ],
+    "price_chase_definition": "equal average of rev_20 and limit_touch_20 percentile ranks",
+    "direction_policy": "frozen prior research directions; high ranked values are treated as worse",
+    "minimum_valid_components": 4,
+    "financing_factor_policy": "removed after the pre-registered 2016-2025 OOS ablation",
+    "missing_required_data_policy": "fail closed",
+    "top_n": 50
+  },
+  "execution_for_index_return": {
+    "signal_time": "close",
+    "entry_time": "next trading-day open",
+    "exit_time": "following trading-day open",
+    "holding_interval": "one open-to-open trading interval",
+    "weighting": "equal weight across selected valid Top50 names",
+    "rebalance": "daily"
+  },
+  "page_value_policy": {
+    "cash_ledger": false,
+    "include_lot_constraints": false,
+    "include_fees_slippage_borrow": false,
+    "include_price_limit_execution": false,
+    "public_constituent_order": "Bagholder score descending; highest expected underperformance first"
+  }
+}

@@ -6,6 +6,7 @@ import { openStockPreview } from '@/extensions/stockPreview'
 import { api, type Bagholder50ViewKey } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { Bagholder50HistoryChart } from './HistoryChart'
+import { Bagholder50LocalReplica } from './LocalReplica'
 
 const OFFICIAL_URL = 'https://indices-toocoldcc.pages.dev/'
 const METHODOLOGY_URL = 'https://github.com/toocoldcc/bagholder50/blob/main/docs/methodology.md'
@@ -53,6 +54,7 @@ function Metric({ label, value, hint, positive }: { label: string; value: string
 }
 
 export function Bagholder50Page() {
+  const [activePane, setActivePane] = useState<'published' | 'local'>('published')
   const [manualView, setManualView] = useState<Bagholder50ViewKey | null>(null)
   const [historyRange, setHistoryRange] = useState<HistoryRange>('1y')
   const summary = useQuery({
@@ -61,6 +63,7 @@ export function Bagholder50Page() {
     staleTime: 60_000,
     refetchInterval: 60_000,
     retry: 1,
+    enabled: activePane === 'published',
   })
   const history = useQuery({
     queryKey: QK.bagholder50History,
@@ -68,6 +71,7 @@ export function Bagholder50Page() {
     staleTime: 5 * 60_000,
     refetchInterval: 5 * 60_000,
     retry: 1,
+    enabled: activePane === 'published',
   })
 
   const selectedView = manualView ?? summary.data?.selected_view ?? 'avoid_tomorrow'
@@ -99,6 +103,18 @@ export function Bagholder50Page() {
       />
 
       <main className="min-h-0 flex-1 overflow-y-auto px-4 pb-6 pt-4 sm:px-5">
+        <div className="mb-4 inline-flex rounded-lg border border-border bg-base/80 p-0.5" role="tablist" aria-label="韭菜50功能">
+          <button type="button" role="tab" aria-selected={activePane === 'published'} onClick={() => setActivePane('published')}
+            className={`rounded-md px-3 py-1.5 text-[10px] transition sm:text-xs ${activePane === 'published' ? 'bg-accent/15 font-medium text-accent' : 'text-secondary hover:text-foreground'}`}>
+            官方指数
+          </button>
+          <button type="button" role="tab" aria-selected={activePane === 'local'} onClick={() => setActivePane('local')}
+            className={`rounded-md px-3 py-1.5 text-[10px] transition sm:text-xs ${activePane === 'local' ? 'bg-accent/15 font-medium text-accent' : 'text-secondary hover:text-foreground'}`}>
+            本地复现
+          </button>
+        </div>
+        {activePane === 'local' ? <Bagholder50LocalReplica /> : (
+        <>
         {summary.isPending ? (
           <div role="status" className="mb-4 rounded-xl border border-border bg-surface/70 px-4 py-5 text-xs text-muted">正在读取韭菜50官方数据…</div>
         ) : summary.isError ? (
@@ -246,6 +262,8 @@ export function Bagholder50Page() {
             </section>
           </>
         ) : null}
+        </>
+        )}
       </main>
     </div>
   )

@@ -3186,9 +3186,127 @@ export interface Bagholder50History {
   publication_start: string | null
 }
 
+export type Bagholder50InputTable =
+  | 'daily'
+  | 'adj_factor'
+  | 'daily_basic'
+  | 'stk_limit'
+  | 'moneyflow'
+  | 'top_list'
+  | 'stock_basic'
+  | 'namechange'
+  | 'trade_cal'
+
+export interface Bagholder50LocalTable {
+  name: Bagholder50InputTable
+  format: 'csv' | 'parquet' | 'partitioned' | null
+  partitions: number
+}
+
+export interface Bagholder50LocalJob {
+  id: string
+  kind: 'download' | 'build' | 'verify'
+  status: 'running' | 'succeeded' | 'failed'
+  started_at: string
+  finished_at: string | null
+  message: string
+  build_id: string | null
+}
+
+export interface Bagholder50LocalBuild {
+  id: string
+  created_at: string
+  start: string
+  end: string
+}
+
+export interface Bagholder50LocalStatus {
+  tables: Bagholder50LocalTable[]
+  token_configured: boolean
+  external_data_configured: boolean
+  job: Bagholder50LocalJob | null
+  builds: Bagholder50LocalBuild[]
+  fetch_manifest: Record<string, unknown> | null
+}
+
+export interface Bagholder50LocalBuildDetail {
+  build: Bagholder50LocalBuild
+  dates: string[]
+  points: Array<{ date: string; open: number; close: number; cum_return: number; drawdown: number }>
+  daily_returns: Array<{ signal_date: string; entry_date: string; exit_date: string; long_return: number; turnover: number }>
+  metadata: Record<string, unknown>
+  manifest: Record<string, unknown>
+  files: string[]
+}
+
+export interface Bagholder50LocalSelection {
+  signal_date: string
+  items: Array<{
+    ts_code: string
+    rank: number
+    score: number
+    price_chase_20: number
+    turn_spike: number
+    toplist_cnt_20: number
+    elg_net_20: number
+  }>
+}
+
+export interface Bagholder50LocalScores {
+  signal_date: string
+  total: number
+  items: Array<{ ts_code: string; name: string | null; rank: number; score: number }>
+}
+
+export interface Bagholder50DownloadRequest {
+  start: string
+  end: string
+  tables: Bagholder50InputTable[]
+  force: boolean
+  token?: string
+}
+
 export const api = {
   bagholder50Summary: () => request<Bagholder50Summary>('/api/custom/bagholder50', { quiet: true }),
   bagholder50History: () => request<Bagholder50History>('/api/custom/bagholder50/history', { quiet: true }),
+  bagholder50LocalStatus: () => request<Bagholder50LocalStatus>('/api/custom/bagholder50/local/status', { quiet: true }),
+  bagholder50LocalImport: (table: Bagholder50InputTable, file: File, tradeDate?: string) => {
+    const body = new FormData()
+    body.append('table', table)
+    if (tradeDate) body.append('trade_date', tradeDate)
+    body.append('file', file)
+    return request<{ table: string; rows: number }>('/api/custom/bagholder50/local/inputs', {
+      method: 'POST', body, quiet: true, timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
+    })
+  },
+  bagholder50LocalDownload: (payload: Bagholder50DownloadRequest) => request<Bagholder50LocalJob>(
+    '/api/custom/bagholder50/local/download', { method: 'POST', body: JSON.stringify(payload), quiet: true },
+  ),
+  bagholder50LocalBuild: (end: string, source: 'managed' | 'external' = 'managed') => request<Bagholder50LocalJob>(
+    '/api/custom/bagholder50/local/build', { method: 'POST', body: JSON.stringify({ end, source }), quiet: true, timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS },
+  ),
+  bagholder50LocalVerify: (id: string) => request<Bagholder50LocalJob>(
+    `/api/custom/bagholder50/local/builds/${encodeURIComponent(id)}/verify`,
+    { method: 'POST', body: '{}', quiet: true, timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS },
+  ),
+  bagholder50LocalBuildDetail: (id: string) => request<Bagholder50LocalBuildDetail>(
+    `/api/custom/bagholder50/local/builds/${encodeURIComponent(id)}`, { quiet: true },
+  ),
+  bagholder50LocalSelection: (id: string, date: string) => request<Bagholder50LocalSelection>(
+    `/api/custom/bagholder50/local/builds/${encodeURIComponent(id)}/selection?date=${encodeURIComponent(date)}`,
+    { quiet: true },
+  ),
+  bagholder50LocalScores: (id: string, query = '', offset = 0) => request<Bagholder50LocalScores>(
+    `/api/custom/bagholder50/local/builds/${encodeURIComponent(id)}/scores?query=${encodeURIComponent(query)}&offset=${offset}&limit=100`,
+    { quiet: true },
+  ),
+  bagholder50LocalFile: (id: string, name: string) => request<Blob>(
+    `/api/custom/bagholder50/local/builds/${encodeURIComponent(id)}/files/${encodeURIComponent(name)}`,
+    { quiet: true, responseType: 'blob' },
+  ),
+  bagholder50LocalFetchManifest: () => request<Record<string, unknown>>(
+    '/api/custom/bagholder50/local/fetch-manifest', { quiet: true },
+  ),
   futuResearch: (symbol: string) => request<FutuResearch>(
     `/api/custom/investment-review/research?symbol=${encodeURIComponent(symbol)}`, { quiet: true, timeoutMs: 30_000 },
   ),

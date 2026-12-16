@@ -64,14 +64,14 @@ async function renderPage() {
 it('uses the server-selected view as the initial tab and keeps the recommendation visible after switching', async () => {
   await renderPage()
 
-  expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain('下个交易日避雷')
+  expect(host.querySelector('[aria-label="韭菜50名单类型"] [role="tab"][aria-selected="true"]')?.textContent).toContain('下个交易日避雷')
   expect(host.textContent).toContain('平安银行')
   expect(host.textContent).toContain('默认视图：下个交易日避雷')
   expect(host.textContent).toContain('18:00 北京时间')
 
   const todayTab = Array.from(host.querySelectorAll('[role="tab"]')).find(tab => tab.textContent?.includes('今日持有'))
   await act(async () => (todayTab as HTMLButtonElement).click())
-  expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain('今日持有')
+  expect(host.querySelector('[aria-label="韭菜50名单类型"] [role="tab"][aria-selected="true"]')?.textContent).toContain('今日持有')
   expect(host.textContent).toContain('浦发银行')
   expect(host.textContent).toContain('默认视图：下个交易日避雷')
 })
@@ -83,7 +83,7 @@ it('shows a pending state when the selected view has not been published', async 
   })
   await renderPage()
 
-  expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain('下个交易日避雷')
+  expect(host.querySelector('[aria-label="韭菜50名单类型"] [role="tab"][aria-selected="true"]')?.textContent).toContain('下个交易日避雷')
   expect(host.textContent).toContain('下个交易日避雷名单待发布')
   expect(host.textContent).not.toContain('平安银行')
 })

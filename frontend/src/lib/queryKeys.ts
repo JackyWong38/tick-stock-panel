@@ -246,6 +246,11 @@ export const QK = {
   // 韭菜50 官方理论指数摘要与完整历史曲线
   bagholder50:          ['bagholder50', 'summary'] as const,
   bagholder50History:   ['bagholder50', 'history'] as const,
+  bagholder50LocalStatus: ['bagholder50', 'local', 'status'] as const,
+  bagholder50LocalBuild: (id: string) => ['bagholder50', 'local', 'build', id] as const,
+  bagholder50LocalSelection: (id: string, date: string) => ['bagholder50', 'local', 'selection', id, date] as const,
+  bagholder50LocalScores: (id: string, date: string, query: string, offset: number) =>
+    ['bagholder50', 'local', 'scores', id, date, query, offset] as const,
   // 板块切换 (盘中轮动, 全量分钟聚合) — 30s 前端轮询刷新; seriesKey = 自定义展示板块清单,
   // filterKey = 自动活跃榜行数与排除名单 (会改变结果的参数必须进查询键)
   sectorRotation:       (kind: string, flow?: string, bucket?: number, seriesKey?: string, filterKey?: string) => ['sector-rotation', kind, flow ?? '', bucket ?? 5, seriesKey ?? '', filterKey ?? ''] as const,
