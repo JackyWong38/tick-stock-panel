@@ -659,7 +659,8 @@ class ScreenerService:
             params_map=params_map,
             overrides_map=overrides_map,
         )
-        sentiment_ids = {sid for sid in strategy_ids if sid.startswith("book_sentiment_")}
+        wj01_id = "book_sentiment_wj01_strongest_core"
+        sentiment_ids = {sid for sid in strategy_ids if sid.startswith("book_sentiment_") and sid != wj01_id}
         if self.asset_type == "stock" and sentiment_ids:
             history_bars = max(history_bars, 22)
         history = None
@@ -701,6 +702,15 @@ class ScreenerService:
                 if not themes_ready:
                     for sid in sentiment_ids:
                         notes.setdefault(sid, []).append("目标日题材成分未就绪，题材确认条件保持待核验")
+            if wj01_id in strategy_ids and history is not None:
+                from app.strategy.wj01_context import attach_wj01_features
+
+                current, history, wj01_notes = attach_wj01_features(self.repo, current, history, as_of)
+                notes[wj01_id] = wj01_notes
+                # WJ01 also depends on separately published regime/theme snapshots.
+                # A shared matrix identified only by the K-line generation can be stale.
+                has_book_matrix_features = True
+                market = None
         # enriched 换代号: 供 engine.build_shared_matrix 的矩阵缓存做失效指纹
         # (取不到时 None → 缓存 fail-closed 不启用)
         try:
