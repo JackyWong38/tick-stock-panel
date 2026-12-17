@@ -597,6 +597,7 @@ class ScreenerService:
         leader_minute_loader=None,
     ):
         """按调用方要求装配标准策略数据上下文，不解释策略公式。"""
+        from app.strategy import wj_ids
         from app.strategy.book_groups import scan_inputs
         from app.strategy.engine import StrategyDataContext
 
@@ -607,12 +608,17 @@ class ScreenerService:
             from app.strategy import leader_board
 
             leader_ids = set(strategy_ids).intersection(leader_board.STRATEGY_IDS) if self.asset_type == "stock" else set()
+            wj05_requested = self.asset_type == "stock" and wj_ids.WJ05 in strategy_ids
             # 分钟策略数据源是本地当日分钟K分区 (单分区文件直读), 与日线
             # enriched 历史窗口无关, 不走 required_history_bars 日线路径。
             history = minute_history
             if history is None:
-                history = (pl.DataFrame() if leader_ids and leader_ids == set(strategy_ids)
-                           else self._load_minute_history(as_of, current))
+                if leader_ids and leader_ids == set(strategy_ids):
+                    history = pl.DataFrame()
+                elif wj05_requested and set(strategy_ids) <= (leader_ids | {wj_ids.WJ05}):
+                    history = self._load_minute_history(as_of, current, exact_date=True)
+                else:
+                    history = self._load_minute_history(as_of, current)
             # 策略声明 META["daily_history_bars"] 时额外装配日线 enriched 窗口,
             # 供分钟策略叠加日线维度条件 (如 N 日内涨停过)。
             daily_history = None
@@ -642,6 +648,14 @@ class ScreenerService:
                         "已接入当日竞价终态；竞价过程低点和开盘确认不足时，结果仍是观察候选"
                         if auction_ready else "目标日缺少竞价终态，分钟结果为观察候选"
                     ]
+            if wj05_requested:
+                wj_minutes = (
+                    history.filter(pl.col("datetime").dt.date() == as_of)
+                    if "datetime" in history.columns else pl.DataFrame()
+                )
+                strategy_minute_history[wj_ids.WJ05] = wj_minutes
+                if wj_minutes.is_empty():
+                    notes[wj_ids.WJ05] = ["WJ05 缺少目标交易日的分钟 K 线"]
             return StrategyDataContext(
                 asset_type=self.asset_type,
                 timeframe=timeframe,
@@ -659,8 +673,8 @@ class ScreenerService:
             params_map=params_map,
             overrides_map=overrides_map,
         )
-        wj01_id = "book_sentiment_wj01_strongest_core"
-        sentiment_ids = {sid for sid in strategy_ids if sid.startswith("book_sentiment_") and sid != wj01_id}
+        wj_daily_ids = wj_ids.DAILY_IDS.intersection(strategy_ids)
+        sentiment_ids = {sid for sid in strategy_ids if sid.startswith("book_sentiment_")} - wj_daily_ids
         if self.asset_type == "stock" and sentiment_ids:
             history_bars = max(history_bars, 22)
         history = None
@@ -702,12 +716,12 @@ class ScreenerService:
                 if not themes_ready:
                     for sid in sentiment_ids:
                         notes.setdefault(sid, []).append("目标日题材成分未就绪，题材确认条件保持待核验")
-            if wj01_id in strategy_ids and history is not None:
-                from app.strategy.wj01_context import attach_wj01_features
+            if wj_daily_ids and history is not None:
+                from app.strategy.wj_inputs import attach_daily_wj_features
 
-                current, history, wj01_notes = attach_wj01_features(self.repo, current, history, as_of)
-                notes[wj01_id] = wj01_notes
-                # WJ01 also depends on separately published regime/theme snapshots.
+                current, history, wj_notes = attach_daily_wj_features(self.repo, current, history, as_of, wj_daily_ids)
+                notes.update(wj_notes)
+                # WJ strategies also depend on separately published market snapshots.
                 # A shared matrix identified only by the K-line generation can be stale.
                 has_book_matrix_features = True
                 market = None
@@ -730,7 +744,9 @@ class ScreenerService:
             input_warnings=notes,
         )
 
-    def _load_minute_history(self, as_of: date, current: pl.DataFrame | None) -> pl.DataFrame:
+    def _load_minute_history(
+        self, as_of: date, current: pl.DataFrame | None, *, exact_date: bool = False,
+    ) -> pl.DataFrame:
         """分钟策略数据源: 优先 as_of 当日分钟分区, 缺失时回退全市场最近分区。
 
         只按日期直读单个分区文件 (get_minute_by_dates), 与全量 glob 扫描解耦,
@@ -745,7 +761,7 @@ class ScreenerService:
         if not symbols:
             return pl.DataFrame()
         df = self.repo.get_minute_by_dates(symbols, [as_of])
-        if df.is_empty():
+        if df.is_empty() and not exact_date:
             fallback = self.repo.latest_minute_date_global()
             if fallback is None:
                 raise ValueError(
