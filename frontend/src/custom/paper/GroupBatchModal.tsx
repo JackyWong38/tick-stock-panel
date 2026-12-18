@@ -139,7 +139,7 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
     <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-5 py-3">
       <div>
         <h2 id="group-batch-title" className="text-sm font-semibold">按策略分组批量创建模拟账户</h2>
-        <p className="mt-1 text-[11px] text-muted">每个可创建策略建立一个独立账户，并冻结该策略当前参数和止盈止损。</p>
+        <p className="mt-1 text-[11px] text-muted">每个可创建策略建立一个独立账户，并冻结策略定义与专属执行限制。</p>
       </div>
       <button type="button" aria-label="关闭" disabled={busy} onClick={close} className={`${button} p-1.5`}><X className="h-4 w-4" /></button>
     </header>
@@ -183,6 +183,10 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
           </select>
         </label>
       </div>
+
+      {groupName === '乌江望月' && <p className="rounded border border-accent/20 bg-accent/5 px-3 py-2 text-[11px] leading-relaxed text-secondary">
+        WJ01–WJ04 使用日线收盘执行，WJ05 使用分钟盘中执行。分别按匹配的模式预览和创建，已存在的同策略账户会跳过。WJ 风险规则已接入模拟执行，评分阈值尚未回测。
+      </p>}
 
       {executionMode === 'intraday' && <div className="grid grid-cols-1 gap-3 rounded-card border border-border bg-base/40 p-3 sm:grid-cols-3">
         <label className="text-xs text-muted">最大持仓数

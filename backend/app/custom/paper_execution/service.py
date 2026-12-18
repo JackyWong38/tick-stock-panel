@@ -448,6 +448,10 @@ class ExecutionService:
             if enabled:
                 check_revision(self.data_dir, self.engine, state["snapshot"])
                 self._check_account(state)
+            elif state["snapshot"].get("paper_wj_strategy"):
+                for order in paper.load_orders(self.data_dir, account):
+                    if order["status"] == "pending" and order.get("source", "").startswith(PREFIX):
+                        paper.cancel_order(self.data_dir, order["id"], account_id=account)
             elif state["snapshot"].get("paper_leader_board"):
                 for order in paper.load_orders(self.data_dir, account):
                     if order["status"] == "pending" and order["order_type"] == "leader_limit":
@@ -455,7 +459,11 @@ class ExecutionService:
             state.update(
                 enabled=enabled,
                 status="waiting" if enabled else "paused",
-                message="等待下一次评估" if enabled else "跟单已暂停；已有委托仍由模拟仓处理",
+                message="等待下一次评估" if enabled else (
+                    "乌江望月跟单已暂停；已撤销尚未成交的策略委托"
+                    if state["snapshot"].get("paper_wj_strategy")
+                    else "跟单已暂停；已有委托仍由模拟仓处理"
+                ),
             )
             self._save(state)
             return self.get(account)
@@ -481,7 +489,25 @@ class ExecutionService:
         # Reuse matching results within this batch, but let status reads and user changes
         # enter between accounts instead of blocking behind the full batch.
         results: dict = {}
-        for path in sorted(self.root.glob("*.json")):
+        paths = sorted(self.root.glob("*.json"))
+        wall_time = (fixed_now or cn_now()).time()
+        if time(9, 25) <= wall_time < time(10, 32) or time(14, 55) <= wall_time < time(15):
+            from app.strategy.wj_ids import WJ05
+
+            def urgent(path: Path) -> int:
+                try:
+                    state = self._load(path.stem)
+                except (OSError, ValueError, TypeError):
+                    return 1
+                if not state or not state["enabled"]:
+                    return 1
+                strategy = state["snapshot"].get("paper_wj_strategy")
+                if time(9, 25) <= wall_time < time(9, 30) or time(14, 55) <= wall_time < time(15):
+                    return 0 if strategy and strategy != WJ05 else 1
+                return 0 if strategy == WJ05 else 1
+
+            paths.sort(key=urgent)
+        for path in paths:
             with self.lock:
                 if self.stopping.is_set():
                     break
@@ -507,6 +533,17 @@ class ExecutionService:
             check_revision(self.data_dir, self.engine, state["snapshot"])
             with paper.PAPER_LOCK:
                 self._check_account(state)
+            if snapshot.get("paper_wj_strategy"):
+                from app.strategy.wj_ids import WJ05
+
+                if snapshot["paper_wj_strategy"] == WJ05:
+                    from .wj_minute_execution import evaluate
+                else:
+                    from .wj_daily_execution import evaluate
+                evaluate(self, state, fixed_now, results)
+                state["checked_at"] = (fixed_now or cn_now()).isoformat()
+                self._save(state)
+                return
             if not intraday and now.weekday() < 5 and now.time() < time(9, 25) and state["exits"]:
                 with paper.PAPER_LOCK:
                     _, positions, orders = self._check_account(state)

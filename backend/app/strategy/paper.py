@@ -524,6 +524,31 @@ def get_order(data_dir: Path, order_id: str, account_id: str = DEFAULT_ACCOUNT_I
         return None
 
 
+def _valid_wj_order_window(side: str, order_type: str, source: str, constraints) -> bool:
+    if not isinstance(constraints, dict):
+        return True
+    keys = [key for key in ("wj_next_open_date", "wj_close_date", "wj_market_session") if key in constraints]
+    if not keys:
+        return True
+    if len(keys) != 1 or not source.startswith(STRATEGY_EXECUTION_SOURCE_PREFIX):
+        return False
+    now = cn_now()
+    try:
+        if _date.fromisoformat(constraints[keys[0]]) != now.date():
+            return False
+        if keys[0] == "wj_next_open_date":
+            signal = _date.fromisoformat(constraints["wj_signal_date"])
+            return (side == "buy" and order_type == "next_open" and next_trading_session(signal) == now.date()
+                    and _time(9, 25) <= now.time() < _SESSION_OPEN)
+        if keys[0] == "wj_close_date":
+            return side == "sell" and order_type == "close" and _time(14, 55) <= now.time() < _SESSION_CLOSE
+        expires = datetime.fromisoformat(constraints["wj_expires_at"])
+        return (order_type == "market" and in_continuous_session(now) and expires.tzinfo is not None
+                and now < expires <= now + timedelta(minutes=1))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def create_order(
     data_dir: Path,
     symbol: str,
@@ -557,6 +582,8 @@ def create_order(
             return None, "leader_limit 仅允许策略执行服务创建"
         if order_type not in ("market", "next_open", "close", "leader_limit"):
             return None, f"order_type 非法: {order_type!r}"
+        if not _valid_wj_order_window(side, order_type, str(source), execution_constraints):
+            return None, "乌江望月委托缺少有效策略来源或已错过指定成交时段"
         if order_type == "leader_limit" and _leader_limit_constraints(side, ref_price, execution_constraints) is None:
             return None, "打板限价单缺少有效的限价与当日有效时间约束"
         symbol = (symbol or "").strip()
@@ -987,6 +1014,11 @@ def _expire(data_dir: Path, order: dict, reason: str, account_id: str = DEFAULT_
 def _queue_or_expire(data_dir: Path, order: dict, acc: dict, reason: str, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     """涨跌停拒单处理: 排队开启 → 转 next_open 次日重试 (计顺延, 超限过期); 关 → 过期。"""
     constraints = order.get("execution_constraints")
+    if isinstance(constraints, dict) and any(
+        constraints.get(key) is not None for key in ("wj_next_open_date", "wj_close_date", "wj_market_session")
+    ):
+        _expire(data_dir, order, f"{reason}; 乌江望月执行委托仅限指定交易时段", account_id)
+        return
     if isinstance(constraints, dict) and constraints.get("paper_open_gap_bounds") is not None:
         _expire(data_dir, order, f"{reason}; 收盘确认买单只允许首个次日开盘, 不排队重试", account_id)
         return
@@ -1059,6 +1091,15 @@ def evaluate_intraday(
             key=_order_sort_key,
         )
         for order in pending_orders:
+            constraints = order.get("execution_constraints")
+            if isinstance(constraints, dict) and constraints.get("wj_market_session") is not None:
+                try:
+                    expires = datetime.fromisoformat(constraints["wj_expires_at"])
+                    if expires.tzinfo is None or expires.astimezone(CN_TZ) <= cn_now() or constraints["wj_market_session"] != today:
+                        raise ValueError
+                except (KeyError, ValueError, TypeError):
+                    _expire(data_dir, order, "WJ 盘中委托已超出有效窗口", account_id)
+                    continue
             prices = snapshot
             if fresh_strategy_snapshot is not None and str(order.get("source", "")).startswith(STRATEGY_EXECUTION_SOURCE_PREFIX):
                 prices = fresh_strategy_snapshot
@@ -1438,6 +1479,36 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
                 summary["expired"] += 1
                 continue
             constraints = order.get("execution_constraints")
+            wj_exact = False
+            if isinstance(constraints, dict):
+                open_day = constraints.get("wj_next_open_date")
+                close_day = constraints.get("wj_close_date")
+                market_day = constraints.get("wj_market_session")
+                if any(value is not None for value in (open_day, close_day, market_day)):
+                    try:
+                        if open_day is not None:
+                            authorized = _date.fromisoformat(open_day)
+                            signal_day = _date.fromisoformat(constraints["wj_signal_date"])
+                            if order["side"] != "buy" or order["order_type"] != "next_open" or next_trading_session(signal_day) != authorized:
+                                raise ValueError
+                        elif close_day is not None:
+                            authorized = _date.fromisoformat(close_day)
+                            if order["side"] != "sell" or order["order_type"] != "close":
+                                raise ValueError
+                        else:
+                            authorized = _date.fromisoformat(market_day)
+                        actual_day = _date.fromisoformat(day)
+                    except (KeyError, TypeError, ValueError):
+                        _expire(data_dir, order, "WJ 交易日或订单类型约束无效", account_id)
+                        summary["expired"] += 1
+                        continue
+                    if actual_day < authorized:
+                        continue
+                    if actual_day > authorized or market_day is not None or _placed_after_price_time(order, day):
+                        _expire(data_dir, order, "WJ 委托已错过指定成交时段", account_id)
+                        summary["expired"] += 1
+                        continue
+                    wj_exact = True
             has_gap_bounds = (
                 isinstance(constraints, dict)
                 and constraints.get("paper_open_gap_bounds") is not None
@@ -1463,7 +1534,7 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
                     continue
             bar = read_daily_bar(data_dir, order["symbol"], order.get("asset_type", "stock"), day)
             if bar is None:
-                if has_gap_bounds:
+                if has_gap_bounds or wj_exact:
                     _expire(data_dir, order, "首个次日开盘缺少原始日线，已取消委托", account_id)
                     summary["expired"] += 1
                     continue

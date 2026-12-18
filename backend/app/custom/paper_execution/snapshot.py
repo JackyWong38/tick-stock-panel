@@ -16,6 +16,7 @@ from app.backtest.strategy import StrategyBacktestConfig
 from app.services.resource_bundle import collect_resources
 from app.strategy import config as strategy_config
 from app.strategy import leader_board
+from app.strategy import wj_ids
 from app.strategy.engine import StrategyEngine
 from app.strategy.paper import MAX_POSITION_SYMBOLS
 from app.strategy.scoring import effective_scoring, effective_scoring_directions
@@ -24,7 +25,21 @@ LEADER_BOARD_COUNTS = {**leader_board.STRATEGIES, **leader_board.FLOW_STRATEGIES
 LEADER_BOARD_STRATEGY_IDS = frozenset(leader_board.STRATEGY_IDS)
 LEADER_BOARD_POSITION_PCT = {1: 0.02, 2: 0.01}
 LEADER_BOARD_MAX_EXPOSURE_PCT = 0.05
-
+WJ_STRATEGY_LIMITS = {
+    wj_ids.WJ01: {"mode": "close", "max_positions": 2, "max_exposure_pct": 0.40,
+                  "paper_max_position_pct": 0.20, "stop_loss": 0.05, "max_hold_days": 4},
+    wj_ids.WJ02: {"mode": "close", "max_positions": 1, "max_exposure_pct": 0.25,
+                  "paper_max_position_pct": 0.24, "stop_loss": 0.07, "take_profit": 0.08, "max_hold_days": 4},
+    wj_ids.WJ03: {"mode": "close", "max_positions": 2, "max_exposure_pct": 0.40,
+                  "paper_max_position_pct": 0.20, "stop_loss": 0.07, "max_hold_days": 3},
+    wj_ids.WJ04: {"mode": "close", "max_positions": 1, "max_exposure_pct": 0.20,
+                  "paper_max_position_pct": 0.18, "stop_loss": 0.07, "max_hold_days": 3},
+    # The WJ05 research spec leaves portfolio sizing open. Paper execution defaults to
+    # one position, 20% maximum exposure, 20% per order, and a two-day cooldown.
+    wj_ids.WJ05: {"mode": "intraday", "max_positions": 1, "max_exposure_pct": 0.20,
+                  "paper_max_position_pct": 0.20, "entry_pct_equity": 20.0, "cooldown_days": 2},
+}
+WJ_STRATEGY_IDS = frozenset(WJ_STRATEGY_LIMITS)
 DIFFERENCES = [
     "日线买卖点在收盘数据确认后评估，委托交给原模拟仓按次日开盘撮合；不回填历史信号。",
     "模拟仓佣金最低 5 元，回测无此下限；同费率不保证同成本、同收益。",
@@ -173,7 +188,18 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     s = engine.get(sid)
     leader_board_binding = sid in LEADER_BOARD_STRATEGY_IDS
     leader_board_count = LEADER_BOARD_COUNTS.get(sid) if leader_board_binding else None
+    wj_strategy = WJ_STRATEGY_LIMITS.get(sid)
     minute_strategy = s.execution_backend == "minute_filter"
+    if wj_strategy and (
+        execution_mode != wj_strategy["mode"]
+        or source.get("strategy_id") != sid
+        or source.get("candidate_id") is not None
+        or source.get("config") is not None
+        or s.meta.get("id") != sid
+        or s.meta.get("screener_only") is not True
+    ):
+        mode = "盘中分钟" if wj_strategy["mode"] == "intraday" else "日线收盘"
+        raise ValueError(f"WJ 执行卡仅支持当前策略的{mode}模式")
     if leader_board_binding:
         if execution_mode != "intraday":
             raise ValueError("打板观察卡仅支持直接绑定当前策略的盘中模式")
@@ -189,7 +215,7 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
             or not minute_strategy
         ):
             raise ValueError("打板策略定义与观察卡执行契约不匹配，不能绑定模拟盘")
-    elif s.meta.get("screener_only"):
+    elif s.meta.get("screener_only") and not wj_strategy:
         raise ValueError("该策略仅用于选股观察，不能绑定模拟跟单")
     if s.meta.get("research_only"):
         raise ValueError("暂不支持研究策略跟单")
@@ -212,6 +238,16 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
             min(paper_max_position_pct, strategy_position_cap)
             if paper_max_position_pct is not None
             else strategy_position_cap
+        )
+    if wj_strategy:
+        expected_minute = wj_strategy["mode"] == "intraday"
+        if minute_strategy != expected_minute:
+            raise ValueError("WJ 策略周期与执行模式不匹配")
+        paper_close_confirmed_only = False
+        paper_open_gap_bounds = None
+        paper_max_position_pct = min(
+            paper_max_position_pct if paper_max_position_pct is not None else wj_strategy["paper_max_position_pct"],
+            wj_strategy["paper_max_position_pct"],
         )
     if minute_strategy and execution_mode != "intraday":
         raise ValueError("分钟策略仅支持盘中执行模式")
@@ -280,6 +316,9 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
             if key == "max_hold_days" and int(value) != value:
                 raise ValueError("最大持有天数必须是整数")
         overrides[key] = value
+    if wj_strategy:
+        for key in RISK_FIELDS:
+            overrides[key] = wj_strategy.get(key)
     activate = overrides["trailing_take_profit_activate"]
     drawdown = overrides["trailing_take_profit_drawdown"]
     if (activate is None) != (drawdown is None) or (activate and drawdown > activate):
@@ -305,13 +344,18 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     )
     if execution_mode == "intraday" and max_positions is None:
         raise ValueError("盘中模式必须指定最大持仓数")
+    if wj_strategy:
+        max_positions = min(int(max_positions or wj_strategy["max_positions"]), wj_strategy["max_positions"])
     number(max_positions, "最大持仓数", 1, MAX_POSITION_SYMBOLS)
     if int(max_positions) != max_positions:
         raise ValueError("最大持仓数必须是整数")
     entry_pct_equity = None
     cooldown_days = None
     if execution_mode == "intraday":
-        entry_pct_equity = number(source.get("entry_pct_equity"), "每笔权益比例", 0.000001, 100)
+        default_entry_pct = wj_strategy.get("entry_pct_equity", 50) if wj_strategy else 50
+        entry_pct_equity = number(source.get("entry_pct_equity", default_entry_pct), "每笔权益比例", 0.000001, 100)
+        if wj_strategy:
+            entry_pct_equity = min(entry_pct_equity, wj_strategy["paper_max_position_pct"] * 100)
         if leader_board_binding:
             entry_pct_equity = min(
                 entry_pct_equity,
@@ -361,6 +405,8 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     max_exposure_pct = number(raw.get("max_exposure_pct", 1.0), "最大敞口", 0, 1)
     if leader_board_binding:
         max_exposure_pct = min(max_exposure_pct, LEADER_BOARD_MAX_EXPOSURE_PCT)
+    if wj_strategy:
+        max_exposure_pct = min(max_exposure_pct, wj_strategy["max_exposure_pct"])
     # 复用资源依赖闭包，不另写策略/因子/信号解析器。额外加入冻结覆盖配置引用。
     roots = [{"kind": "strategy", "id": sid}]
     catalog = definitions.catalog(data_dir)
@@ -412,6 +458,13 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
         snapshot.update(execution_mode=execution_mode, entry_pct_equity=entry_pct_equity, cooldown_days=cooldown_days)
     if leader_board_binding:
         snapshot["paper_leader_board"] = int(leader_board_count)
+    if wj_strategy:
+        snapshot["paper_wj_strategy"] = sid
+        snapshot["execution_mode"] = execution_mode
+        if execution_mode == "intraday":
+            snapshot["cooldown_days"] = source.get("cooldown_days", int(wj_strategy.get("cooldown_days", 0)))
+        else:
+            snapshot["exit_fill"] = "close_t"
     return {"snapshot": snapshot, "revision": digest(snapshot), "differences": execution_differences(snapshot)}
 
 
@@ -426,6 +479,33 @@ def execution_differences(snapshot: dict) -> list[str]:
             "出场保护复用打板策略专属判定，按专属止损、炸板/转弱、盈利回撤和晋级时限处理；不启用通用模拟盘止盈止损。",
             "冻结策略、依赖、买入冷却与执行限制；持续模拟仓无回测期末强平。",
         ]
+    if snapshot.get("paper_wj_strategy"):
+        strategy_id = snapshot["paper_wj_strategy"]
+        if strategy_id == "book_sentiment_wj05_intraday_breakout":
+            return [
+                "WJ05 仅评估目标交易日的首次分钟信号；在触发后的下一分钟内使用新鲜实时报价模拟成交，错过窗口则取消入场机会。",
+                "保护位按开盘区间规则冻结；持仓退出遵守 A 股 T+1。缺少当日分钟或昨收时不回放历史触发。",
+                f"每笔权益上限 {snapshot['entry_pct_equity']:g}%，最多持有 1 只、总敞口最多 20%；买入冷却 {snapshot['cooldown_days']} 个自然日。",
+                "手动打板、加仓、做 T 由人工处理。保护位失守触发退出；无额外固定止盈或持仓期限。",
+                "筛选和执行阈值尚未统计回测，持续模拟仓无回测期末强平。",
+            ]
+        auction_pct, auction_ratio = {
+            "book_sentiment_wj01_strongest_core": ("0–5%", "3–15%"),
+            "book_sentiment_wj02_panic_reversal": ("−5–6%", "2–20%"),
+            "book_sentiment_wj03_ipo_effect": ("0–8%", "2–20%"),
+            "book_sentiment_wj04_fold_reversal": ("0–6%", "3–20%"),
+        }[strategy_id]
+        details = [
+            f"收盘确认候选后于下一交易日 9:25 核验竞价终态和额占昨日成交额；高开范围 {auction_pct}、竞价额比范围 {auction_ratio}，不满足或快照缺失则不新开仓。",
+            "买入使用首次次日开盘委托并于盘后按该日开盘成交价记账；卖出依据目标时点新鲜行情判定，并按对应 WJ 持仓规则处理。",
+            "手动打板、加仓、做 T 由人工处理。",
+            f"每票权益上限 {snapshot['paper_max_position_pct'] * 100:g}%，最大持仓 {snapshot['max_positions']} 只，总敞口上限 {snapshot['max_exposure_pct'] * 100:g}%。",
+            "WJ01–WJ04 专属退出判定在 14:56 附近使用当日新鲜行情，收盘确认条件满足时提交模拟收盘委托。",
+            "该规格与阈值尚未统计回测；行情/竞价数据不完整时不会用旧数据开仓；持续模拟仓无回测期末强平。",
+        ]
+        if strategy_id == wj_ids.WJ04:
+            details.append("WJ04 使用文档的次日竞价确认入场方案；原尾盘买入版本需独立验证。")
+        return details
     if snapshot.get("execution_mode") == "intraday" and snapshot.get("timeframe") == "1m":
         return MINUTE_INTRADAY_DIFFERENCES
     differences = (

@@ -56,6 +56,8 @@ export interface ExecutionSnapshot {
   execution_mode?: 'close' | 'intraday'
   entry_fill?: string
   exit_fill?: string
+  paper_max_position_pct?: number | null
+  paper_wj_strategy?: string
   entry_pct_equity?: number | null
   cooldown_days?: number | null
 }

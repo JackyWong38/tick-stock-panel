@@ -13,10 +13,40 @@ const button = 'rounded-btn border border-border px-3 py-1.5 text-xs hover:bg-el
 const reasonLabels: Record<string, string> = { signal: '策略买卖点', stop_loss: '止损', take_profit: '止盈', trailing_stop: '移动止损', trailing_take_profit: '移动止盈', max_hold: '持仓到期' }
 const stockSymbolPattern = /^\d{6}\.(SH|SZ|BJ)$/
 const genericRiskFields = new Set(['stop_loss', 'take_profit', 'trailing_stop', 'trailing_take_profit_activate', 'trailing_take_profit_drawdown', 'max_hold_days'])
+const WJ_DAILY_IDS = new Set([
+  'book_sentiment_wj01_strongest_core', 'book_sentiment_wj02_panic_reversal',
+  'book_sentiment_wj03_ipo_effect', 'book_sentiment_wj04_fold_reversal',
+])
+const WJ_MINUTE_ID = 'book_sentiment_wj05_intraday_breakout'
+const LEADER_IDS = new Set(['leader_board_1_to_2', 'leader_board_2_to_3', 'leader_board_1_to_2_flow', 'leader_board_2_to_3_flow'])
 
+export function supportedExecutionStrategies(
+  strategies: readonly import('@/lib/api').StrategyDetail[],
+  mode: 'close' | 'intraday',
+) {
+  return strategies.filter(strategy => {
+    if (!(strategy.asset_types ?? ['stock']).includes('stock')) return false
+    if (mode === 'close') return WJ_DAILY_IDS.has(strategy.id) || (
+      !strategy.research_only && !strategy.screener_only && strategy.execution_backend !== 'minute_filter'
+      && strategy.execution_backend !== 'composite' && (strategy.timeframes ?? ['1d']).includes('1d')
+    )
+    return strategy.id === WJ_MINUTE_ID || LEADER_IDS.has(strategy.id) || (
+      !strategy.research_only && !strategy.screener_only && (
+        strategy.execution_backend === 'minute_filter'
+          ? strategy.timeframes?.includes('1m')
+          : strategy.timeframes?.includes('1d') && strategy.execution_backend !== 'composite'
+      )
+    )
+  })
+}
 function leaderBoardCount(snapshot: ExecutionPreview['snapshot']): 1 | 2 | null {
   const value = (snapshot as ExecutionPreview['snapshot'] & { paper_leader_board?: number }).paper_leader_board
   return value === 1 || value === 2 ? value : null
+}
+
+function wujiangId(snapshot: ExecutionPreview['snapshot']): string | null {
+  const value = (snapshot as ExecutionPreview['snapshot'] & { paper_wj_strategy?: string }).paper_wj_strategy
+  return typeof value === 'string' ? value : null
 }
 
 function parseSymbolPool(value: string) {
@@ -29,11 +59,14 @@ function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
   const minuteIntraday = intraday && s.timeframe === '1m'
   const boards = leaderBoardCount(s)
   const leaderBoard = boards !== null
-  const shownOverrides = leaderBoard
+  const wj = wujiangId(s)
+  const shownOverrides = leaderBoard || wj
     ? Object.fromEntries(Object.entries(s.overrides).filter(([key]) => !genericRiskFields.has(key)))
     : s.overrides
   const timing = leaderBoard
     ? '当日分钟信号确认 → 打板策略限价委托'
+    : wj === WJ_MINUTE_ID ? '分钟突破信号 → 下一交易分钟新鲜行情评估委托'
+      : wj ? 'T 日收盘选股 → T+1 竞价确认 → 开盘模拟买入'
     : minuteIntraday ? '当日分钟信号确认 → 新鲜报价市价委托' : intraday ? '盘中信号确认 → 新鲜快照市价委托' : '收盘确认 → 次日开盘'
   return <div className="space-y-3 rounded-card border border-border bg-base/40 p-3 text-xs">
     <div className="flex flex-wrap items-center gap-2"><strong>{s.name}</strong><span className="text-muted">{s.source}</span><code className="text-[10px] text-muted">快照 {preview.revision.slice(0, 10)}</code></div>
@@ -45,6 +78,7 @@ function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
         <div><dt className="text-muted">打板档位</dt><dd>{boards === 1 ? '一进二' : '二进三'}</dd></div>
         <div className="col-span-2"><dt className="text-muted">打板仓位约束</dt><dd>单笔最多权益的 {boards === 1 ? '2%' : '1%'} · 账户敞口最多 5% · 每日新开最多 2 只、同题材最多 1 只</dd></div>
       </>}
+      {wj && <div className="col-span-2"><dt className="text-muted">WJ 执行约束</dt><dd>{s.max_positions} 仓 · 单票 ≤{(s.paper_max_position_pct! * 100).toFixed(0)}% · 总敞口 ≤{(s.max_exposure_pct * 100).toFixed(0)}%</dd></div>}
       {intraday && <>
         <div><dt className="text-muted">每笔仓位</dt><dd>{s.entry_pct_equity == null ? '—' : `下单时权益的 ${s.entry_pct_equity.toFixed(2)}%`}</dd></div>
         <div><dt className="text-muted">买入冷却</dt><dd>{s.cooldown_days} 个自然日</dd></div>
@@ -54,7 +88,11 @@ function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
       <div className="col-span-2 break-words"><dt className="text-muted">买点 / 卖点</dt><dd>{s.overrides.entry_signals.join('、') || '策略候选入场'} / {s.overrides.exit_signals.join('、') || (leaderBoard ? '按打板策略出场保护判定' : '无显式卖点，按风控退出')}</dd></div>
       <div className="col-span-2"><dt className="text-muted">费用</dt><dd>佣金万 {(s.fees.commission_pct * 10000).toFixed(2)} · 印花税千 {(s.fees.stamp_tax_pct * 1000).toFixed(2)} · 滑点 {s.fees.slippage_bps} bps</dd></div>
     </dl>
-    {leaderBoard && <p className="text-[11px] leading-relaxed text-muted">出场保护复用打板策略专属判定（保护止损、炸板或转弱、盈利回撤、晋级时限）；本绑定不启用通用模拟盘止盈止损。</p>}
+    {(leaderBoard || wj) && <p className="text-[11px] leading-relaxed text-muted">{leaderBoard
+      ? '出场保护复用打板策略专属判定；本绑定不启用通用模拟盘止盈止损。'
+      : wj === WJ_MINUTE_ID
+        ? 'WJ05 仅对当日分钟信号使用下一交易分钟的新鲜行情评估委托，应用保护参考与 T+1 规则。手动加仓、打板和做 T overlays 不会自动执行。'
+        : 'WJ 日线策略按专属规则确认买点并管理持仓退出。手动 overlay 不会自动执行，策略仍属未回测研究规格。'}</p>}
     <details><summary className="cursor-pointer text-accent">{leaderBoard ? '完整策略参数、过滤与评分' : '完整参数、过滤、评分与风控'}</summary><pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all text-[10px] text-secondary">{JSON.stringify({ params: s.params, overrides: shownOverrides }, null, 2)}</pre></details>
     <details><summary className="cursor-pointer text-muted">与历史回测的差异</summary><ul className="mt-2 list-disc space-y-1 pl-4 text-[11px] leading-relaxed text-muted">{preview.differences.map(d => <li key={d}>{d}</li>)}</ul></details>
   </div>
@@ -120,7 +158,7 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
         <option value="candidate">已保存的回测候选</option><option value="strategy">当前策略配置</option><option value="report">回测结果 / 配置 JSON</option>
       </select></label>
       {kind === 'candidate' && <label className="block text-xs text-muted">回测候选<select aria-label="回测候选" className={input} value={id} disabled={busy || candidates.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">{candidates.isPending ? '加载中…' : '请选择回测候选'}</option>{candidates.data?.items.filter(c => c.kind === 'strategy').map(c => <option value={c.id} key={c.id}>{c.name}</option>)}</select>{!candidates.isPending && !candidates.isError && !candidates.data?.items.some(c => c.kind === 'strategy') && <span className="mt-1 block">暂无候选，可在回测完成后保存候选，或选择其他来源。</span>}{candidates.isError && <span role="alert" className="text-danger">{candidates.error.message}</span>}</label>}
-      {kind === 'strategy' && <label className="block text-xs text-muted">策略<select aria-label="策略" className={input} value={id} disabled={busy || strategies.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">{executionMode === 'intraday' ? '请选择 A 股盘中策略（日线或分钟）' : '请选择日线策略'}</option><StrategyOptions strategies={(strategies.data?.presets ?? []).filter(s => executionMode !== 'intraday' || (s.asset_types?.includes('stock') && !s.research_only && (s.execution_backend === 'minute_filter' ? s.timeframes?.includes('1m') : s.timeframes?.includes('1d') && s.execution_backend !== 'composite')))} selected={[id]} /></select>{strategies.isError && <span role="alert" className="text-danger">{strategies.error.message}</span>}{executionMode === 'close' && <span className="mt-1 block">冻结已保存调参，仓位默认最多 10 仓、敞口 100%；精确复用回测请选回测候选或结果。</span>}</label>}
+      {kind === 'strategy' && <label className="block text-xs text-muted">策略<select aria-label="策略" className={input} value={id} disabled={busy || strategies.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">{executionMode === 'intraday' ? '请选择 A 股盘中策略（日线或分钟）' : '请选择日线策略'}</option><StrategyOptions strategies={supportedExecutionStrategies(strategies.data?.presets ?? [], executionMode)} selected={[id]} /></select>{strategies.isError && <span role="alert" className="text-danger">{strategies.error.message}</span>}{executionMode === 'close' && <span className="mt-1 block">冻结已保存调参，仓位默认最多 10 仓、敞口 100%；精确复用回测请选回测候选或结果。</span>}</label>}
       {minuteStrategy && <label className="block text-xs text-muted">分钟实时股票池（可选，最多 20 只）
         <input aria-label="分钟实时股票池" className={input} value={symbolsText} disabled={busy} placeholder="例如：600000.SH, 000001.SZ" onChange={event => { setSymbolsText(event.target.value); reset() }} />
         <span className="mt-1 block text-[11px] leading-relaxed">留空使用全量分钟分区；若该数据源有延迟，状态会说明原因。填写代码时用已配置的普通分钟源拉取当日行情，适合有限标的池。</span>

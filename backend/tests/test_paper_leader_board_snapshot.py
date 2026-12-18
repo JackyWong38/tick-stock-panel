@@ -4,6 +4,7 @@ from app.custom.paper_execution.snapshot import make_snapshot
 from app.strategy import leader_board
 from app.strategy.engine import StrategyEngine
 from app.strategy.leader_board_install import strategy_group
+from app.strategy.wj_install import strategy_group as wj_strategy_group
 
 
 @pytest.fixture
@@ -109,3 +110,61 @@ def test_non_leader_screener_only_strategy_stays_unavailable(board_engine):
                 "cooldown_days": 5,
             },
         )
+
+
+@pytest.fixture
+def wujiang_engine(tmp_path):
+    directory = tmp_path / "strategies" / "custom"
+    directory.mkdir(parents=True)
+    for name, content in wj_strategy_group().files.items():
+        (directory / name).write_text(content, encoding="utf-8")
+    return tmp_path, StrategyEngine([directory])
+
+
+@pytest.mark.parametrize(("strategy_id", "max_positions", "exposure", "single_name"), [
+    ("book_sentiment_wj01_strongest_core", 2, 0.40, 0.20),
+    ("book_sentiment_wj02_panic_reversal", 1, 0.25, 0.24),
+    ("book_sentiment_wj03_ipo_effect", 2, 0.40, 0.20),
+    ("book_sentiment_wj04_fold_reversal", 1, 0.20, 0.18),
+])
+def test_wj_daily_binding_has_a_dedicated_strategy_snapshot(
+    wujiang_engine, strategy_id, max_positions, exposure, single_name,
+):
+    data_dir, engine = wujiang_engine
+    snapshot = make_snapshot(data_dir, engine, {"strategy_id": strategy_id, "execution_mode": "close"})["snapshot"]
+    assert snapshot["paper_wj_strategy"] == strategy_id
+    assert snapshot["max_positions"] == max_positions
+    assert snapshot["max_exposure_pct"] == exposure
+    assert snapshot["paper_max_position_pct"] == single_name
+    assert snapshot["execution_mode"] == "close"
+    assert snapshot["timeframe"] == "1d"
+    assert snapshot["overrides"]["stop_loss"] is not None
+
+
+def test_wj05_binding_caps_minute_execution(wujiang_engine):
+    data_dir, engine = wujiang_engine
+    snapshot = make_snapshot(data_dir, engine, {
+        "strategy_id": "book_sentiment_wj05_intraday_breakout",
+        "execution_mode": "intraday", "entry_pct_equity": 80,
+        "max_positions": 10, "cooldown_days": 0,
+    })["snapshot"]
+    assert snapshot["paper_wj_strategy"] == "book_sentiment_wj05_intraday_breakout"
+    assert snapshot["timeframe"] == "1m"
+    assert snapshot["max_positions"] == 1
+    assert snapshot["max_exposure_pct"] == 0.20
+    assert snapshot["entry_pct_equity"] == 20
+    assert snapshot["paper_max_position_pct"] == 0.20
+    assert snapshot["cooldown_days"] == 0
+
+
+@pytest.mark.parametrize(("strategy_id", "mode"), [
+    ("book_sentiment_wj01_strongest_core", "intraday"),
+    ("book_sentiment_wj02_panic_reversal", "intraday"),
+    ("book_sentiment_wj03_ipo_effect", "intraday"),
+    ("book_sentiment_wj04_fold_reversal", "intraday"),
+    ("book_sentiment_wj05_intraday_breakout", "close"),
+])
+def test_wj_binding_rejects_the_wrong_execution_mode(wujiang_engine, strategy_id, mode):
+    data_dir, engine = wujiang_engine
+    with pytest.raises(ValueError, match="WJ 执行卡"):
+        make_snapshot(data_dir, engine, {"strategy_id": strategy_id, "execution_mode": mode})
