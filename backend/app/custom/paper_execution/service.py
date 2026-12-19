@@ -23,6 +23,7 @@ from app.strategy import paper, paper_auto
 from app.strategy.paper import STRATEGY_EXECUTION_SOURCE_PREFIX
 from app.strategy.paper_exit_detail import exit_detail, price_text
 
+from .sizing import allocation_plan, market_multiplier, normalize_sizing, score_value
 from .snapshot import check_revision, digest, execution_differences, make_snapshot
 
 logger = logging.getLogger(__name__)
@@ -128,7 +129,7 @@ class ExecutionService:
                 )
                 if not candidate or candidate["kind"] != "strategy":
                     raise ValueError("策略回测候选不存在")
-                source = {"config": candidate["config"], "label": candidate["name"]}
+                source = {**source, "config": candidate["config"], "label": candidate["name"]}
             return make_snapshot(
                 self.data_dir, self.engine, source, paper.get_account(self.data_dir, account)
             )
@@ -178,6 +179,9 @@ class ExecutionService:
         source_defaults = {
             "execution_mode": options.get("execution_mode", "close"),
         }
+        for key in ("sizing_mode", "sizing_config"):
+            if key in options:
+                source_defaults[key] = options[key]
         if options.get("max_positions") is not None:
             source_defaults["max_positions"] = options["max_positions"]
         if source_defaults["execution_mode"] == "intraday":
@@ -468,6 +472,23 @@ class ExecutionService:
             self._save(state)
             return self.get(account)
 
+    def set_sizing(self, account: str, revision: str, mode: str, config: dict | None) -> dict:
+        """Change future entry sizing without replacing strategy/exit state or orders."""
+        config = normalize_sizing(mode, config)
+        with self.lock:
+            state = self._load(account)
+            if state is None or state["revision"] != revision:
+                raise ValueError("账户参数已变化，请刷新后再配置仓位")
+            snapshot = state["snapshot"]
+            if snapshot.get("sizing_mode") == mode and snapshot.get("sizing_config") == config:
+                return self.get(account)
+            # Keep order IDs stable across sizing-only edits, including crash recovery.
+            state.setdefault("order_revision", state["revision"])
+            snapshot.update(sizing_mode=mode, sizing_config=config)
+            state["revision"] = digest(snapshot)
+            self._save(state)
+            return self.get(account)
+
     def _check_account(self, state: dict) -> tuple[dict, dict, list]:
         account = state["account"]
         acc = paper.get_account(self.data_dir, account)
@@ -718,7 +739,7 @@ class ExecutionService:
         trade_detail: str | None = None,
     ) -> dict | None:
         token = hashlib.sha256(
-            f"{state['revision']}|{bar}|{symbol}|{side}|{reason}".encode()
+            f"{state.get('order_revision', state['revision'])}|{bar}|{symbol}|{side}|{reason}".encode()
         ).hexdigest()[:24]
         source = f"{PREFIX}{token}:{reason}"
         if any(o.get("source") == source for o in orders):
@@ -801,6 +822,11 @@ class ExecutionService:
 
     def _daily_orders(self, state: dict, result, frame, day: str, *, allow_entries: bool = True) -> None:
         snapshot = state["snapshot"]
+        mode = snapshot.get("sizing_mode")
+        sizing_scores = getattr(result, "sizing_scores", None)
+        if sizing_scores is None:
+            sizing_scores = result.scores
+        market = market_multiplier(frame, day, self.quotes.status() if self.quotes else {}, intraday=False) if mode == "risk_adjusted" else None
         prices = {
             r["symbol"]: r["raw_close"] for r in frame.select("symbol", "raw_close").to_dicts()
         }
@@ -872,9 +898,12 @@ class ExecutionService:
                 if symbol not in entries or symbol in blocked or symbol in selected:
                     continue
                 score = result.scores.get(symbol)
+                if mode and mode != "fixed" and snapshot["sizing_config"]["missing_score"] == "skip" and score_value(sizing_scores.get(symbol)) is None:
+                    self._event(state, symbol, "buy", "signal", "缺少有效策略评分，当前仓位模式跳过买入")
+                    continue
                 if any(snapshot["overrides"][k] is not None for k in ("score_min", "score_max")):
                     if score is None or not math.isfinite(score):
-                        raise ValueError("买入评分无法计算")
+                        continue
                     if (
                         snapshot["overrides"]["score_min"] is not None
                         and score < snapshot["overrides"]["score_min"]
@@ -889,9 +918,12 @@ class ExecutionService:
                     raise ValueError("入场标的缺少有效不复权价格")
                 selected.append(symbol)
             # 核心回测以分数降序分配席位；无评分时稳定沿用引擎顺序。
-            if any(not math.isfinite(result.scores.get(s, 0.0)) for s in selected):
+            if not mode and any(not math.isfinite(result.scores.get(s, 0.0)) for s in selected):
                 raise ValueError("入场评分无效，不能确定买入顺序")
-            selected.sort(key=lambda s: result.scores.get(s, 0.0), reverse=True)
+            if mode and mode != "fixed":
+                selected.sort(key=lambda s: sizing_scores.get(s, -1.0), reverse=True)
+            else:
+                selected.sort(key=lambda s: result.scores.get(s, 0.0), reverse=True)
             slots = snapshot["max_positions"] - len(held | pending)
             selected = selected[: max(0, slots)]
             if not selected:
@@ -907,13 +939,20 @@ class ExecutionService:
             )
             available = max(0.0, acc["cash"] - reserved)
             capacity = max(0.0, equity * snapshot["max_exposure_pct"] - mv - reserved)
-            target = equity * snapshot["max_exposure_pct"] / snapshot["max_positions"]
+            base_pct = snapshot["max_exposure_pct"] / snapshot["max_positions"]
+            target = equity * base_pct
             if snapshot.get("paper_max_position_pct") is not None:
                 target = min(target, equity * snapshot["paper_max_position_pct"])
             budget = min(available, capacity, target * len(selected))
+            plans = None
+            if mode:
+                stop = snapshot["overrides"].get("stop_loss") or snapshot["overrides"].get("trailing_stop")
+                plans = allocation_plan(snapshot, [(s, sizing_scores.get(s)) for s in selected], equity=equity,
+                                        available=available, capacity=capacity, base_pct=base_pct,
+                                        stop_distances={s: abs(stop) for s in selected} if stop else None, market_multiplier=market)
             weights = (
                 [max(0.0, result.scores.get(s, 0.0)) for s in selected]
-                if snapshot["position_sizing"] == "score_weight"
+                if not mode and snapshot["position_sizing"] == "score_weight"
                 else [1.0] * len(selected)
             )
             if not all(math.isfinite(w) for w in weights):
@@ -922,7 +961,8 @@ class ExecutionService:
                 weights = [1.0] * len(selected)
             total_weight = sum(weights)
             for symbol, weight in zip(selected, weights, strict=True):
-                allocation = min(budget * weight / total_weight, target, available, capacity)
+                plan = plans[symbol] if plans is not None else None
+                allocation = min(plan["budget"], available, capacity) if plan is not None else min(budget * weight / total_weight, target, available, capacity)
                 price = prices[symbol]
                 budget_price = price
                 if snapshot.get("paper_open_gap_bounds"):
@@ -934,11 +974,12 @@ class ExecutionService:
                     budget_price,
                 )
                 if qty <= 0:
-                    self._event(state, symbol, "buy", "signal", "预算不足一手，未下单")
+                    self._event(state, symbol, "buy", "signal", (plan["detail"] + " · " if plan else "") + "预算不足一手，未下单")
                     continue
                 order = self._submit(
                     state, orders, symbol, "buy", "signal", day, price, qty=qty,
                     signals=entry_signals.get(symbol),
+                    trade_detail=(plan["detail"] + f" · 计划买入 {qty} 股，参考市值 {qty * price / equity:.2%}") if plan and equity > 0 else None,
                 )
                 if order:
                     cost = self._reserved(order, acc)
@@ -1353,14 +1394,25 @@ class ExecutionService:
                 score = result.scores.get(symbol)
                 if snapshot["overrides"].get("score_min") is not None or snapshot["overrides"].get("score_max") is not None:
                     if score is None or not math.isfinite(score):
-                        raise ValueError("盘中入场评分无法计算")
+                        continue
                     if snapshot["overrides"].get("score_min") is not None and score < snapshot["overrides"]["score_min"]:
                         continue
                     if snapshot["overrides"].get("score_max") is not None and score > snapshot["overrides"]["score_max"]:
                         continue
                 candidates.append(symbol)
             scores = result.scores
-            candidates.sort(key=lambda symbol: scores.get(symbol, 0.0), reverse=True)
+            sizing_scores = getattr(result, "sizing_scores", None)
+            if sizing_scores is None:
+                sizing_scores = scores
+            mode = snapshot.get("sizing_mode")
+            skipped_scores = 0
+            if mode and mode != "fixed":
+                candidates.sort(key=lambda s: sizing_scores.get(s, -1.0), reverse=True)
+                if snapshot["sizing_config"]["missing_score"] == "skip":
+                    skipped_scores = sum(score_value(sizing_scores.get(s)) is None for s in candidates)
+                    candidates = [s for s in candidates if score_value(sizing_scores.get(s)) is not None]
+            else:
+                candidates.sort(key=lambda symbol: scores.get(symbol, 0.0), reverse=True)
             if snapshot["cooldown_days"] > 0:
                 cooldown_orders = [
                     order for order in orders
@@ -1380,22 +1432,33 @@ class ExecutionService:
             available = max(0.0, float(acc["cash"]) - reserved)
             capacity = max(0.0, equity * snapshot["max_exposure_pct"] - market_value - reserved)
             target = equity * snapshot["entry_pct_equity"] / 100.0
+            plans = None
+            if mode:
+                stop = snapshot["overrides"].get("stop_loss") or snapshot["overrides"].get("trailing_stop")
+                market = market_multiplier(current, now.date(), self.quotes.status(), intraday=True) if mode == "risk_adjusted" else None
+                plans = allocation_plan(snapshot, [(s, sizing_scores.get(s)) for s in candidates], equity=equity,
+                                        available=available, capacity=capacity, base_pct=snapshot["entry_pct_equity"] / 100,
+                                        stop_distances={s: abs(stop) for s in candidates} if stop else None, market_multiplier=market)
             entry_signals = {
                 str(row["symbol"]): list(row.get("signals") or [])
                 for row in result.entry_signal_hits
             }
+            skipped_budget = 0
             for symbol in candidates:
-                budget = min(target, available, capacity)
+                plan = plans[symbol] if plans is not None else None
+                budget = min(plan["budget"] if plan is not None else target, available, capacity)
                 price = prices[symbol]
                 qty = paper.qty_from_amount(
                     max(0.0, budget - paper.MIN_COMMISSION)
                     / (1 + acc["commission_pct"] + acc["slippage_bps"] / 10000), price,
                 )
                 if qty <= 0:
+                    skipped_budget += 1
                     continue
                 order = self._submit(
                     state, orders, symbol, "buy", "signal", quote_stamp, price,
                     qty=qty, order_type="market", signals=entry_signals.get(symbol),
+                    trade_detail=(plan["detail"] + f" · 计划买入 {qty} 股，参考市值 {qty * price / equity:.2%}") if plan and equity > 0 else None,
                 )
                 if order:
                     cost = self._reserved(order, acc)
@@ -1407,7 +1470,12 @@ class ExecutionService:
                 account_id=state["account"],
                 fresh_strategy_snapshot=prices,
             )
-            state.update(status="running", message=f"已按新鲜行情评估，{candidate_count} 只候选符合入场条件")
+            message = f"已按新鲜行情评估，{candidate_count} 只候选符合入场条件"
+            if skipped_scores:
+                message += f"；{skipped_scores} 只缺少有效评分"
+            if skipped_budget and mode:
+                message += f"；{skipped_budget} 只仓位预算不足或保护位缺失"
+            state.update(status="running", message=message)
 
     @staticmethod
     def _cooldown_active(created_at: str | None, today: date, cooldown_days: int) -> bool:

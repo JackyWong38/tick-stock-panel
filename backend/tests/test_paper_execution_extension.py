@@ -264,12 +264,11 @@ def test_live_tick_uses_the_clock_after_each_account_reads_quotes(env, monkeypat
 def test_status_reads_do_not_wait_for_strategy_calculation_lock(env):
     bind_intraday(env)
 
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        with env.service.lock:
-            listed = executor.submit(env.service.list_bindings)
-            detail = executor.submit(env.service.get, "default")
-            assert listed.result(timeout=3)[0]["enabled"] is True
-            assert detail.result(timeout=3)["status"] == "waiting"
+    with ThreadPoolExecutor(max_workers=1) as executor, env.service.lock:
+        listed = executor.submit(env.service.list_bindings)
+        detail = executor.submit(env.service.get, "default")
+        assert listed.result(timeout=3)[0]["enabled"] is True
+        assert detail.result(timeout=3)["status"] == "waiting"
 
 
 @pytest.mark.parametrize(("minute", "seconds"), [(58, 91), (59, 61)])
@@ -725,6 +724,49 @@ def test_reserved_buys_are_counted_in_cash_and_position_limit(env):
     env.service._save(state)
     env.service.tick(NOW)
     assert len(paper.load_orders(env.root)) == 2
+
+
+def test_sizing_change_preserves_pending_orders_and_checkpoint(env):
+    original = bind(env, max_positions=2)
+    env.service.tick(NOW)
+    before = paper.load_orders(env.root)
+    changed = env.service.set_sizing("default", original["revision"], "score_tier", {"missing_score": "fixed"})
+    assert changed["snapshot"]["sizing_mode"] == "score_tier"
+    assert changed["order_revision"] == original["revision"]
+    assert changed["last_bar"] == DAY.isoformat()
+    assert paper.load_orders(env.root) == before
+    with pytest.raises(ValueError, match="参数已变化"):
+        env.service.set_sizing("default", original["revision"], "fixed", None)
+    env.service.tick(NOW)
+    assert paper.load_orders(env.root) == before
+
+
+def test_daily_score_tier_uses_scores_in_order_budget(env):
+    env.screener.frame = env.screener.frame.with_columns(pl.Series("score", [95., 65., 55., 40., 30., 20.]))
+    source = {"strategy_id": "demo", "max_positions": 2, "sizing_mode": "score_tier"}
+    preview = env.service.preview(source)
+    env.service.bind("default", source, preview["revision"], now=NOW)
+    env.service.tick(NOW)
+    orders = paper.load_orders(env.root)
+    assert len(orders) == 2
+    by_symbol = {o["symbol"]: o for o in orders}
+    assert by_symbol["000000.SZ"]["qty"] > by_symbol["000001.SZ"]["qty"]
+    assert "评分 " in by_symbol["000000.SZ"]["trade_reason"]["detail"]
+
+
+def test_intraday_score_tier_respects_strategy_scores_and_fixed_fallback(env):
+    now = NOW.replace(hour=10, minute=15)
+    env.screener.frame = env.screener.frame.with_columns(pl.Series("score", [95., 65., None, 40., 30., 20.]))
+    set_intraday_quotes(env, now)
+    source = {"strategy_id": "demo", "execution_mode": "intraday", "max_positions": 2,
+              "entry_pct_equity": 20, "cooldown_days": 0, "sizing_mode": "score_tier"}
+    preview = env.service.preview(source)
+    env.service.bind("default", source, preview["revision"], now=NOW)
+    env.service.tick(now)
+    orders = {o["symbol"]: o for o in paper.load_orders(env.root)}
+    assert set(orders) == {"000000.SZ", "000001.SZ"}
+    assert orders["000000.SZ"]["qty"] > orders["000001.SZ"]["qty"]
+    assert all(o["status"] == "filled" for o in orders.values())
 
 
 def test_risk_uses_raw_prices_and_fresh_per_symbol_timestamp(env, monkeypatch):

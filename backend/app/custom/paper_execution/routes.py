@@ -20,6 +20,7 @@ from .service import ExecutionService
 
 logger = logging.getLogger(__name__)
 StockSymbol = Annotated[str, Field(pattern=r"^\d{6}\.(SH|SZ|BJ)$")]
+SizingMode = Literal["fixed", "score_tier", "score_weight", "risk_adjusted"]
 
 
 class Source(BaseModel):
@@ -34,6 +35,8 @@ class Source(BaseModel):
     entry_pct_equity: float | None = None
     cooldown_days: int | None = None
     symbols: list[StockSymbol] | None = Field(default=None, min_length=1, max_length=20)
+    sizing_mode: SizingMode | None = None
+    sizing_config: dict | None = None
 
     @model_validator(mode="after")
     def validate_source(self):
@@ -57,6 +60,13 @@ class EnabledRequest(BaseModel):
     enabled: bool
 
 
+class SizingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: str = Field(min_length=64, max_length=64)
+    sizing_mode: SizingMode
+    sizing_config: dict | None = None
+
+
 class GroupRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     group_id: str = Field(min_length=1, max_length=120)
@@ -72,6 +82,8 @@ class GroupRequest(BaseModel):
     entry_pct_equity: float | None = Field(default=None, strict=True, gt=0, le=100)
     cooldown_days: int | None = Field(default=None, strict=True, ge=0)
     symbols: list[StockSymbol] | None = Field(default=None, min_length=1, max_length=20)
+    sizing_mode: SizingMode | None = None
+    sizing_config: dict | None = None
 
     @model_validator(mode="after")
     def validate_symbols(self):
@@ -202,5 +214,9 @@ def build_router() -> APIRouter:
     @router.post("/enabled")
     def set_enabled(body: EnabledRequest, account: str = "default"):
         return {"binding": call(require_service().set_enabled, account, body.enabled)}
+
+    @router.patch("/binding-sizing")
+    def set_sizing(body: SizingRequest, account: str = "default"):
+        return {"binding": call(require_service().set_sizing, account, body.revision, body.sizing_mode, body.sizing_config)}
 
     return router

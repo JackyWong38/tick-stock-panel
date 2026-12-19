@@ -910,7 +910,7 @@ def test_registered_builtin_matrix_strategies_share_one_cache_profile():
     assert {"open", "high", "low", "close", "volume"}.issubset(profile.field_columns)
 
 
-def test_chunked_matrix_score_matches_previous_full_matrix_formula():
+def test_matrix_score_matches_cross_section_percentile_rank_formula():
     row_count = 4
     asset_count = 600
     symbols = [f"{asset_id:06d}.SZ" for asset_id in range(asset_count)]
@@ -941,21 +941,20 @@ def test_chunked_matrix_score_matches_previous_full_matrix_formula():
     total_weight = sum(weights.values())
     for name, weight in weights.items():
         values = market.field(name)
-        finite = universe & np.isfinite(values)
-        all_finite &= np.isfinite(values)
-        row_min = np.min(np.where(finite, values, np.inf), axis=1)
-        row_max = np.max(np.where(finite, values, -np.inf), axis=1)
-        row_range = row_max - row_min
         normalized = np.zeros(market.shape, dtype=np.float32)
-        varying = finite & np.isfinite(row_range[:, None]) & (row_range[:, None] > 0)
-        equal = finite & ~varying
-        np.divide(
-            values - row_min[:, None],
-            row_range[:, None],
-            out=normalized,
-            where=varying,
-        )
-        normalized[equal] = np.float32(0.5)
+        for time_id in range(market.shape[0]):
+            finite = universe[time_id] & np.isfinite(values[time_id])
+            all_finite[time_id] &= np.isfinite(values[time_id])
+            indices = np.flatnonzero(finite)
+            count = len(indices)
+            if count == 1:
+                normalized[time_id, indices] = np.float32(0.5)
+            elif count > 1:
+                row_values = values[time_id, indices]
+                sorted_values = np.sort(row_values, kind="stable")
+                lower = np.searchsorted(sorted_values, row_values, side="left")
+                upper = np.searchsorted(sorted_values, row_values, side="right")
+                normalized[time_id, indices] = (lower + upper - 1) / (2 * (count - 1))
         expected += normalized * np.float32(weight / total_weight)
     expected *= np.float32(100.0)
     expected[~universe | ~all_finite] = 0.0
@@ -982,8 +981,8 @@ def test_chunked_matrix_score_matches_previous_full_matrix_formula():
     np.testing.assert_allclose(
         inverted[universe],
         np.float32(100.0) - expected[universe],
-        rtol=1e-6,
-        atol=1e-6,
+        rtol=1e-5,
+        atol=1e-5,
     )
 
 

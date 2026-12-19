@@ -11,6 +11,7 @@ from app.strategy import paper
 from app.strategy.paper_exit_detail import exit_detail
 from app.strategy.wj_ids import WJ05
 
+from .sizing import allocation_plan, market_multiplier
 from .wj_risk import entry_pause_reason
 
 
@@ -195,9 +196,10 @@ def evaluate(service, state: dict, fixed_now: datetime | None, shared: dict) -> 
         equity = float(acc["cash"]) + mv
         reserved = sum(service._reserved(o, acc) for o in orders if o["status"] == "pending" and o["side"] == "buy")
         target = min(snapshot["entry_pct_equity"] / 100, snapshot["max_exposure_pct"])
-        budget = min(equity * target, equity * snapshot["max_exposure_pct"] - mv - reserved, acc["cash"] - reserved)
+        available = max(0.0, float(acc["cash"]) - reserved)
+        capacity = max(0.0, equity * snapshot["max_exposure_pct"] - mv - reserved)
         occupied = held | {o["symbol"] for o in orders if o["side"] == "buy" and o["status"] == "pending"}
-        if len(occupied) >= snapshot["max_positions"] or budget <= 0:
+        if len(occupied) >= snapshot["max_positions"] or available <= 0 or capacity <= 0:
             return
         submitted = False
         for row in sorted(result.rows, key=lambda item: float(item.get("score") or 0), reverse=True):
@@ -225,6 +227,27 @@ def evaluate(service, state: dict, fixed_now: datetime | None, shared: dict) -> 
             buy_price = paper.apply_slippage(mark, "buy", acc["slippage_bps"])
             if mark <= raw_protection or buy_price >= quote["limit_up_price"]:
                 continue
+            fixed_sizing = snapshot.get("sizing_mode", "fixed") == "fixed"
+            size = None if fixed_sizing else allocation_plan(
+                snapshot,
+                [(symbol, float(score))],
+                equity=equity,
+                available=available,
+                capacity=capacity,
+                base_pct=target,
+                hard_caps={symbol: min(snapshot.get("paper_max_position_pct") or target, target)},
+                stop_distances={symbol: max(0.0, (buy_price - raw_protection) / buy_price)},
+                market_multiplier=(
+                    market_multiplier(
+                        frame,
+                        decision.date(),
+                        service.quotes.status() if service.quotes and hasattr(service.quotes, "status") else {},
+                        intraday=True,
+                    )
+                    if snapshot.get("sizing_mode") == "risk_adjusted" else None
+                ),
+            )[symbol]
+            budget = min(equity * target, capacity, available) if fixed_sizing else size["budget"]
             qty = paper.qty_from_amount(max(0, budget - paper.MIN_COMMISSION) / (1 + acc["commission_pct"]), buy_price)
             if qty <= 0:
                 continue
@@ -234,7 +257,10 @@ def evaluate(service, state: dict, fixed_now: datetime | None, shared: dict) -> 
                 state, orders, symbol, "buy", "wj05_breakout", str(row["last_datetime"]), mark,
                 qty=qty, order_type="market", execution_constraints=constraints,
                 trade_label="WJ05 早盘半路突破",
-                trade_detail=f"首次突破 {row['last_datetime']}；下一分钟新鲜报价 {mark:.3f}；原价保护参考 {raw_protection:.3f}",
+                trade_detail=(
+                    f"首次突破 {row['last_datetime']}；下一分钟新鲜报价 {mark:.3f}；原价保护参考 {raw_protection:.3f}。"
+                    + (f"评分 {score:.2f} · 固定仓位预算 {budget:,.2f} 元" if fixed_sizing else size.get("detail", ""))
+                ),
             )
             if order:
                 paper.evaluate_intraday(service.data_dir, {symbol: mark}, account_id=account,

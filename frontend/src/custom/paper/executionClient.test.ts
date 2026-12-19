@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
 import { executionApi, executionStatusLabel } from './executionClient'
+import { defaultSizingConfig } from './PositionSizingFields'
 import { ApiError } from '@/lib/api'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -39,4 +40,14 @@ it('sends the configured group and its preview revision without an account scope
     { method: 'POST', body: payload },
     { method: 'POST', body: { ...payload, revision: 'preview-id' } },
   ])
+})
+
+it('updates sizing on the account-scoped binding endpoint using its current revision', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ binding: null })))
+  vi.stubGlobal('fetch', fetcher)
+  await executionApi.sizing('account / one', 'score_tier', defaultSizingConfig(), 'revision-1')
+  expect(fetcher).toHaveBeenCalledWith('/api/custom/paper-execution/binding-sizing?account=account%20%2F%20one', expect.objectContaining({
+    method: 'PATCH',
+    body: JSON.stringify({ sizing_mode: 'score_tier', sizing_config: defaultSizingConfig(), revision: 'revision-1' }),
+  }))
 })

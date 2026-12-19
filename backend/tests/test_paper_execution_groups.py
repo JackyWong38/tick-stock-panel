@@ -251,7 +251,8 @@ def test_group_routes_require_confirmation_and_do_not_duplicate_accounts(tmp_pat
     app.state.strategy_engine = service.engine
     app.include_router(build_router())
     prefix = "/api/custom/paper-execution"
-    options = _options(execution_mode="intraday", entry_pct_equity=10)
+    options = _options(execution_mode="intraday", entry_pct_equity=10, sizing_mode="risk_adjusted",
+                       sizing_config={"risk_budget_pct": 0.75})
 
     with TestClient(app) as client:
         preview = client.post(f"{prefix}/group-preview", json=options)
@@ -265,5 +266,13 @@ def test_group_routes_require_confirmation_and_do_not_duplicate_accounts(tmp_pat
         binding = client.get(f"{prefix}/state", params={"account": account}).json()["binding"]
         assert binding["enabled"] is True
         assert binding["snapshot"]["strategy_id"] == "first"
+        assert binding["snapshot"]["sizing_mode"] == "risk_adjusted"
+        assert binding["snapshot"]["sizing_config"]["risk_budget_pct"] == 0.75
+        result = client.patch(f"{prefix}/binding-sizing", params={"account": account},
+                              json={"revision": binding["revision"], "sizing_mode": "score_tier"})
+        assert result.status_code == 200
+        assert result.json()["binding"]["snapshot"]["sizing_mode"] == "score_tier"
+        assert client.patch(f"{prefix}/binding-sizing", params={"account": account},
+                            json={"revision": binding["revision"], "sizing_mode": "fixed"}).status_code == 409
         assert client.post(f"{prefix}/group-create", json=request).status_code == 409
         assert paper.list_account_ids(tmp_path) == [account]

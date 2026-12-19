@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StrategyExecutionPanel } from './StrategyExecutionPanel'
 import { executionApi, sourceFromReport, type ExecutionPreview } from './executionClient'
+import { defaultSizingConfig } from './PositionSizingFields'
 import { api, type StrategyDetail } from '@/lib/api'
 
 vi.mock('@/lib/api', () => ({ api: {
@@ -13,7 +14,7 @@ vi.mock('@/lib/api', () => ({ api: {
 } }))
 vi.mock('@/lib/backtestTask', () => ({ useBacktestTask: () => null }))
 vi.mock('./executionClient', async importOriginal => ({ ...await importOriginal<typeof import('./executionClient')>(), executionApi: {
-  state: vi.fn(), preview: vi.fn(), bind: vi.fn(), enabled: vi.fn(),
+  state: vi.fn(), preview: vi.fn(), bind: vi.fn(), enabled: vi.fn(), sizing: vi.fn(),
 } }))
 
 const preview: ExecutionPreview = { revision: 'a'.repeat(64), differences: ['佣金最低 5 元，与回测存在差异'], snapshot: {
@@ -30,6 +31,7 @@ beforeEach(() => {
   vi.mocked(executionApi.state).mockResolvedValue({ binding: null })
   vi.mocked(executionApi.preview).mockResolvedValue(preview)
   vi.mocked(executionApi.bind).mockResolvedValue({ binding: { ...preview, enabled: true, status: 'waiting', message: '等待当日收盘数据确认', last_bar: null, events: [] } })
+  vi.mocked(executionApi.sizing).mockResolvedValue({ binding: { ...preview, enabled: true, status: 'waiting', message: '仓位参数已更新', last_bar: null, events: [] } })
   host = document.createElement('div'); document.body.append(host)
   root = createRoot(host)
   qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
@@ -52,14 +54,36 @@ it('previews the selected candidate and binds exactly the reviewed revision', as
   expect(host.textContent).toContain('绑定参数快照')
   await click('绑定参数快照')
   await select('回测候选', 'candidate')
+  await select('买入仓位模式', 'score_tier')
   await click('预览并核对参数')
-  expect(executionApi.preview).toHaveBeenCalledWith('account-a', { candidate_id: 'candidate' })
+  expect(executionApi.preview).toHaveBeenCalledWith('account-a', { candidate_id: 'candidate', sizing_mode: 'score_tier', sizing_config: defaultSizingConfig() })
   expect(document.body.textContent).toContain('threshold')
   expect(document.body.textContent).toContain('佣金最低 5 元')
   await click('确认参数并启用跟单')
-  expect(executionApi.bind).toHaveBeenCalledWith('account-a', { candidate_id: 'candidate' }, preview.revision, false)
+  expect(executionApi.bind).toHaveBeenCalledWith('account-a', { candidate_id: 'candidate', sizing_mode: 'score_tier', sizing_config: defaultSizingConfig() }, preview.revision, false)
   expect(document.querySelector('[role="dialog"]')).toBeNull()
   expect(host.textContent).toContain('示例策略 · 等待评估')
+})
+
+it('inherits the selected backtest candidate sizing until the user chooses an override', async () => {
+  await render()
+  await click('绑定参数快照')
+  expect((document.querySelector('select[aria-label="买入仓位模式"]') as HTMLSelectElement).value).toBe('inherit')
+  await select('回测候选', 'candidate')
+  await click('预览并核对参数')
+  expect(executionApi.preview).toHaveBeenCalledWith('account-a', { candidate_id: 'candidate' })
+  expect(document.body.textContent).toContain('保留回测候选或导入配置中的仓位设置')
+})
+
+it('changes sizing for an existing binding without rebinding its strategy', async () => {
+  vi.mocked(executionApi.state).mockResolvedValueOnce({ binding: { ...preview, enabled: true, status: 'running', message: '评估中', last_bar: '2026-12-17', events: [] } })
+  await render()
+  const summary = [...document.querySelectorAll('summary')].find(item => item.textContent === '调整买入仓位')!
+  await act(async () => summary.click())
+  await flush()
+  await select('买入仓位模式', 'risk_adjusted')
+  await click('保存仓位设置')
+  expect(executionApi.sizing).toHaveBeenCalledWith('account-a', 'risk_adjusted', defaultSizingConfig(), 'a'.repeat(64))
 })
 
 it('clears a reviewed snapshot when source changes and resets the dialog when reopened', async () => {
@@ -112,6 +136,7 @@ it('previews and binds explicit intraday settings with market-order timing', asy
   const source = {
     strategy_id: 'demo', execution_mode: 'intraday' as const,
     entry_pct_equity: 50, max_positions: 5, cooldown_days: 5,
+    sizing_mode: 'fixed' as const, sizing_config: defaultSizingConfig(),
   }
   expect(executionApi.preview).toHaveBeenCalledWith('account-a', source)
   expect(document.body.textContent).toContain('盘中信号确认 → 新鲜快照市价委托')
@@ -144,6 +169,7 @@ it('offers minute_filter strategies in intraday mode and binds a minute snapshot
   await click('预览并核对参数')
   expect(executionApi.preview).toHaveBeenCalledWith('account-a', {
     strategy_id: 'minute', execution_mode: 'intraday', entry_pct_equity: 50, max_positions: 5, cooldown_days: 5,
+    sizing_mode: 'fixed', sizing_config: defaultSizingConfig(),
   })
   expect(document.body.textContent).toContain('当日分钟信号确认 → 新鲜报价市价委托')
   expect(document.body.textContent).toContain('1 分钟')

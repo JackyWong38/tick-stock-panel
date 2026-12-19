@@ -11,6 +11,7 @@ from app.market_time import CN_TZ, cn_now, in_continuous_session
 from app.strategy import leader_board, paper
 from app.strategy.leader_board_rules import FIRST_BAR, LAST_ENTRY
 
+from .sizing import allocation_plan, market_multiplier
 from .snapshot import check_revision, digest
 
 _ORDER = "leader_limit"
@@ -390,7 +391,7 @@ def _entry_rows(service, state, frame, now, shared):
     return shared[key]
 
 
-def _submit_entries(service, state, result, now, quotes, acc, positions, orders):
+def _submit_entries(service, state, result, now, quotes, acc, positions, orders, market_coef=None):
     snapshot = state["snapshot"]
     held = {symbol for symbol, pos in positions.items() if pos["qty"] > 0}
     if held - quotes.keys():
@@ -409,7 +410,7 @@ def _submit_entries(service, state, result, now, quotes, acc, positions, orders)
     equity = acc["cash"] + marked
     exposure = equity * snapshot["max_exposure_pct"] - marked - reserved
     today_symbols = {o["symbol"] for o in today}
-    eligible = 0
+    eligible_rows = []
     ordered_rows = sorted(result.rows, key=lambda row: (-(row.get("score") or 0), str(row.get("last_datetime")), str(row["symbol"])))
     for row in ordered_rows:
         symbol, theme = row["symbol"], row.get("member")
@@ -436,25 +437,70 @@ def _submit_entries(service, state, result, now, quotes, acc, positions, orders)
             o.get("created_at"), now.date(), snapshot["cooldown_days"]
         ) for o in buys):
             continue
-        eligible += 1
-        if slots <= 0:
+        eligible_rows.append((row, symbol, theme, quote, score))
+
+    base_pct = snapshot["entry_pct_equity"] / 100
+    position_cap = min(base_pct, snapshot.get("paper_max_position_pct") or base_pct)
+    fixed_sizing = snapshot.get("sizing_mode", "fixed") == "fixed"
+    attempted = set()
+    while slots > 0:
+        batch, batch_themes = [], set(themes)
+        for item in eligible_rows:
+            _row, _symbol, theme, _quote, _score = item
+            if _symbol in attempted or theme in batch_themes:
+                continue
+            batch.append(item)
+            batch_themes.add(theme)
+            if len(batch) >= slots:
+                break
+        if not batch:
             break
-        budget = min(equity * snapshot["entry_pct_equity"] / 100, available, exposure)
-        qty = paper.qty_from_amount(
-            max(0, budget - paper.MIN_COMMISSION) / (1 + acc["commission_pct"] + acc["slippage_bps"] / 10000),
-            quote[2],
+        sizing = {} if fixed_sizing else allocation_plan(
+            snapshot,
+            [(symbol, score) for _row, symbol, _theme, _quote, score in batch],
+            equity=equity,
+            available=available,
+            capacity=exposure,
+            base_pct=base_pct,
+            hard_caps={symbol: position_cap for _row, symbol, _theme, _quote, _score in batch},
+            stop_distances={
+                symbol: 1 - leader_board.STOP_LOSS_RATIO
+                for _row, symbol, _theme, _quote, _score in batch
+            },
+            market_multiplier=market_coef,
         )
-        path = row.get("entry_path") or "首封"
-        order = _place(service, state, orders, symbol, "buy", now, quote, qty,
-                       "leader_entry", f"{path}确认", str(row.get("observation") or "已确认分钟封板"), theme=theme)
-        if order is not None:
-            cost = service._reserved(order, acc)
-            available -= cost
-            exposure -= cost
-            slots -= 1
-            themes.add(theme)
-            today_symbols.add(symbol)
-    state.update(status="running", message=f"打板观察命中 {len(result.rows)} 只，可发起限价尝试 {eligible} 只")
+        for row, symbol, theme, quote, score in batch:
+            if slots <= 0:
+                break
+            attempted.add(symbol)
+            size = sizing.get(symbol)
+            budget = min(equity * base_pct, available, exposure) if fixed_sizing else min(
+                size["budget"], available, exposure
+            )
+            if budget <= 0:
+                continue
+            qty = paper.qty_from_amount(
+                max(0, budget - paper.MIN_COMMISSION) / (1 + acc["commission_pct"] + acc["slippage_bps"] / 10000),
+                quote[2],
+            )
+            if qty <= 0:
+                continue
+            path = row.get("entry_path") or "首封"
+            sizing_detail = (
+                f"评分 {score if score is not None else '缺失'} · 固定仓位预算 {budget:,.2f} 元"
+                if fixed_sizing else size.get("detail", "")
+            )
+            order = _place(service, state, orders, symbol, "buy", now, quote, qty,
+                           "leader_entry", f"{path}确认",
+                           f"{row.get('observation') or '已确认分钟封板'}。{sizing_detail}", theme=theme)
+            if order is not None:
+                cost = service._reserved(order, acc)
+                available -= cost
+                exposure -= cost
+                slots -= 1
+                themes.add(theme)
+                today_symbols.add(symbol)
+    state.update(status="running", message=f"打板观察命中 {len(result.rows)} 只，可发起限价尝试 {len(eligible_rows)} 只")
 
 
 def evaluate(service, state: dict, fixed_now: datetime | None, shared: dict) -> None:
@@ -486,4 +532,8 @@ def evaluate(service, state: dict, fixed_now: datetime | None, shared: dict) -> 
     check_revision(service.data_dir, service.engine, state["snapshot"])
     with paper.PAPER_LOCK:
         acc, positions, orders = service._check_account(state)
-        _submit_entries(service, state, result, now, quotes, acc, positions, orders)
+        sizing_market = None
+        if state["snapshot"].get("sizing_mode") == "risk_adjusted":
+            status = service.quotes.status() if service.quotes and hasattr(service.quotes, "status") else {}
+            sizing_market = market_multiplier(frame, now.date(), status, intraday=True)
+        _submit_entries(service, state, result, now, quotes, acc, positions, orders, sizing_market)

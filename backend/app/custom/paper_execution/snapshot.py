@@ -15,11 +15,12 @@ from app import definitions
 from app.backtest.strategy import StrategyBacktestConfig
 from app.services.resource_bundle import collect_resources
 from app.strategy import config as strategy_config
-from app.strategy import leader_board
-from app.strategy import wj_ids
+from app.strategy import leader_board, wj_ids
 from app.strategy.engine import StrategyEngine
 from app.strategy.paper import MAX_POSITION_SYMBOLS
 from app.strategy.scoring import effective_scoring, effective_scoring_directions
+
+from .sizing import MODE_LABELS, normalize_sizing
 
 LEADER_BOARD_COUNTS = {**leader_board.STRATEGIES, **leader_board.FLOW_STRATEGIES}
 LEADER_BOARD_STRATEGY_IDS = frozenset(leader_board.STRATEGY_IDS)
@@ -465,10 +466,28 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
             snapshot["cooldown_days"] = source.get("cooldown_days", int(wj_strategy.get("cooldown_days", 0)))
         else:
             snapshot["exit_fill"] = "close_t"
+    if source.get("sizing_mode") is not None:
+        snapshot["sizing_mode"] = source["sizing_mode"]
+        snapshot["sizing_config"] = normalize_sizing(source["sizing_mode"], source.get("sizing_config"))
+    elif source.get("sizing_config") is not None:
+        raise ValueError("请指定仓位模式")
     return {"snapshot": snapshot, "revision": digest(snapshot), "differences": execution_differences(snapshot)}
 
 
 def execution_differences(snapshot: dict) -> list[str]:
+    differences = _execution_differences(snapshot)
+    mode = snapshot.get("sizing_mode")
+    if mode:
+        differences.append(f"新开仓采用{MODE_LABELS[mode]}，受策略专属上限、账户现金、总敞口及最大持仓数约束。")
+        if mode != "fixed":
+            missing = snapshot["sizing_config"]["missing_score"]
+            differences.append("缺少有效评分时" + ("跳过新开仓。" if missing == "skip" else "使用固定基准。"))
+        if mode == "risk_adjusted":
+            differences.append("风险仓位按有效初始止损距离计算；没有可靠保护位时跳过。可用市场信号用于降低预算。")
+    return differences
+
+
+def _execution_differences(snapshot: dict) -> list[str]:
     if snapshot.get("paper_leader_board") in (1, 2):
         board_count = snapshot["paper_leader_board"]
         per_trade_pct = LEADER_BOARD_POSITION_PCT[board_count] * 100

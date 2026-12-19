@@ -12,6 +12,7 @@ from app.strategy import paper, wj_ids
 from app.strategy.book_groups.sentiment_context import load_auction_snapshot
 from app.strategy.paper_exit_detail import exit_detail
 
+from .sizing import allocation_plan
 from .wj_risk import entry_pause_reason
 from .wj_rules import auction_rule, close_exit_decision, entry_eligibility, strategy_position_cap
 
@@ -220,13 +221,78 @@ def _evaluate_auction(service, state, plan, fixed_now, shared):
             str((o.get("execution_constraints") or {}).get("wj_theme") or "")
             for o in orders if o["side"] == "buy" and o["symbol"] in occupied
         }
+        if snapshot.get("sizing_mode", "fixed") == "fixed":
+            # Preserve the legacy per-candidate rating cap and exact execution order.
+            for candidate in plan["candidates"]:
+                current_now = fixed_now or cn_now()
+                if current_now.date() != day or current_now.time() >= OPENING_TIME or not available or not exposure:
+                    break
+                symbol = candidate["symbol"]
+                if len(occupied) >= snapshot["max_positions"] or len(entered) >= auction_rule(sid)["max_new_per_day"]:
+                    break
+                if symbol in occupied or symbol not in records:
+                    continue
+                theme = candidate["theme"] or "未分类"
+                if sid == wj_ids.WJ01 and not candidate["theme"]:
+                    continue
+                price, amount, received = records[symbol]
+                if received > current_now:
+                    continue
+                close, prior_amount = candidate["signal_close"], candidate["signal_amount"]
+                if close is None or close <= 0 or prior_amount is None or prior_amount <= 0:
+                    continue
+                limit_pct = price_limit_pct(symbol, day)
+                up = round(close * (1 + limit_pct) + 1e-9, 2)
+                down = round(close * (1 - limit_pct) + 1e-9, 2)
+                gap, ratio = price / close - 1, amount / prior_amount
+                coef = candidate["environment_coef"]
+                if sid == wj_ids.WJ01 and (coef is None or coef <= 0):
+                    continue
+                decision = entry_eligibility(
+                    sid, rating=candidate["rating"], env_coef=coef, gap=gap, amount_ratio=ratio,
+                    auction_closed=True, auction_final=True, one_word=price >= up - 0.005 or price <= down + 0.005,
+                    daily_entries=len(entered), same_theme_entries=int(theme in themes),
+                )
+                if not decision["allowed"]:
+                    plan["rejected"].append({"symbol": symbol, "reason": decision["reason"]})
+                    continue
+                cap = min(strategy_position_cap(sid, candidate["rating"], env_coef=coef if coef is not None else 1.0),
+                          snapshot["paper_max_position_pct"])
+                budget = min(equity * cap, available, exposure)
+                qty = paper.qty_from_amount(
+                    max(0.0, budget - paper.MIN_COMMISSION) / (1 + acc["commission_pct"] + acc["slippage_bps"] / 10000), up,
+                )
+                if qty <= 0:
+                    continue
+                order = service._submit(
+                    state, orders, symbol, "buy", "wj_auction_entry", plan["signal_date"], up,
+                    qty=qty, order_type="next_open",
+                    execution_constraints={
+                        "wj_next_open_date": plan["target_date"], "wj_signal_date": plan["signal_date"],
+                        "wj_theme": theme, "wj_signal_low": candidate["signal_low"], "wj_auction_price": price,
+                        "wj_auction_gap": gap, "wj_auction_ratio": ratio, "wj_auction_received_at": received.isoformat(),
+                    },
+                    trade_label="WJ 竞价确认入场",
+                    trade_detail=f"收盘评分 {candidate['score']:.2f} ({candidate['rating']})，竞价价 {price:.3f}，高开 {gap:.2%}，竞价额占昨额 {ratio:.2%}，仓位上限 {cap:.1%}。固定仓位预算 {budget:,.2f} 元",
+                )
+                if order:
+                    entered.append(order)
+                    plan["selected"].append({"symbol": symbol, "order_id": order["id"]})
+                    occupied.add(symbol)
+                    themes.add(theme)
+                    cost = service._reserved(order, acc)
+                    available -= cost
+                    exposure -= cost
+                    service._save(state)
+            plan.update(status="submitted", message=f"竞价审核完成，已提交 {len(plan['selected'])} 笔开盘买单")
+            return
+
+        prepared = []
         for candidate in plan["candidates"]:
             current_now = fixed_now or cn_now()
             if current_now.date() != day or current_now.time() >= OPENING_TIME or not available or not exposure:
                 break
             symbol = candidate["symbol"]
-            if len(occupied) >= snapshot["max_positions"] or len(entered) >= auction_rule(sid)["max_new_per_day"]:
-                break
             if symbol in occupied or symbol not in records:
                 continue
             theme = candidate["theme"] or "未分类"
@@ -247,40 +313,90 @@ def _evaluate_auction(service, state, plan, fixed_now, shared):
             decision = entry_eligibility(
                 sid, rating=candidate["rating"], env_coef=coef, gap=gap, amount_ratio=ratio,
                 auction_closed=True, auction_final=True, one_word=price >= up - 0.005 or price <= down + 0.005,
-                daily_entries=len(entered), same_theme_entries=int(theme in themes),
+                daily_entries=0, same_theme_entries=0,
             )
             if not decision["allowed"]:
                 plan["rejected"].append({"symbol": symbol, "reason": decision["reason"]})
                 continue
             cap = min(strategy_position_cap(sid, candidate["rating"], env_coef=coef if coef is not None else 1.0),
                       snapshot["paper_max_position_pct"])
-            budget = min(equity * cap, available, exposure)
-            # Size against the exchange ceiling and fee/slippage envelope, not a cheaper auction indicative quote.
-            qty = paper.qty_from_amount(
-                max(0.0, budget - paper.MIN_COMMISSION) / (1 + acc["commission_pct"] + acc["slippage_bps"] / 10000), up,
+            prepared.append((candidate, theme, price, gap, ratio, received, up, cap))
+
+        attempted = set()
+        stop_distance = {wj_ids.WJ01: 0.05, wj_ids.WJ02: 0.07,
+                         wj_ids.WJ03: 0.07, wj_ids.WJ04: 0.07}[sid]
+        while available > 0 and exposure > 0 and plan["candidates"]:
+            current_now = fixed_now or cn_now()
+            if current_now.date() != day or current_now.time() >= OPENING_TIME:
+                break
+            daily_slots = min(snapshot["max_positions"] - len(occupied),
+                              auction_rule(sid)["max_new_per_day"] - len(entered))
+            if daily_slots <= 0:
+                break
+            batch, batch_themes = [], set(themes)
+            for item in prepared:
+                candidate, theme, *_ = item
+                if candidate["symbol"] in attempted or theme in batch_themes:
+                    continue
+                batch.append(item)
+                batch_themes.add(theme)
+                if len(batch) >= daily_slots:
+                    break
+            if not batch:
+                break
+            sizing = allocation_plan(
+                snapshot,
+                [(item[0]["symbol"], item[0]["score"]) for item in batch],
+                equity=equity,
+                available=available,
+                capacity=exposure,
+                base_pct=snapshot["paper_max_position_pct"],
+                hard_caps={item[0]["symbol"]: item[7] for item in batch},
+                stop_distances={item[0]["symbol"]: stop_distance for item in batch},
             )
-            if qty <= 0:
-                continue
-            order = service._submit(
-                state, orders, symbol, "buy", "wj_auction_entry", plan["signal_date"], up,
-                qty=qty, order_type="next_open",
-                execution_constraints={
-                    "wj_next_open_date": plan["target_date"], "wj_signal_date": plan["signal_date"],
-                    "wj_theme": theme, "wj_signal_low": candidate["signal_low"], "wj_auction_price": price,
-                    "wj_auction_gap": gap, "wj_auction_ratio": ratio, "wj_auction_received_at": received.isoformat(),
-                },
-                trade_label="WJ 竞价确认入场",
-                trade_detail=f"收盘评分 {candidate['score']:.2f} ({candidate['rating']})，竞价价 {price:.3f}，高开 {gap:.2%}，竞价额占昨额 {ratio:.2%}，仓位上限 {cap:.1%}",
-            )
-            if order:
-                entered.append(order)
-                plan["selected"].append({"symbol": symbol, "order_id": order["id"]})
-                occupied.add(symbol)
-                themes.add(theme)
-                cost = service._reserved(order, acc)
-                available -= cost
-                exposure -= cost
-                service._save(state)
+            for item in batch:
+                current_now = fixed_now or cn_now()
+                if current_now.date() != day or current_now.time() >= OPENING_TIME:
+                    break
+                candidate, theme, price, gap, ratio, received, up, cap = item
+                symbol = candidate["symbol"]
+                decision = entry_eligibility(
+                    sid, rating=candidate["rating"], env_coef=candidate["environment_coef"], gap=gap,
+                    amount_ratio=ratio, auction_closed=True, auction_final=True,
+                    one_word=False, daily_entries=len(entered), same_theme_entries=int(theme in themes),
+                )
+                attempted.add(symbol)
+                if not decision["allowed"]:
+                    plan["rejected"].append({"symbol": symbol, "reason": decision["reason"]})
+                    continue
+                size = sizing[symbol]
+                budget = min(size["budget"], available, exposure)
+                # Size against the exchange ceiling and fee/slippage envelope, not a cheaper auction indicative quote.
+                qty = paper.qty_from_amount(
+                    max(0.0, budget - paper.MIN_COMMISSION) / (1 + acc["commission_pct"] + acc["slippage_bps"] / 10000), up,
+                )
+                if qty <= 0:
+                    continue
+                order = service._submit(
+                    state, orders, symbol, "buy", "wj_auction_entry", plan["signal_date"], up,
+                    qty=qty, order_type="next_open",
+                    execution_constraints={
+                        "wj_next_open_date": plan["target_date"], "wj_signal_date": plan["signal_date"],
+                        "wj_theme": theme, "wj_signal_low": candidate["signal_low"], "wj_auction_price": price,
+                        "wj_auction_gap": gap, "wj_auction_ratio": ratio, "wj_auction_received_at": received.isoformat(),
+                    },
+                    trade_label="WJ 竞价确认入场",
+                    trade_detail=f"收盘评分 {candidate['score']:.2f} ({candidate['rating']})，竞价价 {price:.3f}，高开 {gap:.2%}，竞价额占昨额 {ratio:.2%}，仓位上限 {cap:.1%}。{size.get('detail', '')}",
+                )
+                if order:
+                    entered.append(order)
+                    plan["selected"].append({"symbol": symbol, "order_id": order["id"]})
+                    occupied.add(symbol)
+                    themes.add(theme)
+                    cost = service._reserved(order, acc)
+                    available -= cost
+                    exposure -= cost
+                    service._save(state)
     plan.update(status="submitted", message=f"竞价审核完成，已提交 {len(plan['selected'])} 笔开盘买单")
 
 

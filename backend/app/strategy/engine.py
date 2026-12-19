@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import math
 import sys
 import threading
 import time
@@ -24,11 +25,12 @@ import polars as pl
 
 from app.config import settings
 from app.strategy.scoring import (
-    SCORING_DIRECTION_LOW,
     effective_scoring,
     effective_scoring_directions,
     materialize_scoring_columns,
+    normalize_sizing_scores,
     scoring_dependencies,
+    scoring_percentile_expr,
     scoring_value_expr,
     scoring_warmup_bars,
 )
@@ -232,6 +234,7 @@ class StrategyResult:
     total: int = 0
     elapsed_ms: float = 0.0
     scores: dict[str, float] = field(default_factory=dict)
+    sizing_scores: dict[str, float] = field(default_factory=dict)
     entry_signal_hits: list[dict] = field(default_factory=list)
     exit_signal_hits: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -241,6 +244,40 @@ class StrategyResult:
 class _RealtimeMatrixEntry:
     fingerprint: tuple[Any, ...]
     buffer: Any
+
+
+def _sizing_scores_for_strategy(
+    strategy_id: str,
+    meta: Mapping[str, Any],
+    execution_backend: str,
+    scores: dict[str, float],
+    *,
+    configured_scoring: bool,
+) -> dict[str, float]:
+    """Expose only score values with a defined meaning for position sizing."""
+    kind = meta.get("sizing_score_kind")
+    absolute_scores = {
+        symbol: min(100.0, max(0.0, score))
+        for symbol, score in scores.items()
+        if math.isfinite(score) and -0.0001 <= score <= 100.0001
+    }
+    if kind == "none":
+        return {}
+    if kind == "absolute":
+        return absolute_scores
+    if kind == "relative":
+        return normalize_sizing_scores(scores)
+    if kind is not None:
+        return {}
+    if configured_scoring or strategy_id.startswith(("book_sentiment_wj", "leader_board_", "mined_factor_")):
+        return absolute_scores
+    if strategy_id.startswith("claude_neighbor_wash_"):
+        return {}
+    if strategy_id.startswith("book_sentiment_e") or strategy_id == "claude_neighbor_breakout_entry":
+        return normalize_sizing_scores(scores)
+    if execution_backend == "matrix_native":
+        return {}
+    return normalize_sizing_scores(scores)
 
 
 def _resolve_required_features(meta: dict, mod, filter_history_fn, path: Path) -> frozenset[str]:
@@ -1230,7 +1267,16 @@ class StrategyEngine:
         scores: dict[str, float] = {}
         if "score" in df.columns:
             for r in df.iter_rows(named=True):
-                scores[r["symbol"]] = float(r.get("score") or 0)
+                value = r.get("score")
+                if value is not None and math.isfinite(float(value)):
+                    scores[str(r["symbol"])] = float(value)
+        configured_score = any(float(weight) > 0 for weight in scoring.values())
+        sizing_scores = _sizing_scores_for_strategy(
+            strategy_id, s.meta, s.execution_backend, scores,
+            configured_scoring=configured_score,
+        )
+        for row in rows:
+            row["sizing_score"] = sizing_scores.get(str(row.get("symbol")))
 
         return StrategyResult(
             as_of=as_of,
@@ -1239,6 +1285,7 @@ class StrategyEngine:
             total=len(rows),
             elapsed_ms=elapsed,
             scores=scores,
+            sizing_scores=sizing_scores,
             entry_signal_hits=entry_signal_hits,
             exit_signal_hits=exit_signal_hits,
             warnings=context.input_warnings.get(strategy_id, []),
@@ -1654,14 +1701,25 @@ class StrategyEngine:
             str(row["symbol"]): row
             for row in target_frame.iter_rows(named=True)
         }
+        score_valid = np.ones(len(market.symbols), dtype=bool)
+        if scoring:
+            from app.backtest.matrix import matrix_feature
+
+            for name, weight in scoring.items():
+                if weight:
+                    score_valid &= np.isfinite(matrix_feature(market, str(name))[target_time])
         ranked: list[tuple[float, dict]] = []
         for asset_id in selected_assets:
             symbol = market.symbols[int(asset_id)]
             row = row_by_symbol.get(symbol)
             if row is None:
                 continue
-            score = float(signals.score[target_time, int(asset_id)])
-            ranked.append((score, {**row, "score": score}))
+            score = (
+                float(signals.score[target_time, int(asset_id)])
+                if score_valid[int(asset_id)]
+                else float("nan")
+            )
+            ranked.append((score, {**row, "score": score if np.isfinite(score) else None}))
         # build_matrix_score 已将 descending=False / SCORING_DIRECTION_LOW 统一折算为
         # 「分值越高越优」口径, 此处固定降序排列 (非有限值恒垫底), 避免对升序策略二次反转。
         ranked.sort(
@@ -1669,9 +1727,30 @@ class StrategyEngine:
             reverse=True,
         )
         limit = self._result_limit(strategy, overrides)
+        raw_scores = {
+            str(row["symbol"]): float(score)
+            for score, row in ranked
+            if np.isfinite(score)
+        }
+        configured_score = any(float(weight) > 0 for weight in scoring.values())
+        sizing_scores_all = _sizing_scores_for_strategy(
+            strategy_id, strategy.meta, strategy.execution_backend, raw_scores,
+            configured_scoring=configured_score,
+        )
         selected_rows = ranked if limit is None else ranked[:limit]
         rows = _sanitize([row for _, row in selected_rows])
-        scores = {str(row["symbol"]): float(row.get("score") or 0.0) for row in rows}
+        scores = {
+            str(row["symbol"]): float(row["score"])
+            for row in rows
+            if row.get("score") is not None and math.isfinite(float(row["score"]))
+        }
+        sizing_scores = {
+            symbol: sizing_scores_all[symbol]
+            for symbol in scores
+            if symbol in sizing_scores_all
+        }
+        for row in rows:
+            row["sizing_score"] = sizing_scores.get(str(row.get("symbol")))
         return StrategyResult(
             as_of=as_of,
             strategy_id=strategy_id,
@@ -1679,6 +1758,7 @@ class StrategyEngine:
             total=len(rows),
             elapsed_ms=(time.perf_counter() - started_at) * 1000,
             scores=scores,
+            sizing_scores=sizing_scores,
             entry_signal_hits=entry_signal_hits,
             exit_signal_hits=exit_signal_hits,
         )
@@ -1970,15 +2050,21 @@ class StrategyEngine:
         weights: dict,
         directions: Mapping[str, str] | None = None,
     ) -> pl.DataFrame:
-        """通用评分: min-max 归一化 → 加权求和 → 0~100 分"""
+        """以因子截面百分位排名加权评分，结果为 0–100。"""
         if not weights:
             return df
 
-        executable = [
-            (str(col), value, weight)
-            for col, weight in weights.items()
-            if weight and (value := scoring_value_expr(df.columns, str(col))) is not None
-        ]
+        executable = []
+        for col, raw_weight in weights.items():
+            try:
+                weight = float(raw_weight)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"评分权重无效: {col}") from exc
+            if not math.isfinite(weight) or weight < 0:
+                raise ValueError(f"评分权重必须为非负有限数值: {col}")
+            value = scoring_value_expr(df.columns, str(col)) if weight else None
+            if value is not None:
+                executable.append((str(col), value, weight))
         total_weight = sum(weight for _, _, weight in executable)
         if total_weight <= 0:
             return df
@@ -1986,13 +2072,11 @@ class StrategyEngine:
         score_parts: list[pl.Expr] = []
         for name, value, weight in executable:
             w = weight / total_weight
-            col_min = value.min()
-            col_range = value.max() - col_min
-            normalized = pl.when(col_range > 0).then(
-                (value - col_min) / col_range
-            ).otherwise(pl.lit(0.5))
-            if (directions or {}).get(name) == SCORING_DIRECTION_LOW:
-                normalized = 1.0 - normalized
+            normalized = scoring_percentile_expr(
+                value,
+                direction=(directions or {}).get(name, "high"),
+                partition_by=("date",) if "date" in df.columns else (),
+            )
             score_parts.append(normalized * w)
 
         if not score_parts:

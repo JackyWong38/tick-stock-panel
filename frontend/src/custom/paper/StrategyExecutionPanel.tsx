@@ -6,7 +6,8 @@ import { QK } from '@/lib/queryKeys'
 import { StrategyOptions } from '@/components/StrategyOptions'
 import { useBacktestTask } from '@/lib/backtestTask'
 import { Modal } from '@/components/Modal'
-import { executionApi, executionKey, executionListKey, executionStatusLabel, sourceFromReport, type ExecutionBinding, type ExecutionPreview, type ExecutionSource } from './executionClient'
+import { executionApi, executionKey, executionListKey, executionStatusLabel, sourceFromReport, type ExecutionBinding, type ExecutionPreview, type ExecutionSource, type PositionSizingConfig, type PositionSizingMode } from './executionClient'
+import { defaultSizingConfig, PositionSizingFields, sizingModeLabel } from './PositionSizingFields'
 
 const input = 'mt-1 w-full rounded-btn border border-border bg-base px-3 py-2 text-xs outline-none focus:border-accent/50'
 const button = 'rounded-btn border border-border px-3 py-1.5 text-xs hover:bg-elevated disabled:opacity-40'
@@ -53,6 +54,11 @@ function parseSymbolPool(value: string) {
   return value.split(/[,，;；\s]+/).map(symbol => symbol.trim()).filter(Boolean)
 }
 
+function snapshotSizingMode(snapshot: ExecutionPreview['snapshot']): PositionSizingMode {
+  if (snapshot.sizing_mode) return snapshot.sizing_mode
+  return snapshot.position_sizing === 'score_weight' ? 'score_weight' : 'fixed'
+}
+
 function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
   const s = preview.snapshot
   const intraday = s.execution_mode === 'intraday'
@@ -60,6 +66,7 @@ function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
   const boards = leaderBoardCount(s)
   const leaderBoard = boards !== null
   const wj = wujiangId(s)
+  const sizingMode = snapshotSizingMode(s)
   const shownOverrides = leaderBoard || wj
     ? Object.fromEntries(Object.entries(s.overrides).filter(([key]) => !genericRiskFields.has(key)))
     : s.overrides
@@ -74,6 +81,7 @@ function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
       <div><dt className="text-muted">买卖时序</dt><dd>{timing}</dd></div>
       <div><dt className="text-muted">策略周期</dt><dd>{s.timeframe === '1m' ? '1 分钟' : '日线'}</dd></div>
       <div><dt className="text-muted">仓位</dt><dd>最多 {s.max_positions} 仓 · 敞口 {(s.max_exposure_pct * 100).toFixed(2)}%</dd></div>
+      <div><dt className="text-muted">买入仓位模式</dt><dd>{sizingModeLabel(sizingMode)}</dd></div>
       {leaderBoard && <>
         <div><dt className="text-muted">打板档位</dt><dd>{boards === 1 ? '一进二' : '二进三'}</dd></div>
         <div className="col-span-2"><dt className="text-muted">打板仓位约束</dt><dd>单笔最多权益的 {boards === 1 ? '2%' : '1%'} · 账户敞口最多 5% · 每日新开最多 2 只、同题材最多 1 只</dd></div>
@@ -106,6 +114,8 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
   const [kind, setKind] = useState<'strategy' | 'candidate' | 'report'>('candidate')
   const [executionMode, setExecutionMode] = useState<'close' | 'intraday'>('close')
   const [entryPctEquity, setEntryPctEquity] = useState(50)
+  const [sizingMode, setSizingMode] = useState<PositionSizingMode | 'inherit'>('inherit')
+  const [sizingConfig, setSizingConfig] = useState<PositionSizingConfig>(() => defaultSizingConfig())
   const [maxPositions, setMaxPositions] = useState(5)
   const [cooldownDays, setCooldownDays] = useState(5)
   const [symbolsText, setSymbolsText] = useState('')
@@ -133,17 +143,19 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
       : symbolPool.some(symbol => !stockSymbolPattern.test(symbol)) ? '请输入六位 A 股代码并带 .SH、.SZ 或 .BJ 后缀。'
         : new Set(symbolPool).size !== symbolPool.length ? '股票池中有重复代码。' : ''
     : ''
+  const sizingOptions = sizingMode === 'inherit' ? {} : { sizing_mode: sizingMode, sizing_config: sizingConfig }
   const source = executionMode === 'intraday'
-    ? id && validIntradayInput && !symbolPoolError ? { strategy_id: id, execution_mode: executionMode, entry_pct_equity: entryPctEquity, max_positions: maxPositions, cooldown_days: cooldownDays, ...(minuteStrategy && symbolPool.length ? { symbols: symbolPool } : {}) } : null
-    : kind === 'report' ? report : id ? kind === 'strategy' ? { strategy_id: id } : { candidate_id: id } : null
+    ? id && validIntradayInput && !symbolPoolError ? { strategy_id: id, execution_mode: executionMode, entry_pct_equity: entryPctEquity, max_positions: maxPositions, cooldown_days: cooldownDays, ...sizingOptions, ...(minuteStrategy && symbolPool.length ? { symbols: symbolPool } : {}) } : null
+    : kind === 'report' ? report ? { ...report, ...sizingOptions } : null : id ? { ...(kind === 'strategy' ? { strategy_id: id } : { candidate_id: id }), ...sizingOptions } : null
   return <Modal onClose={() => { if (!busy) onClose() }} closeOnBackdrop={!busy} ariaLabel="绑定策略参数快照" panelClassName="flex max-h-[88vh] w-[94vw] max-w-2xl flex-col overflow-hidden rounded-card border border-border bg-surface shadow-xl">
     <div className="min-h-0 space-y-4 overflow-y-auto p-5">
       <div className="flex items-center justify-between gap-3"><h3 className="text-sm font-semibold">{binding ? '重新绑定策略快照' : '绑定策略参数快照'}</h3><button className={button} onClick={onClose} disabled={busy} aria-label="关闭"><X className="h-4 w-4" /></button></div>
-      <p className="text-[11px] leading-relaxed text-muted">使用独立、无持仓和待成交委托的账户。买卖点从策略逐股执行结果读取；参数冻结后，策略库调参不会改变本账户。</p>
+      <p className="text-[11px] leading-relaxed text-muted">买卖点从策略逐股执行结果读取；绑定后冻结策略参数，仓位设置可以单独调整并只影响之后的新买入。</p>
       <label className="block text-xs text-muted">执行模式<select aria-label="执行模式" className={input} value={executionMode} disabled={busy} onChange={e => {
         const mode = e.target.value as typeof executionMode
         setExecutionMode(mode)
         setKind(mode === 'intraday' ? 'strategy' : 'candidate')
+        setSizingMode(mode === 'intraday' ? 'fixed' : 'inherit')
         setId('')
         setReport(null)
         reset()
@@ -154,7 +166,8 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
         <label className="text-xs text-muted">买入冷却 (自然日)<input aria-label="买入冷却" className={input} type="number" min="0" step="1" value={cooldownDays} disabled={busy} onChange={e => setCooldownDays(Number(e.target.value))} /></label>
         <p className="text-[11px] leading-relaxed text-muted sm:col-span-3">日线策略按当日新鲜行情评估；分钟策略只读当日新鲜分钟K和报价，数据缺失或过期时等待，不回放历史信号。委托按新鲜行情提交市价模拟单。买入冷却按自然日计算；持仓止盈止损仍按快照风控执行。</p>
       </div>}
-      <label className="block text-xs text-muted">参数来源<select aria-label="参数来源" className={input} value={kind} disabled={busy || executionMode === 'intraday'} onChange={e => { setKind(e.target.value as typeof kind); setId(''); reset() }}>
+      <PositionSizingFields value={sizingMode} config={sizingConfig} allowInherit={executionMode === 'close' && kind !== 'strategy'} onChange={(mode, config) => { setSizingMode(mode); setSizingConfig(config); reset() }} disabled={busy} />
+      <label className="block text-xs text-muted">参数来源<select aria-label="参数来源" className={input} value={kind} disabled={busy || executionMode === 'intraday'} onChange={e => { const nextKind = e.target.value as typeof kind; setKind(nextKind); setSizingMode(nextKind === 'strategy' ? 'fixed' : 'inherit'); setId(''); reset() }}>
         <option value="candidate">已保存的回测候选</option><option value="strategy">当前策略配置</option><option value="report">回测结果 / 配置 JSON</option>
       </select></label>
       {kind === 'candidate' && <label className="block text-xs text-muted">回测候选<select aria-label="回测候选" className={input} value={id} disabled={busy || candidates.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">{candidates.isPending ? '加载中…' : '请选择回测候选'}</option>{candidates.data?.items.filter(c => c.kind === 'strategy').map(c => <option value={c.id} key={c.id}>{c.name}</option>)}</select>{!candidates.isPending && !candidates.isError && !candidates.data?.items.some(c => c.kind === 'strategy') && <span className="mt-1 block">暂无候选，可在回测完成后保存候选，或选择其他来源。</span>}{candidates.isError && <span role="alert" className="text-danger">{candidates.error.message}</span>}</label>}
@@ -172,7 +185,7 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
       }} /></label>{task?.result && !task.result.error && <button className={button} disabled={busy} onClick={() => { reset(); setReport(sourceFromReport(task.result)) }}>使用最近完成的回测结果</button>}{report && <div className="text-accent">已读取 {String(report.config?.strategy_id)}</div>}</div>}
       <button className={`${button} flex items-center gap-1 text-accent`} disabled={!source || busy} onClick={() => { if (source) { setPreview(null); previewM.mutate(source) } }}><FileInput className="h-3.5 w-3.5" />{previewM.isPending ? '核对中…' : '预览并核对参数'}</button>
       {preview && <SnapshotDetails preview={preview.value} />}
-      {preview && <><label className="flex items-start gap-2 text-[11px] leading-relaxed text-muted"><input type="checkbox" className="mt-0.5" checked={disableLegacy} disabled={busy} onChange={e => setDisableLegacy(e.target.checked)} />绑定时停用本账户的旧事件跟单规则，避免两套来源重复下单。</label><p className="text-[11px] text-muted">{leaderBoardCount(preview.value.snapshot) ? '打板退出保护复用策略专属判定；本绑定不启用通用模拟盘止盈止损。' : '日线收盘确认、买卖次日开盘；保护性风控使用新鲜实时快照。仅支持当前可准确解释的配置，不支持项会在预览时说明。'}</p></>}
+      {preview && <><label className="flex items-start gap-2 text-[11px] leading-relaxed text-muted"><input type="checkbox" className="mt-0.5" checked={disableLegacy} disabled={busy} onChange={e => setDisableLegacy(e.target.checked)} />绑定时停用本账户的旧事件跟单规则，避免两套来源重复下单。</label><p className="text-[11px] text-muted">{leaderBoardCount(preview.value.snapshot) ? '打板退出保护复用策略专属判定；本绑定不启用通用模拟盘止盈止损。' : '实际仓位始终受策略上限、账户敞口、可用资金和持仓数约束。'}</p></>}
     </div>
     {(preview || error) && <div className="shrink-0 space-y-2 border-t border-border bg-surface px-5 py-3">
       {error && <div role="alert" className="rounded-btn bg-danger/10 p-2 text-xs text-danger">{error}</div>}
@@ -190,6 +203,15 @@ export function StrategyExecutionPanel({ account }: { account: string }) {
     qc.setQueryData(executionKey(account), data)
     void qc.invalidateQueries({ queryKey: executionListKey })
   } })
+  const [sizingOpen, setSizingOpen] = useState(false)
+  const sizing = useMutation({
+    mutationFn: ({ mode, config, revision }: { mode: PositionSizingMode; config: PositionSizingConfig; revision: string }) => executionApi.sizing(account, mode, config, revision),
+    onSuccess: async data => {
+      qc.setQueryData(executionKey(account), data)
+      await qc.invalidateQueries({ queryKey: executionListKey })
+      setSizingOpen(false)
+    },
+  })
   const lastOrder = binding?.events.find(e => e.order_id)?.order_id
   const executionStamp = `${binding?.last_bar ?? ''}|${lastOrder ?? ''}`
   const observedOrder = useRef<string | undefined>()
@@ -209,6 +231,11 @@ export function StrategyExecutionPanel({ account }: { account: string }) {
     {binding && <>
       <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="truncate text-xs font-medium">{binding.snapshot.name} · {executionStatusLabel(binding)}</div><p className="mt-1 text-[11px] leading-relaxed text-muted">{binding.message}</p>{!leaderBoardCount(binding.snapshot) && binding.risk_message && <p className="mt-1 text-[11px] text-muted">{binding.risk_message}</p>}</div><button className={`${button} flex shrink-0 items-center gap-1`} disabled={toggle.isPending} onClick={() => toggle.mutate()}>{binding.enabled ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}{binding.enabled ? '暂停' : '恢复'}</button></div>
       <div className="text-[10px] text-muted">最近处理信号日：{binding.last_bar || '尚未处理'} · 快照 {binding.revision.slice(0, 10)}</div>
+      <details open={sizingOpen} onToggle={event => setSizingOpen((event.currentTarget as HTMLDetailsElement).open)}>
+        <summary className="cursor-pointer text-xs text-accent">调整买入仓位</summary>
+        <ExistingSizingEditor binding={binding} busy={sizing.isPending} onSave={value => sizing.mutate({ ...value, revision: binding.revision })} />
+        {sizing.isError && <p role="alert" className="mt-2 text-xs text-danger">{sizing.error.message}</p>}
+      </details>
       <details><summary className="cursor-pointer text-xs text-accent">参数与差异</summary><div className="mt-2"><SnapshotDetails preview={binding} /></div></details>
       <p className="text-[10px] leading-relaxed text-muted">请勿在本账户手动下单或启用旧规则；检测到其他来源委托会暂停跟单。暂停不撤销已有委托，请在订单列表处理。</p>
       <details><summary className="cursor-pointer text-xs text-muted">最近执行记录 ({binding.events.length})</summary><div className="mt-2 max-h-44 space-y-2 overflow-y-auto text-[10px] text-muted">{!binding.events.length && <div>暂无委托决策</div>}{binding.events.map((e, i) => <div key={`${e.at}-${i}`} className="break-words">{e.at.slice(5, 19).replace('T', ' ')} · {e.symbol} · {e.side === 'buy' ? '买入' : '卖出'} · {reasonLabels[e.reason] || e.reason} · {e.message}</div>)}</div></details>
@@ -216,4 +243,21 @@ export function StrategyExecutionPanel({ account }: { account: string }) {
     {toggle.isError && <p role="alert" className="text-xs text-danger">{toggle.error.message}</p>}
     {open && <BindingDialog key={account} account={account} binding={binding ?? null} onClose={() => setOpen(false)} />}
   </section>
+}
+
+function ExistingSizingEditor({ binding, busy, onSave }: {
+  binding: ExecutionBinding
+  busy: boolean
+  onSave: (value: { mode: PositionSizingMode; config: PositionSizingConfig }) => void
+}) {
+  const [mode, setMode] = useState<PositionSizingMode>(() => snapshotSizingMode(binding.snapshot))
+  const [config, setConfig] = useState<PositionSizingConfig>(() => binding.snapshot.sizing_config ?? defaultSizingConfig())
+  const [dirty, setDirty] = useState(false)
+  return <div className="mt-3 space-y-3">
+    <PositionSizingFields value={mode} config={config} disabled={busy} compact onChange={(nextMode, nextConfig) => { if (nextMode !== 'inherit') setMode(nextMode); setConfig(nextConfig); setDirty(true) }} />
+    <button type="button" className={`${button} text-accent`} disabled={busy || !dirty} onClick={() => onSave({ mode, config })}>
+      {busy ? '保存中…' : '保存仓位设置'}
+    </button>
+    <p className="text-[10px] leading-relaxed text-muted">调整只应用于后续买入，不改变现有持仓、委托和出场规则。旧绑定按原固定比例处理。</p>
+  </div>
 }

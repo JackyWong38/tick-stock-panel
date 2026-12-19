@@ -8,7 +8,7 @@ import pytest
 
 from app.backtest.matrix import MatrixComputeCache, build_market_data_matrix, matrix_feature
 from app.backtest.strategy import StrategyBacktestService
-from app.strategy.engine import StrategyEngine
+from app.strategy.engine import StrategyEngine, _sizing_scores_for_strategy
 from app.strategy.scoring import (
     effective_scoring,
     materialize_scoring_columns,
@@ -87,6 +87,102 @@ def test_scoring_can_prefer_lower_factor_values():
     )
 
     assert scored["score"].to_list() == pytest.approx([100.0, 0.0])
+
+
+def test_scoring_uses_average_percentile_ranks_and_keeps_missing_values_unscored():
+    frame = pl.DataFrame({
+        "symbol": list("ABCDEFGH"),
+        "date": [date(2024, 1, 2)] * 6 + [date(2024, 1, 3)] * 2,
+        "vol_ratio_5d": [1.0, 2.0, 2.0, 100.0, None, float("nan"), 3.0, None],
+    })
+
+    high = StrategyEngine._apply_scoring(frame, {"vol_ratio_5d": 1.0})
+    low = StrategyEngine._apply_scoring(
+        frame, {"vol_ratio_5d": 1.0}, {"vol_ratio_5d": "low"}
+    )
+
+    assert high["score"].to_list() == [0.0, 50.0, 50.0, 100.0, None, None, 50.0, None]
+    assert low["score"].to_list() == [100.0, 50.0, 50.0, 0.0, None, None, 50.0, None]
+
+
+def test_invalid_scoring_weights_fail_closed():
+    with pytest.raises(ValueError, match="非负有限数值"):
+        StrategyEngine._apply_scoring(_candidates(), {"vol_ratio_5d": float("nan")})
+
+    with pytest.raises(ValueError, match="非负有限数值"):
+        StrategyEngine._apply_scoring(_candidates(), {"vol_ratio_5d": -1.0})
+
+
+def test_sizing_scores_preserve_native_units_and_leave_unscored_matrix_strategies_empty():
+    raw = {"A": 2.0, "B": -1.0, "C": 2.0}
+
+    assert _sizing_scores_for_strategy(
+        "book_sentiment_wj01_strongest_core", {}, "matrix_native", raw,
+        configured_scoring=False,
+    ) == {"A": 2.0, "C": 2.0}
+    assert _sizing_scores_for_strategy(
+        "future_matrix", {"sizing_score_kind": "absolute"}, "matrix_native",
+        {"A": 100.00001, "B": 101.0, "C": float("nan")}, configured_scoring=False,
+    ) == {"A": 100.0}
+    assert _sizing_scores_for_strategy(
+        "leader_board_1_to_2", {}, "minute_filter", raw,
+        configured_scoring=False,
+    ) == {"A": 2.0, "C": 2.0}
+    assert _sizing_scores_for_strategy(
+        "mined_factor_example", {}, "matrix_native", raw,
+        configured_scoring=False,
+    ) == {"A": 2.0, "C": 2.0}
+    assert _sizing_scores_for_strategy(
+        "book_sentiment_e02_close_confirmation", {}, "matrix_native", raw,
+        configured_scoring=False,
+    ) == {"A": 75.0, "B": 0.0, "C": 75.0}
+    assert _sizing_scores_for_strategy(
+        "claude_neighbor_breakout_entry", {}, "matrix_native", raw,
+        configured_scoring=False,
+    ) == {"A": 75.0, "B": 0.0, "C": 75.0}
+    assert _sizing_scores_for_strategy(
+        "claude_neighbor_wash_air_pocket", {}, "matrix_native", raw,
+        configured_scoring=False,
+    ) == {}
+    assert _sizing_scores_for_strategy(
+        "book_wyckoff_w01", {}, "matrix_native", raw,
+        configured_scoring=False,
+    ) == {}
+    assert _sizing_scores_for_strategy(
+        "book_tactics_c1_keypoint_daily", {}, "matrix_native", raw,
+        configured_scoring=False,
+    ) == {}
+    assert _sizing_scores_for_strategy(
+        "future_matrix", {"sizing_score_kind": "relative"}, "matrix_native", raw,
+        configured_scoring=False,
+    ) == {"A": 75.0, "B": 0.0, "C": 75.0}
+    assert _sizing_scores_for_strategy(
+        "future_matrix", {"sizing_score_kind": "none"}, "matrix_native", raw,
+        configured_scoring=True,
+    ) == {}
+    assert _sizing_scores_for_strategy(
+        "book_sentiment_e02_close_confirmation", {}, "matrix_native", {"A": 0.0, "B": 0.0},
+        configured_scoring=False,
+    ) == {"A": 50.0, "B": 50.0}
+
+
+def test_backtest_scoring_matches_live_percentile_scores_and_missing_values():
+    frame = pl.DataFrame({
+        "symbol": list("ABCDEFGH"),
+        "date": [date(2024, 1, 2)] * 6 + [date(2024, 1, 3)] * 2,
+        "close": [10.0] * 8,
+        "vol_ratio_5d": [1.0, 2.0, 2.0, 100.0, None, float("nan"), 3.0, None],
+    })
+    strategy = SimpleNamespace(meta={
+        "scoring": {"vol_ratio_5d": 1.0},
+        "order_by": "score",
+        "descending": True,
+    })
+
+    live = StrategyEngine._apply_scoring(frame, strategy.meta["scoring"])
+    backtest = StrategyBacktestService._apply_score(frame, strategy, None)
+
+    assert backtest["score"].to_list() == live["score"].to_list()
 
 
 def test_backtest_scoring_uses_saved_direction_and_replacement():

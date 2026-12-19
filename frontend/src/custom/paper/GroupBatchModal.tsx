@@ -3,6 +3,8 @@ import { X } from 'lucide-react'
 import { Modal } from '@/components/Modal'
 import { useStrategyPool } from '@/lib/useStrategyPool'
 import { executionApi, type GroupBatchOptions, type GroupBatchPreview } from './executionClient'
+import { defaultSizingConfig, PositionSizingFields } from './PositionSizingFields'
+import type { PositionSizingConfig, PositionSizingMode } from './executionClient'
 
 const input = 'mt-1 w-full rounded-btn border border-border bg-base px-3 py-2 text-xs outline-none focus:border-accent/50 disabled:opacity-50'
 const button = 'rounded-btn border border-border px-3 py-1.5 text-xs hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-40'
@@ -32,6 +34,8 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
   const [executionMode, setExecutionMode] = useState<'intraday' | 'close'>('intraday')
   const [maxPositions, setMaxPositions] = useState('5')
   const [entryPctEquity, setEntryPctEquity] = useState('50')
+  const [sizingMode, setSizingMode] = useState<PositionSizingMode>('fixed')
+  const [sizingConfig, setSizingConfig] = useState<PositionSizingConfig>(() => defaultSizingConfig())
   const [cooldownDays, setCooldownDays] = useState('5')
   const [symbolsText, setSymbolsText] = useState('')
   const [reviewed, setReviewed] = useState<ReviewedBatch | null>(null)
@@ -80,6 +84,8 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
     stamp_tax_pct: Number(stampQian) / 1_000,
     slippage_bps: Number(slippageBps),
     execution_mode: executionMode,
+    sizing_mode: sizingMode,
+    sizing_config: sizingConfig,
     ...(executionMode === 'intraday' ? {
       max_positions: Number(maxPositions),
       entry_pct_equity: Number(entryPctEquity),
@@ -184,6 +190,9 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
         </label>
       </div>
 
+      <PositionSizingFields value={sizingMode} config={sizingConfig} disabled={busy}
+        onChange={(mode, config) => { if (mode !== 'inherit') setSizingMode(mode); setSizingConfig(config); setReviewed(null); setError('') }} />
+
       {groupName === '乌江望月' && <p className="rounded border border-accent/20 bg-accent/5 px-3 py-2 text-[11px] leading-relaxed text-secondary">
         WJ01–WJ04 使用日线收盘执行，WJ05 使用分钟盘中执行。分别按匹配的模式预览和创建，已存在的同策略账户会跳过。WJ 风险规则已接入模拟执行，评分阈值尚未回测。
       </p>}
@@ -220,7 +229,7 @@ export function GroupBatchModal({ onClose, onCreated, defaults }: GroupBatchModa
             <span className="text-accent">可创建 {readyCount}</span><span className="text-warning">不支持 {unsupportedCount}</span><span className="text-muted">已有账户 {existingCount}</span>
           </div>
         </div>
-        <p className="text-[11px] text-muted">确认后将创建标为「可创建」的账户，并启用模拟跟单。</p>
+        <p className="text-[11px] text-muted">仓位模式：{reviewed.options.sizing_mode === 'fixed' ? '固定比例' : reviewed.options.sizing_mode === 'score_tier' ? '评分分档' : reviewed.options.sizing_mode === 'score_weight' ? '评分加权' : '风险调整'}。确认后将创建标为「可创建」的账户，并启用模拟跟单。</p>
         <ul className="max-h-64 space-y-1 overflow-y-auto" aria-label="预览项目">
           {reviewed.result.rows.map(row => <li key={row.strategy_id} className="flex flex-wrap items-start gap-x-2 gap-y-0.5 rounded border border-border/70 px-2 py-1.5 text-[11px]">
             <span className="min-w-0 flex-1"><strong>{row.name}</strong><span className="ml-2 text-muted">{row.account_name}</span></span>

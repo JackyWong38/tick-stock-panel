@@ -2,6 +2,7 @@ from datetime import date, datetime, time
 from types import SimpleNamespace
 
 import polars as pl
+import pytest
 
 from app.custom.paper_execution import wj_daily_execution as daily
 from app.custom.paper_execution.service import ExecutionService
@@ -11,7 +12,8 @@ from app.strategy import paper, wj_ids
 SYMBOL = "600519.SH"
 
 
-def test_wj01_freezes_confirmed_candidates_and_exits_on_first_sellable_close(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sizing_mode", [None, "score_tier", "risk_adjusted"])
+def test_wj01_freezes_confirmed_candidates_and_exits_on_first_sellable_close(tmp_path, monkeypatch, sizing_mode):
     signal = date(2026, 12, 16)
     buy_day = date(2026, 12, 17)
     sell_day = date(2026, 12, 18)
@@ -49,6 +51,8 @@ def test_wj01_freezes_confirmed_candidates_and_exits_on_first_sellable_close(tmp
                      for key in ("commission_pct", "stamp_tax_pct", "slippage_bps")},
         },
     }
+    if sizing_mode:
+        state["snapshot"]["sizing_mode"] = sizing_mode
     daily.evaluate(service, state, now, {})
     plan = state["wj_execution"]["plans"][signal.isoformat()]
     assert plan["status"] == "awaiting_auction" and not paper.load_orders(tmp_path)
@@ -62,6 +66,10 @@ def test_wj01_freezes_confirmed_candidates_and_exits_on_first_sellable_close(tmp
     })
     daily.evaluate(service, state, now, {})
     assert len(paper.load_orders(tmp_path)) == 1
+    if sizing_mode:
+        buy = paper.load_orders(tmp_path)[0]
+        assert buy["qty"] * buy["ref_price"] <= 16_000
+        assert "评分 80.00" in buy["trade_reason"]["detail"]
     daily.evaluate(service, state, now, {})
     assert len(paper.load_orders(tmp_path)) == 1
     now = datetime.combine(buy_day, time(15, 10), CN_TZ)

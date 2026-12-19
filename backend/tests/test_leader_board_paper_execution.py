@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import polars as pl
 import pytest
 
+from app.custom.paper_execution import leader_execution
 from app.custom.paper_execution.service import ExecutionService
 from app.market_time import CN_TZ
 from app.strategy import leader_board, paper
@@ -99,6 +100,40 @@ def _fill_entry(data, service):
     service.tick(data.now)
     service.tick(data.now)
     assert paper.load_fills(service.data_dir)[0]["side"] == "buy"
+
+
+def test_score_weight_keeps_theme_limits_and_uses_same_theme_fallback(env):
+    data, service = env
+    _bind(service, "leader_board_1_to_2")
+    state = service._load("default")
+    state["snapshot"]["sizing_mode"] = "score_weight"
+    now = data.now
+    symbols = ("600001.SH", "600002.SH", "600003.SH")
+    rows = [
+        {"symbol": symbols[0], "member": "题材甲", "score": 90.0, "last_datetime": now,
+         "entry_limit_price": 1000.0, "entry_path": "首封"},
+        {"symbol": symbols[1], "member": "题材甲", "score": 80.0, "last_datetime": now,
+         "entry_limit_price": 10.0, "entry_path": "回封"},
+        {"symbol": symbols[2], "member": "题材乙", "score": 70.0, "last_datetime": now,
+         "entry_limit_price": 20.0, "entry_path": "首封"},
+    ]
+    result = SimpleNamespace(rows=rows, scores={row["symbol"]: row["score"] for row in rows})
+    quotes = {
+        symbols[0]: (1000.0, int(now.timestamp() * 1000), 1000.0, 900.0),
+        symbols[1]: (10.0, int(now.timestamp() * 1000), 10.0, 9.0),
+        symbols[2]: (20.0, int(now.timestamp() * 1000), 20.0, 18.0),
+    }
+    account = paper.get_account(service.data_dir, "default")
+    positions = paper.load_positions(service.data_dir, "default")
+    orders = paper.load_orders(service.data_dir, "default")
+
+    leader_execution._submit_entries(service, state, result, now, quotes, account, positions, orders)
+
+    submitted = [order for order in orders if order["side"] == "buy"]
+    assert [order["symbol"] for order in submitted] == [symbols[2], symbols[1]]
+    assert [order["execution_constraints"]["leader_limit_up"] for order in submitted] == [20.0, 10.0]
+    assert "评分加权" in submitted[0]["trade_reason"]["detail"]
+    assert "80.00" in submitted[1]["trade_reason"]["detail"]
 
 
 def test_batch_creation_binds_all_four_cards_to_independent_accounts(env):

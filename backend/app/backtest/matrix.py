@@ -28,6 +28,7 @@ import pyarrow.dataset as pads
 from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
 from tivelo_backtest.research.matrix import MarketMatrix as MarketMatrix
 from tivelo_backtest.research.matrix_features import matrix_feature as research_matrix_feature
+from tivelo_backtest.research.scoring import build_matrix_score as research_build_matrix_score
 
 from app.backtest.dynamic_daily import REPLAY_SCALE, current_replay
 from app.backtest.minute_trigger import build_minute_exit_reference
@@ -40,7 +41,6 @@ from app.price_limits import (
     parse_listing_date,
     write_numpy_price_limit_matrix,
 )
-from app.strategy.scoring import SCORING_DIRECTION_LOW
 
 try:
     from numba import njit, prange
@@ -61,7 +61,6 @@ _MATRIX_CACHE_VERSION = 1
 _DIRECT_MATRIX_LOADER_VERSION = 7
 _MATRIX_AXIS_INDEX_VERSION = 1
 _ARROW_BATCH_SIZE = 131_072
-_SCORE_ASSET_CHUNK_SIZE = 256
 _ROLLING_MATERIALIZED_WINDOW_BUDGET_BYTES = 32 * 1024 * 1024
 _MATRIX_DISK_CACHE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
@@ -3796,83 +3795,10 @@ def build_matrix_score(
     directions: Mapping[str, str] | None = None,
     resolve_feature=None,
 ) -> np.ndarray:
-    resolve_feature = resolve_feature or matrix_feature
-    weights = {name: float(weight) for name, weight in scoring.items() if float(weight) != 0.0}
-    total_weight = sum(weights.values())
-    if weights and total_weight > 0:
-        score = np.zeros(market.shape, dtype=np.float32)
-        all_finite = universe.copy()
-        row_count, asset_count = market.shape
-        chunk_size = min(_SCORE_ASSET_CHUNK_SIZE, asset_count)
-        finite_scratch = np.empty((row_count, chunk_size), dtype=bool)
-        work_mask = np.empty((row_count, chunk_size), dtype=bool)
-        value_scratch = np.empty((row_count, chunk_size), dtype=np.float32)
-        for name, weight in weights.items():
-            values = resolve_feature(market, name)
-            row_min = np.full(row_count, np.inf, dtype=np.float32)
-            row_max = np.full(row_count, -np.inf, dtype=np.float32)
-            for start in range(0, asset_count, chunk_size):
-                stop = min(start + chunk_size, asset_count)
-                width = stop - start
-                finite = finite_scratch[:, :width]
-                values_chunk = values[:, start:stop]
-                np.isfinite(values_chunk, out=finite)
-                all_finite[:, start:stop] &= finite
-                finite &= universe[:, start:stop]
-                np.minimum(
-                    row_min,
-                    np.min(values_chunk, axis=1, where=finite, initial=np.inf),
-                    out=row_min,
-                )
-                np.maximum(
-                    row_max,
-                    np.max(values_chunk, axis=1, where=finite, initial=-np.inf),
-                    out=row_max,
-                )
-            row_range = row_max - row_min
-            varying_rows = np.isfinite(row_range) & (row_range > 0)
-            normalized_weight = np.float32(weight / total_weight)
-            for start in range(0, asset_count, chunk_size):
-                stop = min(start + chunk_size, asset_count)
-                width = stop - start
-                finite = finite_scratch[:, :width]
-                mask = work_mask[:, :width]
-                scratch = value_scratch[:, :width]
-                values_chunk = values[:, start:stop]
-                np.isfinite(values_chunk, out=finite)
-                finite &= universe[:, start:stop]
-                scratch.fill(0.0)
-                np.logical_and(finite, varying_rows[:, None], out=mask)
-                np.subtract(values_chunk, row_min[:, None], out=scratch, where=mask)
-                np.divide(scratch, row_range[:, None], out=scratch, where=mask)
-                np.logical_and(finite, ~varying_rows[:, None], out=mask)
-                scratch[mask] = np.float32(0.5)
-                if (directions or {}).get(name) == SCORING_DIRECTION_LOW:
-                    scratch[finite] = np.float32(1.0) - scratch[finite]
-                scratch *= normalized_weight
-                score[:, start:stop] += scratch
-        score *= np.float32(100.0)
-        score[~universe | ~all_finite] = 0.0
-        return score
-
-    if order_by and order_by != "score":
-        values = resolve_feature(market, order_by)
-        result = np.zeros(market.shape, dtype=np.float32)
-        direction = np.float32(1.0 if descending else -1.0)
-        for start in range(0, market.shape[1], _SCORE_ASSET_CHUNK_SIZE):
-            stop = min(start + _SCORE_ASSET_CHUNK_SIZE, market.shape[1])
-            values_chunk = values[:, start:stop]
-            valid = universe[:, start:stop] & np.isfinite(values_chunk)
-            np.multiply(
-                values_chunk,
-                direction,
-                out=result[:, start:stop],
-                where=valid,
-            )
-        return result
-    result = np.zeros(market.shape, dtype=np.float32)
-    np.copyto(result, fallback, where=universe)
-    return result
+    return research_build_matrix_score(
+        market, universe, scoring, order_by, descending, fallback=fallback,
+        directions=directions, resolve_feature=resolve_feature or matrix_feature,
+    )
 
 
 _MATRIX_COMPUTED_FEATURES = frozenset({

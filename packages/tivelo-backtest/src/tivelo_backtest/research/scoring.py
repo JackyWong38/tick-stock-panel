@@ -422,60 +422,44 @@ def build_matrix_score(
     resolve_feature: Callable[[MarketDataMatrix, str], np.ndarray] = MarketDataMatrix.field,
 ) -> np.ndarray:
     """Score an explicit universe from materialized decision fields or a supplied lookup."""
-    weights = {name: float(weight) for name, weight in scoring.items() if float(weight) != 0.0}
+    weights: dict[str, float] = {}
+    for name, raw_weight in scoring.items():
+        try:
+            weight = float(raw_weight)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"评分权重无效: {name}") from exc
+        if not np.isfinite(weight) or weight < 0:
+            raise ValueError(f"评分权重必须为非负有限数值: {name}")
+        if weight:
+            weights[name] = weight
     total_weight = sum(weights.values())
     if weights and total_weight > 0:
         score = np.zeros(market.shape, dtype=np.float32)
         all_finite = universe.copy()
-        row_count, asset_count = market.shape
-        chunk_size = min(_SCORE_ASSET_CHUNK_SIZE, asset_count)
-        finite_scratch = np.empty((row_count, chunk_size), dtype=bool)
-        work_mask = np.empty((row_count, chunk_size), dtype=bool)
-        value_scratch = np.empty((row_count, chunk_size), dtype=np.float32)
+        row_count, _asset_count = market.shape
         for name, weight in weights.items():
             values = resolve_feature(market, name)
-            row_min = np.full(row_count, np.inf, dtype=np.float32)
-            row_max = np.full(row_count, -np.inf, dtype=np.float32)
-            for start in range(0, asset_count, chunk_size):
-                stop = min(start + chunk_size, asset_count)
-                width = stop - start
-                finite = finite_scratch[:, :width]
-                values_chunk = values[:, start:stop]
-                np.isfinite(values_chunk, out=finite)
-                all_finite[:, start:stop] &= finite
-                finite &= universe[:, start:stop]
-                np.minimum(
-                    row_min,
-                    np.min(values_chunk, axis=1, where=finite, initial=np.inf),
-                    out=row_min,
-                )
-                np.maximum(
-                    row_max,
-                    np.max(values_chunk, axis=1, where=finite, initial=-np.inf),
-                    out=row_max,
-                )
-            row_range = row_max - row_min
-            varying_rows = np.isfinite(row_range) & (row_range > 0)
             normalized_weight = np.float32(weight / total_weight)
-            for start in range(0, asset_count, chunk_size):
-                stop = min(start + chunk_size, asset_count)
-                width = stop - start
-                finite = finite_scratch[:, :width]
-                mask = work_mask[:, :width]
-                scratch = value_scratch[:, :width]
-                values_chunk = values[:, start:stop]
-                np.isfinite(values_chunk, out=finite)
-                finite &= universe[:, start:stop]
-                scratch.fill(0.0)
-                np.logical_and(finite, varying_rows[:, None], out=mask)
-                np.subtract(values_chunk, row_min[:, None], out=scratch, where=mask)
-                np.divide(scratch, row_range[:, None], out=scratch, where=mask)
-                np.logical_and(finite, ~varying_rows[:, None], out=mask)
-                scratch[mask] = np.float32(0.5)
+            for time_id in range(row_count):
+                valid = universe[time_id] & np.isfinite(values[time_id])
+                all_finite[time_id] &= np.isfinite(values[time_id])
+                indices = np.flatnonzero(valid)
+                count = len(indices)
+                if not count:
+                    continue
+                row_values = values[time_id, indices]
+                order = np.argsort(row_values, kind="stable")
+                sorted_values = row_values[order]
+                lower = np.searchsorted(sorted_values, row_values, side="left")
+                upper = np.searchsorted(sorted_values, row_values, side="right")
+                if count == 1:
+                    normalized = np.full(1, 0.5, dtype=np.float32)
+                else:
+                    average_rank = (lower + upper - 1) / 2.0
+                    normalized = (average_rank / (count - 1)).astype(np.float32)
                 if (directions or {}).get(name) == SCORING_DIRECTION_LOW:
-                    scratch[finite] = np.float32(1.0) - scratch[finite]
-                scratch *= normalized_weight
-                score[:, start:stop] += scratch
+                    normalized = np.float32(1.0) - normalized
+                score[time_id, indices] += normalized * normalized_weight
         score *= np.float32(100.0)
         score[~universe | ~all_finite] = 0.0
         return score

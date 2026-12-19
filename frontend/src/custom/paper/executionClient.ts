@@ -1,5 +1,13 @@
 /** 扩展专用端点和查询键；原模拟仓继续复用 lib/api 与 QK.paper*。 */
 import { ApiError } from '@/lib/api'
+export type PositionSizingMode = 'fixed' | 'score_tier' | 'score_weight' | 'risk_adjusted'
+export interface PositionSizingTier { min_score: number; multiplier: number }
+export interface PositionSizingConfig {
+  tiers?: PositionSizingTier[]
+  missing_score?: 'fixed' | 'skip'
+  risk_budget_pct?: number
+  max_position_pct?: number | null
+}
 export interface ExecutionSource {
   strategy_id?: string
   candidate_id?: string
@@ -9,6 +17,8 @@ export interface ExecutionSource {
   execution_mode?: 'close' | 'intraday'
   max_positions?: number
   entry_pct_equity?: number
+  sizing_mode?: PositionSizingMode
+  sizing_config?: PositionSizingConfig
   cooldown_days?: number
   symbols?: string[]
 }
@@ -23,6 +33,8 @@ export interface GroupBatchOptions {
   execution_mode?: 'intraday' | 'close'
   max_positions?: number
   entry_pct_equity?: number
+  sizing_mode?: PositionSizingMode
+  sizing_config?: PositionSizingConfig
   cooldown_days?: number
   symbols?: string[]
 }
@@ -51,6 +63,8 @@ export interface ExecutionSnapshot {
   max_positions: number
   max_exposure_pct: number
   position_sizing: string
+  sizing_mode?: PositionSizingMode
+  sizing_config?: PositionSizingConfig
   initial_capital: number
   fees: { commission_pct: number; stamp_tax_pct: number; slippage_bps: number }
   execution_mode?: 'close' | 'intraday'
@@ -119,6 +133,8 @@ export const executionApi = {
   bind: (account: string, source: ExecutionSource, revision: string, disableLegacy: boolean) =>
     request<{ binding: ExecutionBinding }>(account, 'binding', 'PUT', { source, revision, disable_legacy: disableLegacy }),
   enabled: (account: string, enabled: boolean) => request<{ binding: ExecutionBinding }>(account, 'enabled', 'POST', { enabled }),
+  sizing: (account: string, sizing_mode: PositionSizingMode, sizing_config: PositionSizingConfig, revision: string) =>
+    request<{ binding: ExecutionBinding }>(account, 'binding-sizing', 'PATCH', { sizing_mode, sizing_config, revision }),
   groupPreview: (body: GroupBatchOptions) => request<GroupBatchPreview>(null, 'group-preview', 'POST', body),
   groupCreate: (body: GroupBatchOptions, revision: string) =>
     request<{ created: Array<{ account: string; name: string; strategy_id: string }> }>(null, 'group-create', 'POST', { ...body, revision }),

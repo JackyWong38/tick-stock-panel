@@ -1,6 +1,8 @@
 """策略评分字段解析。"""
 from __future__ import annotations
 
+import math
+from bisect import bisect_left, bisect_right
 from collections.abc import Collection, Mapping
 from typing import Any
 
@@ -18,6 +20,7 @@ from app.factors.registry import virtual_dependencies as _registry_virtual_depen
 SCORING_DIRECTION_HIGH = "high"
 SCORING_DIRECTION_LOW = "low"
 SCORING_DIRECTIONS = frozenset({SCORING_DIRECTION_HIGH, SCORING_DIRECTION_LOW})
+SCORING_ALGORITHM_VERSION = 2
 
 # P1 起依赖声明与预热窗口的单一权威来源为 app/factors/registry.py;
 # 本常量为兼容别名, 键集合与历史版本逐项一致 (见 tests/test_factor_registry.py 快照测试)。
@@ -240,6 +243,60 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
     if name == "kdj_kd_diff":
         return pl.col("kdj_k") - pl.col("kdj_d")
     return None
+
+
+def scoring_percentile_expr(
+    value: pl.Expr,
+    *,
+    direction: str = SCORING_DIRECTION_HIGH,
+    partition_by: Collection[str] = (),
+) -> pl.Expr:
+    """Normalize a factor by its valid cross-sectional percentile.
+
+    Average ranks keep ties together, while percentile ranks are unaffected by
+    the magnitude of an outlier. Null and non-finite observations remain
+    unscored so a missing factor cannot silently become a zero score.
+    """
+    numeric = value.cast(pl.Float64, strict=False)
+    finite = pl.when(numeric.is_finite().fill_null(False)).then(numeric).otherwise(None)
+    groups = list(partition_by)
+    rank = finite.rank(method="average")
+    count = finite.count()
+    if groups:
+        rank = rank.over(groups)
+        count = count.over(groups)
+    normalized = (
+        pl.when(count > 1)
+        .then((rank - 1.0) / (count - 1.0))
+        .otherwise(pl.lit(0.5))
+    )
+    if direction == SCORING_DIRECTION_LOW:
+        normalized = 1.0 - normalized
+    return pl.when(finite.is_not_null()).then(normalized).otherwise(None)
+
+
+def normalize_sizing_scores(scores: Mapping[str, Any]) -> dict[str, float]:
+    """Map explicit native scores onto 0–100 percentiles for sizing only."""
+    values: dict[str, float] = {}
+    for symbol, raw_value in scores.items():
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            values[str(symbol)] = value
+    if not values:
+        return {}
+    sorted_values = sorted(values.values())
+    count = len(sorted_values)
+    if count == 1:
+        return {next(iter(values)): 50.0}
+    return {
+        symbol: 100.0
+        * (bisect_left(sorted_values, value) + bisect_right(sorted_values, value) - 1)
+        / (2 * (count - 1))
+        for symbol, value in values.items()
+    }
 
 
 def _daily_change_expr() -> pl.Expr:

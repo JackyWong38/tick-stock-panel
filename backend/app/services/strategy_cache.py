@@ -23,6 +23,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from app.strategy.scoring import SCORING_ALGORITHM_VERSION
+
 
 def _json_default(obj: Any) -> Any:
     """处理 date/datetime 等 JSON 不认识的类型。"""
@@ -115,7 +117,10 @@ def _read_cache_unlocked(data_dir: Path) -> dict | None:
 
     hit = _memory_cache.get(key)
     if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
-        return hit[2]
+        if hit[2].get("scoring_version") == SCORING_ALGORITHM_VERSION:
+            return hit[2]
+        _memory_cache.pop(key, None)
+        return None
 
     try:
         text = path.read_text(encoding="utf-8")
@@ -124,6 +129,10 @@ def _read_cache_unlocked(data_dir: Path) -> dict | None:
         cached = json.loads(text)
     except Exception as e:  # noqa: BLE001
         logger.warning("读取策略缓存失败: %s", e)
+        return None
+
+    if not isinstance(cached, dict) or cached.get("scoring_version") != SCORING_ALGORITHM_VERSION:
+        _memory_cache.pop(key, None)
         return None
 
     _memory_cache[key] = (st.st_mtime_ns, st.st_size, cached)
@@ -210,6 +219,7 @@ def _write_cache_locked(
     enriched_mtime = _get_enriched_mtime(data_dir, as_of)
 
     payload = {
+        "scoring_version": SCORING_ALGORITHM_VERSION,
         "as_of": as_of,
         "results": merged_results,
         "today_ever_matched": today_ever_matched,

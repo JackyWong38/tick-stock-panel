@@ -70,11 +70,11 @@ from app.indicators.pipeline import (
 from app.services.engine_jobs.daily_snapshot import DailySnapshotRef
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
 from app.strategy.scoring import (
-    SCORING_DIRECTION_LOW,
     effective_scoring,
     effective_scoring_directions,
     materialize_scoring_columns,
     scoring_dependencies,
+    scoring_percentile_expr,
     scoring_value_expr,
     scoring_warmup_bars,
 )
@@ -3328,14 +3328,11 @@ class StrategyBacktestService:
                 for name, score_value, weight in executable:
                     w = weight / total_weight
                     value = _value_in_universe(score_value)
-                    col_min = value.min().over("date")
-                    col_max = value.max().over("date")
-                    col_range = col_max - col_min
-                    normalized = pl.when(col_range > 0).then(
-                        (score_value - col_min) / col_range
-                    ).otherwise(pl.lit(0.5))
-                    if directions.get(name) == SCORING_DIRECTION_LOW:
-                        normalized = 1.0 - normalized
+                    normalized = scoring_percentile_expr(
+                        value,
+                        direction=directions.get(name, "high"),
+                        partition_by=("date",),
+                    )
                     if has_universe:
                         normalized = pl.when(pl.col("_score_universe")).then(normalized).otherwise(0.0)
                     score_parts.append(normalized * w)
@@ -3343,7 +3340,7 @@ class StrategyBacktestService:
                     score_expr = score_parts[0]
                     for part in score_parts[1:]:
                         score_expr = score_expr + part
-                    return _finish(work.with_columns((score_expr * 100).fill_null(0).alias("score")))
+                    return _finish(work.with_columns((score_expr * 100).alias("score")))
 
         order_by = s.meta.get("order_by")
         if order_by and order_by != "score" and order_by in work.columns:

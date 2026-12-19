@@ -356,6 +356,7 @@ export function ScreenerTable({
       }
       case 'score': {
         const numCls = 'px-3 py-2 text-right num tabular-nums'
+        const showSizingScore = activeStrategy && 'sizing_score' in r && r.sizing_score !== r.score
         return (
           <td key={col.id} className={numCls}>
             {r.score != null ? (
@@ -365,6 +366,9 @@ export function ScreenerTable({
             ) : (
               <span className="text-muted">—</span>
             )}
+            {showSizingScore && <div className="text-[10px] text-muted" title="本策略仓位分配使用的0–100分评分">
+              仓位分 {r.sizing_score != null ? Number(r.sizing_score).toFixed(1) : '—'}
+            </div>}
           </td>
         )
       }

@@ -13,6 +13,7 @@ import json
 import os
 
 from app.services import strategy_cache
+from app.strategy.scoring import SCORING_ALGORITHM_VERSION
 
 
 def _result(*symbols: str) -> dict:
@@ -67,6 +68,7 @@ def test_external_rewrite_invalidates_mirror(tmp_path):
     # 文件系统时间戳分辨率导致的指纹碰撞
     path = tmp_path / "user_data" / "strategy_cache.json"
     external = {
+        "scoring_version": SCORING_ALGORITHM_VERSION,
         "as_of": "2026-10-19",
         "results": {"ext": _result("300750.SZ")},
         "today_ever_matched": {},
@@ -95,3 +97,20 @@ def test_file_deleted_externally_mirror_not_leaked(tmp_path):
     # 外部直接删文件 (非 clear_cache): stat 失败路径须清镜像并返回 None
     (tmp_path / "user_data" / "strategy_cache.json").unlink()
     assert strategy_cache.read_cache(tmp_path) is None
+
+
+def test_obsolete_score_cache_is_hidden_until_a_fresh_result_is_written(tmp_path):
+    strategy_cache.write_cache(tmp_path, "2026-10-19", {"old": _result("000001.SZ")})
+    path = tmp_path / "user_data" / "strategy_cache.json"
+    stale = json.loads(path.read_text(encoding="utf-8"))
+    stale["scoring_version"] = SCORING_ALGORITHM_VERSION - 1
+    path.write_text(json.dumps(stale), encoding="utf-8")
+    stale_text = path.read_text(encoding="utf-8")
+
+    assert strategy_cache.read_cache(tmp_path) is None
+    assert path.read_text(encoding="utf-8") == stale_text
+
+    strategy_cache.write_cache(tmp_path, "2026-10-19", {"fresh": _result("600000.SH")})
+    cached = strategy_cache.read_cache(tmp_path)
+    assert cached["scoring_version"] == SCORING_ALGORITHM_VERSION
+    assert set(cached["results"]) == {"fresh"}

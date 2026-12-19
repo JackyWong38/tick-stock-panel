@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { GroupBatchModal } from './GroupBatchModal'
 import { executionApi, type GroupBatchOptions, type GroupBatchPreview } from './executionClient'
 import { useStrategyPool } from '@/lib/useStrategyPool'
+import { defaultSizingConfig } from './PositionSizingFields'
 
 vi.mock('@/lib/useStrategyPool', () => ({ useStrategyPool: vi.fn() }))
 vi.mock('./executionClient', async importOriginal => ({ ...await importOriginal<typeof import('./executionClient')>(), executionApi: {
@@ -23,6 +24,7 @@ const preview: GroupBatchPreview = {
 const options: GroupBatchOptions = {
   group_id: 'group-a', initial_cash: 250000, commission_pct: 0.00025,
   stamp_tax_pct: 0.001, slippage_bps: 4, execution_mode: 'intraday',
+  sizing_mode: 'fixed', sizing_config: defaultSizingConfig(),
   max_positions: 5, entry_pct_equity: 50, cooldown_days: 5,
 }
 
@@ -70,15 +72,16 @@ it('previews every strategy status and creates only from the reviewed revision',
   await render()
   expect(document.body.textContent).toContain('分钟策略仅使用当日新鲜分钟K与报价')
   await select('策略分组', 'group-a')
+  await select('买入仓位模式', 'score_tier')
   expect(document.body.textContent).toContain('4 个组内策略记录')
   await click('预览批量创建')
-  expect(executionApi.groupPreview).toHaveBeenCalledWith(options)
+  expect(executionApi.groupPreview).toHaveBeenCalledWith({ ...options, sizing_mode: 'score_tier' })
   expect(document.body.textContent).toContain('可创建 1')
   expect(document.body.textContent).toContain('不支持 1')
   expect(document.body.textContent).toContain('已有账户 1')
   expect(document.body.textContent).toContain('该策略暂不支持盘中执行')
   await click('确认创建 1 个模拟账户')
-  expect(executionApi.groupCreate).toHaveBeenCalledWith(options, 'review-1')
+  expect(executionApi.groupCreate).toHaveBeenCalledWith({ ...options, sizing_mode: 'score_tier' }, 'review-1')
   expect(onCreated).toHaveBeenCalledWith(1)
 })
 
@@ -107,6 +110,7 @@ it('omits intraday-only settings for close mode and reports preview failures', a
   expect(executionApi.groupPreview).toHaveBeenLastCalledWith({
     group_id: 'group-a', initial_cash: 250000, name_prefix: undefined,
     commission_pct: 0.00025, stamp_tax_pct: 0.001, slippage_bps: 4, execution_mode: 'close',
+    sizing_mode: 'fixed', sizing_config: defaultSizingConfig(),
   })
 })
 
