@@ -806,9 +806,10 @@ def compute_limit_signals(
             pl.when(pl.col("float_shares") > 0)
             .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
         )
-        if keep_stored_turnover and "turnover_rate" in df.columns:
+        if "turnover_rate" in df.columns:
             stored = pl.col("turnover_rate")
-            turnover = pl.coalesce(pl.when(stored.is_finite() & (stored >= 0)).then(stored), turnover)
+            valid_stored = pl.when(stored.is_finite() & (stored >= 0)).then(stored)
+            turnover = pl.coalesce(valid_stored, turnover) if keep_stored_turnover else pl.coalesce(turnover, valid_stored)
         df = df.with_columns(turnover.alias("turnover_rate"))
     elif "turnover_rate" in want and "turnover_rate" not in df.columns:
         df = df.with_columns(pl.lit(None).cast(pl.Float64).alias("turnover_rate"))
@@ -2095,11 +2096,11 @@ def compute_enriched_today(
     if "prev_close" not in df.columns:
         prev_close = pl.col("close_right") if "close_right" in df.columns else pl.col("close")
         df = df.with_columns(prev_close.alias("prev_close"))
-    elif "_adj_factor" in df.columns:
-        # 保存 API 原始前收盘价 (用于涨跌停价计算)
+    else:
+        # 行情源的当日参考价在任何复权转换前保存，涨跌停判定使用原价。
         df = df.with_columns(pl.col("prev_close").alias("_prev_close_raw"))
-        # API 返回的 prev_close 是原始价, 乘复权因子对齐复权价 (用于 change_pct)
-        df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
+        if "_adj_factor" in df.columns:
+            df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
 
     # change_pct / change_amount / amplitude: 有则直接用, 无则计算
     if "change_pct" not in df.columns:
@@ -2284,6 +2285,12 @@ def compute_enriched_today(
     # ---- 涨跌停判定价 + 换手率 + 连板 (信号布尔列由定义注入) ----
     if instruments is not None and not instruments.is_empty():
         df = _compute_limit_signals_today(df, instruments)
+    else:
+        # Keep missing storage fields explicit when the instrument catalog is unavailable.
+        for field, dtype in (("turnover_rate", pl.Float64), ("consecutive_limit_ups", pl.UInt32),
+                             ("consecutive_limit_downs", pl.UInt32)):
+            if field not in df.columns:
+                df = df.with_columns(pl.lit(None, dtype=dtype).alias(field))
 
     # ---- 清理内部列 ----
     drop_cols = [
@@ -2365,27 +2372,21 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
 
     df = df.join(inst_subset, on="symbol", how="left", suffix="_inst")
 
-    # 换手率: API 有则直接用, 无则从 float_shares 计算
-    if "turnover_rate" not in df.columns:
-        if "float_shares" in df.columns and "volume" in df.columns:
-            df = df.with_columns(
-                pl.when(pl.col("float_shares") > 0)
-                  .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
-                  .otherwise(None)
-                  .alias("turnover_rate")
-            )
+    # 行情源百分数口径优先，逐股缺失时从有效流通股本补算。
+    turnover = pl.lit(None, dtype=pl.Float64)
+    if "float_shares" in df.columns and "volume" in df.columns:
+        turnover = pl.when(pl.col("float_shares") > 0).then(
+            pl.col("volume") * 10000.0 / pl.col("float_shares")
+        )
+    if "turnover_rate" in df.columns:
+        stored = pl.col("turnover_rate").cast(pl.Float64, strict=False)
+        turnover = pl.coalesce(pl.when(stored.is_finite() & (stored >= 0)).then(stored), turnover)
+    df = df.with_columns(turnover.alias("turnover_rate"))
 
     # 涨跌停 (用 raw_close / raw_high 和前一日原始收盘价)
-    # 优先用 API 原始前收盘价, 回退到 close_right, 最后回退到 raw_close
-    if "_prev_close_raw" in df.columns:
-        if "close_right" in df.columns:
-            prev_raw = pl.when(pl.col("_prev_close_raw").is_not_null()).then(pl.col("_prev_close_raw")).otherwise(pl.col("close_right"))
-        else:
-            prev_raw = pl.col("_prev_close_raw")
-    elif "close_right" in df.columns:
-        prev_raw = pl.col("close_right")
-    else:
-        prev_raw = pl.col("raw_close")
+    # 历史复权因子无法证明当日的除权参考价。缺少行情参考价时，仅采用当日权威限价。
+    reference = pl.col("_prev_close_raw") if "_prev_close_raw" in df.columns else pl.lit(None, dtype=pl.Float64)
+    prev_raw = pl.when(reference.is_finite() & (reference > 0)).then(reference)
     is_risk_warning = pl.col("_is_st") if "_is_st" in df.columns else pl.lit(False)
     trade_date = pl.col("date") if "date" in df.columns else pl.lit(cn_today())
     limit_pct = polars_price_limit_pct(
