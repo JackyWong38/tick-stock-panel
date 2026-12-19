@@ -65,7 +65,7 @@ from app.extensions.loader import (
     current_extension_context,
     start_backend_extensions,
 )
-from app.frontend_static import FrontendStaticFiles, frontend_file_response
+from app.frontend_static import FrontendStaticFiles, frontend_file_response, root_asset
 from app.jobs import daily_pipeline
 from app.services.daily_health import DailyIntegrityError
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError
@@ -692,7 +692,7 @@ async def auth_middleware(request: Request, call_next):
 
     # ── API Token 通道 (外部调用方; 与密码会话并行, 见 open-platform-plan §4) ──
     if authz.startswith("Bearer "):
-        from app.services import api_gateway
+        from app.services import api_gateway, api_tokens
         # 网络门禁先行: 默认仅本机/内网可调 Token 通道 (API_TOKEN_LOCAL_ONLY=0 放开);
         # 先于 evaluate 拦截 → 不消耗限流额度, 公网探测者也拿不到 Token 有效性信号
         gate = api_gateway.token_network_verdict(auth_api._client_ip(request))
@@ -700,8 +700,16 @@ async def auth_middleware(request: Request, call_next):
             return JSONResponse(
                 status_code=gate["status"], content={"detail": gate["detail"]},
             )
+        plaintext = authz[len("Bearer "):].strip()
+        direct_loopback = False
+        if plaintext.startswith(api_tokens.MCP_TOKEN_PREFIX):
+            direct_loopback = auth_api._is_local_setup(request) and not any(
+                name in {"forwarded", "via", "x-real-ip"} or name.startswith("x-forwarded-")
+                for name in request.headers
+            )
         verdict = api_gateway.evaluate(
-            settings.data_dir, request.method, path, authz[len("Bearer "):].strip(),
+            settings.data_dir, request.method, path, plaintext,
+            direct_loopback=direct_loopback,
         )
         if verdict["status"] is not None:
             return JSONResponse(
@@ -861,6 +869,7 @@ def _register_static_routes(target: FastAPI, static_dir: Path) -> None:
     """
     # 旧客户端可能缓存了 text/plain 的 JS/CSS。使用版本化资源地址，连带
     # 相对路径动态 import 的分块一起绕过旧缓存；保留 /assets 兼容旧链接。
+    static_dir = static_dir.resolve()
     asset_base = f"/_static/{__version__}/assets"
     if (static_dir / "assets").exists():
         assets = FrontendStaticFiles(directory=static_dir / "assets")
@@ -870,12 +879,12 @@ def _register_static_routes(target: FastAPI, static_dir: Path) -> None:
     @target.get("/{full_path:path}", include_in_schema=False)
     def spa_fallback(full_path: str):
         # 只直出 dist 根目录文件 (单段路径); index.html 仍走下方 no-store 分支。
-        if full_path and "/" not in full_path and full_path not in (".", ".."):
-            asset = static_dir / full_path
-            if full_path != "index.html" and asset.is_file():
+        if full_path != "index.html":
+            asset = root_asset(static_dir, full_path)
+            if asset is not None:
                 return frontend_file_response(asset)
-        index = static_dir / "index.html"
-        if index.exists():
+        index = root_asset(static_dir, "index.html")
+        if index is not None:
             markup = index.read_text(encoding="utf-8")
             for quote in ('"', "'"):
                 markup = markup.replace(f"{quote}/assets/", f"{quote}{asset_base}/")

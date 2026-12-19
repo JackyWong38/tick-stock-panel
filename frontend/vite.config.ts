@@ -59,6 +59,8 @@ export default defineConfig({
       // dev 时 /api 转发到与启动脚本相同的 FastAPI 地址
       '/api': {
         target: backendTarget,
+        // 标识开发代理，MCP 专用令牌应直接访问后端。
+        headers: { Via: '1.1 tsp-vite' },
         // SSE 端点需要禁用缓冲
         configure: (proxy) => {
           proxy.on('proxyReq', (_proxyReq, req) => {

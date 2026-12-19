@@ -189,8 +189,15 @@ def test_pending_replacement_preview_rejects_stale_install_state(isolated):
 
 @pytest.mark.parametrize("filename", ["../escape.py", "/escape.py", "a\\b.py", "a/../b.py", "CON.py", "client.PY", "x.dll", "a./b.py"])
 def test_archive_paths_and_payload_limits(isolated, filename):
+    # zipfile.writestr() normalizes backslashes on Windows. Preserve the invalid
+    # member name in both ZIP headers so the reader sees the same input on every OS.
+    if "\\" in filename:
+        posix_name = filename.replace("\\", "/")
+        data = bundle(extra={posix_name: "pass"}).replace(posix_name.encode(), filename.encode())
+    else:
+        data = bundle(extra={filename: "pass"})
     with pytest.raises(ValueError):
-        packages.inspect_archive(bundle(extra={filename: "pass"}))
+        packages.inspect_archive(data)
     assert not (isolated.parent / "escape.py").exists()
 
 
