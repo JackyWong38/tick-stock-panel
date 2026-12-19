@@ -47,6 +47,7 @@ import { SettingsModal } from '@/components/data/SettingsModal'
 import { ScheduleEditor } from '@/components/data/ScheduleEditor'
 import { ExtendHistoryPanel } from '@/components/data/ExtendHistoryPanel'
 import { RepairDailyPanel } from '@/components/data/RepairDailyPanel'
+import { IndexSyncFeedback } from '@/components/data/IndexSyncFeedback'
 import { DataIntegrityPanel } from '@/components/data/DataIntegrityPanel'
 import { EnrichedRebuildPanel } from '@/components/data/EnrichedRebuildPanel'
 import { FinancialSyncPanel } from '@/components/data/FinancialSyncPanel'
@@ -164,6 +165,7 @@ export function Data() {
   const [showInstScheduleEdit, setShowInstScheduleEdit] = useState(false)
   const [indexExtendValue, setIndexExtendValue] = useState(6)
   const [indexExtendUnit, setIndexExtendUnit] = useState<'month' | 'year'>('month')
+  const [indexRetryGaps, setIndexRetryGaps] = useState(false)
   const [schemaTable, setSchemaTable] = useState<string | null>(null)
   const [showEndpointTest, setShowEndpointTest] = useState(false)
   const [showCreateExt, setShowCreateExt] = useState(false)
@@ -183,7 +185,7 @@ export function Data() {
   })
 
   const syncIndexDaily = useMutation({
-    mutationFn: () => api.syncIndexDaily(indexSyncDays),
+    mutationFn: () => api.syncIndexDaily(indexSyncDays, indexRetryGaps && activeProvider !== 'tickflow'),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.dataStatus })
       qc.invalidateQueries({ queryKey: QK.indexQuotes })
@@ -1202,6 +1204,11 @@ export function Data() {
                     当前生效: <span className="font-mono text-secondary">{indexDailyBatchSize}</span>
                   </div>
                 </div>
+                {activeProvider !== 'tickflow' && <label className="flex items-center gap-2 text-xs text-secondary">
+                  <input type="checkbox" checked={indexRetryGaps} onChange={e => setIndexRetryGaps(e.target.checked)}
+                    disabled={!hasDailyBatchCap || !!activeJobId || syncIndexDaily.isPending} />
+                  补拉近一年内指数日K缺口
+                </label>}
                 <button
                   onClick={() => syncIndexDaily.mutate()}
                   disabled={!hasDailyBatchCap || !!activeJobId || syncIndexDaily.isPending}
@@ -1219,6 +1226,7 @@ export function Data() {
                 {!hasDailyBatchCap && (
                   <MissingCapChip capKey="kline.daily.batch" />
                 )}
+                <IndexSyncFeedback result={syncIndexDaily.data} error={syncIndexDaily.error} />
               </div>
             </div>
           </SettingsModal>

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import Annotated, Literal
 
 import polars as pl
@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.api.intraday import index_quotes as cached_index_quotes
 from app.indicators.pipeline import compute_enriched
-from app.market_time import cn_today
+from app.market_time import cn_now, cn_today
 from app.services import (
     index_sync,
     kline_sync,
@@ -190,14 +190,25 @@ def sync_index_instruments(request: Request):
 def sync_index_daily(
     request: Request,
     days: int = Query(365, ge=30, le=5000),
+    retry_gaps: bool = Query(False),
 ):
     """同步指数日K到独立 parquet。"""
     repo = request.app.state.repo
     capset = request.app.state.capabilities
-    if not capset.has(Cap.KLINE_DAILY_BATCH):
-        raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
-    end = datetime.now()
+    if not index_sync.daily_source_available(capset, "index"):
+        raise HTTPException(status_code=403, detail="请配置可用的指数日K数据源")
+    end = cn_now()
     start = end - timedelta(days=days)
-    count = index_sync.sync_index_instruments(repo)
-    rows = index_sync.sync_and_persist_index_daily(repo, capset, start_date=start, end_date=end)
-    return {"status": "ok", "index_count": count, "rows_written": rows}
+    count = index_sync.sync_index_instruments(repo, pull_index=True, pull_etf=False)
+    try:
+        coverage = {}
+        rows = index_sync.sync_and_persist_index_daily(
+            repo, capset, start_date=start, end_date=end,
+            coverage=coverage, retry_gaps=retry_gaps,
+        )
+    except kline_sync.ProviderRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    status = coverage.get("status") or ("ok" if rows else "empty")
+    if status == "full":
+        status = "ok"
+    return {"status": status, "index_count": count, "rows_written": rows, "coverage": coverage or None}

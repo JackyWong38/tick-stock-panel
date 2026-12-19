@@ -587,14 +587,23 @@ def run_now(
                     emit("sync_index", 88, f"指数日K批次 {cur}/{tot}",
                          stage_pct=int(100 * cur / tot) if tot else 100, skip_log=cur < tot)
 
+                index_coverage = {}
                 written_index_daily = index_sync.sync_and_persist_index_daily(
                     repo,
                     capset,
                     start_date=_dt.combine(index_start, _dt.min.time()),
                     end_date=_dt.combine(today, _dt.min.time()),
                     on_chunk_done=_index_chunk,
+                    coverage=index_coverage,
                 )
-                emit("sync_index", 88, f"指数日K完成,{written_index_daily} 行")
+                coverage_status = index_coverage.get("status")
+                detail = f"指数日K完成,{written_index_daily} 行"
+                if coverage_status == "partial":
+                    detail += f"；部分覆盖（{index_coverage.get('received', 0)}/{index_coverage.get('requested', 0)} 只，缺失交易日行数 {index_coverage.get('missing_symbol_days', 0)}）"
+                    logger.warning("%s", detail)
+                elif coverage_status in {"empty", "unknown"}:
+                    detail += "；覆盖待核实"
+                emit("sync_index", 88, detail)
                 _invalidate("index_instruments")
                 _invalidate("index_daily")
                 _invalidate("index_enriched")
@@ -1193,7 +1202,11 @@ def _local_minute_range_gaps(
     """
     from datetime import date as _date
 
-    from app.services.minute_gaps import COMPLETE_RATIO, _daily_active_symbols, _expected_bars_for
+    from app.services.minute_gaps import (
+        _daily_active_symbols,
+        _expected_bars_for,
+        incomplete_minute_groups,
+    )
 
     if not symbols:
         return None, 0, {}
@@ -1264,6 +1277,7 @@ def _local_minute_range_gaps(
             if active_symbols is None:
                 unverified[minute_table] = set(table_symbols)
                 continue
+            active_symbols &= set(table_symbols)
             if not active_symbols:
                 continue
 
@@ -1274,42 +1288,28 @@ def _local_minute_range_gaps(
             checked_symbol_days += len(active_symbols)
 
             minute_part = minute_dir / f"date={date_str}" / "part.parquet"
-            counts: dict[str, int] = {}
+            frame = pl.DataFrame(schema={
+                "symbol": pl.String, "datetime": pl.Datetime("us"),
+                "volume": pl.Float64, "amount": pl.Float64,
+            })
             if minute_part.exists():
                 try:
                     schema = pl.scan_parquet(minute_part, glob=False).collect_schema()
                     if not {"symbol", "datetime"}.issubset(schema.names()):
                         unverified[minute_table] = set(table_symbols)
                         continue
-                    frame = pl.read_parquet(minute_part, glob=False, columns=["symbol", "datetime"])
-                    clock = pl.col("datetime").dt.time()
-                    in_session = (
-                        clock.is_between(pl.time(9, 30), pl.time(11, 30))
-                        | clock.is_between(pl.time(13), pl.time(15))
-                    )
-                    frame = frame.filter(
-                        pl.col("symbol").is_in(active_symbols)
-                        & pl.col("datetime").is_not_null()
-                        & (pl.col("datetime").dt.date() == trade_date)
-                        & in_session
-                    )
-                    counts = dict(
-                        frame.group_by("symbol")
-                        .agg(pl.col("datetime").dt.truncate("1m").n_unique().alias("bars"))
-                        .select("symbol", "bars")
-                        .iter_rows()
-                    )
+                    columns = ["symbol", "datetime", *(column for column in ("volume", "amount") if column in schema.names())]
+                    frame = pl.read_parquet(minute_part, glob=False, columns=columns)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("sync_minute local coverage read failed %s: %s", minute_part, e)
                     unverified[minute_table] = set(table_symbols)
                     continue
-
-            bad_symbols = {
-                symbol for symbol in active_symbols
-                if counts.get(symbol, 0) < expected * COMPLETE_RATIO
-            }
+            bad, _inactive = incomplete_minute_groups(
+                frame, daily_dir, date_str, expected, active_symbols=active_symbols,
+            )
+            bad_symbols = set(bad["symbol"].to_list())
             if bad_symbols:
-                gaps[date_str] = bad_symbols
+                gaps.setdefault(date_str, set()).update(bad_symbols)
 
     return gaps, checked_symbol_days, unverified
 

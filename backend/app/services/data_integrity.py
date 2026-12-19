@@ -590,13 +590,29 @@ def launch_integrity_repair(
     if repo is None or capset is None:
         return None, False
     try:
+        from app.services import daily_health
         from app.tickflow.capabilities import Cap
 
-        if not capset.has(Cap.KLINE_DAILY_BATCH):
-            logger.info("integrity repair skipped: no KLINE_DAILY_BATCH capability")
-            return None, False
+        has_daily_batch = capset.has(Cap.KLINE_DAILY_BATCH)
     except Exception:  # noqa: BLE001
         return None, False
+    repair_assets = None
+    if not has_daily_batch:
+        from app.services import index_sync
+
+        try:
+            active_assets = {TABLE_FAMILY[table] for table in active_daily_tables()}
+            has_index_source = index_sync.daily_source_available(capset, "index")
+            has_index_issue = any(
+                entry["asset_type"] == "index" and entry["day"] == start_date.isoformat()
+                for entry in daily_health.snapshot(repo.store.data_dir)["entries"]
+            )
+        except Exception:  # noqa: BLE001
+            active_assets, has_index_source, has_index_issue = set(), False, False
+        if "index" not in active_assets or not has_index_source or not has_index_issue:
+            logger.info("integrity repair skipped: no usable daily source")
+            return None, False
+        repair_assets = ["index"]
 
     try:
         remaining = repair_backoff_remaining_s(repo.store.data_dir, start_date)
@@ -633,7 +649,7 @@ def launch_integrity_repair(
     def _run() -> dict:
         from app.services.integrity_check import run_check, run_repair
 
-        assets = [TABLE_FAMILY[t] for t in active_daily_tables()]
+        assets = repair_assets or [TABLE_FAMILY[t] for t in active_daily_tables()]
         with qs.paused() if qs else contextlib.nullcontext():
             report = run_check(repo.store.data_dir, asset_types=assets, on_progress=progress)
             if report["repairable_count"]:

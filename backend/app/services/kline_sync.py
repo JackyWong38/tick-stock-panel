@@ -1055,7 +1055,7 @@ def sync_minute_batch(
             batch_size=batch_size, rpm=rpm, count=count,
             segment_trading_days=segment_trading_days, raw_basis=raw_basis,
         ),
-        minute_client=get_client(), minute_call=_sdk_call_with_deadline,
+        minute_call=_sdk_call_with_deadline,
         minute_progress=on_chunk_done,
     )
     stream = provider.iter_minute(symbols, start_time, end_time, asset_type=asset_type)
@@ -1130,7 +1130,7 @@ def fetch_intraday_monitor_batch(
     start_time = now.replace(hour=9, minute=25, second=0, microsecond=0)
     source = support["source"]
     if source in {"custom_minute", "minute_batch"}:
-        limits = capset.limits(Cap.KLINE_MINUTE_BATCH) if capset and capset.has(Cap.KLINE_MINUTE_BATCH) else None
+        limits = resolve_limit(capset, Cap.KLINE_MINUTE_BATCH) if capset else None
         return sync_minute_batch(
             symbols, start_time=start_time, end_time=now,
             batch_size=limits.batch if limits else None,
@@ -1414,21 +1414,18 @@ def _fetch_minute_single(
     if not capset.has(Cap.KLINE_MINUTE_BY_SYMBOL):
         return pl.DataFrame()
 
-    tf = get_client()
+    # 单股也使用分钟批量端点，和同步任务共用数据源的请求预算与历史窗口。
+    from app.data_providers.tickflow_provider import TickFlowMinuteOptions, TickFlowProvider
+
+    limit = resolve_limit(capset, Cap.KLINE_MINUTE_BATCH)
+    provider = TickFlowProvider(
+        minute_options=TickFlowMinuteOptions(batch_size=1, rpm=limit.rpm, raw_basis=raw_basis),
+    )
     try:
-        raw = tf.klines.batch(
-            [symbol], period="1m",
-            start_time=_datetime_to_ms(start_time),
-            end_time=_datetime_to_ms(end_time),
-            count=10000,
-            adjust="none" if raw_basis else "forward",
-            as_dataframe=False, show_progress=False,
-        )
-    except Exception as e:
+        return provider.get_minute([symbol], start_time, end_time, asset_type=asset_type)
+    except ProviderRequestError as e:
         logger.warning("fetch_minute_single(%s, %s) failed: %s", symbol, trade_date, e)
         return pl.DataFrame()
-
-    return _normalize_minute(_compact_klines_to_df(raw, default_symbol=symbol))
 
 
 def fetch_adj_factor_single(
@@ -1672,20 +1669,34 @@ def sync_and_persist_minute(
 
     def _persist(seg_df: pl.DataFrame) -> None:
         nonlocal written, range_write_started
-        if date_range is not None:
+        should_validate = date_range is not None or (
+            repair_date is not None
+            and (asset_type == "etf" or {"open", "high", "low", "close"}.issubset(seg_df.columns))
+        )
+        if should_validate:
+            received = seg_df.height
             seg_df = _valid_reload_minutes(seg_df, symbols, start_time, end_time)
+            rejected = received - seg_df.height
+            if rejected:
+                logger.warning(
+                    "分钟源 %s 返回 %d 条无效或越界行情，已过滤",
+                    minute_provider,
+                    rejected,
+                )
             if seg_df.is_empty():
                 return
-            if not range_write_started:
-                check_write_context()
-                range_write_started = True
-                # 新建日期分区前迁移旧布局，保留旧分区中未重拉的记录。
-                _migrate_symbol_to_date_partition(repo, minute_table)
         elif repair_date is not None:
             seg_df = seg_df.filter(
                 pl.col("symbol").is_in(symbols)
                 & pl.col("datetime").is_between(start_time.replace(tzinfo=None), end_time.replace(tzinfo=None))
             )
+            if seg_df.is_empty():
+                return
+        if date_range is not None and not range_write_started:
+            check_write_context()
+            range_write_started = True
+            # 新建日期分区前迁移旧布局，保留旧分区中未重拉的记录。
+            _migrate_symbol_to_date_partition(repo, minute_table)
         # 单股自动补齐可能与另一个补齐请求同时写同一日期分区。Windows 不允许
         # 替换仍被另一写入占用的临时文件,因此读-改-写必须复用仓库写锁。
         with repo._write_lock:
@@ -1730,22 +1741,25 @@ def _valid_reload_minutes(
 ) -> pl.DataFrame:
     if frame.is_empty():
         return frame
-    required = set(CANONICAL_MINUTE_COLS) - {"amount"}
-    if required - set(frame.columns):
-        raise ProviderRequestError("分钟数据源缺少必要行情字段")
     timestamp = pl.col("datetime")
     time = timestamp.dt.time()
-    return frame.filter(
+    valid = [
         pl.col("symbol").is_in(symbols)
         & timestamp.is_between(start.replace(tzinfo=None), end.replace(tzinfo=None))
         & (timestamp == timestamp.dt.truncate("1m"))
         & (time.is_between(pl.time(9, 25), pl.time(11, 30)) | time.is_between(pl.time(13), pl.time(15)))
-        & pl.all_horizontal(pl.col(c).is_finite() & (pl.col(c) > 0) for c in ("open", "high", "low", "close"))
-        & (pl.col("high") >= pl.max_horizontal("open", "close", "low"))
-        & (pl.col("low") <= pl.min_horizontal("open", "close"))
-        & pl.col("volume").is_finite()
-        & (pl.col("volume") >= 0)
-    ).select(
+    ]
+    price_columns = {"open", "high", "low", "close"} & set(frame.columns)
+    valid.extend(pl.col(column).is_finite() & (pl.col(column) > 0) for column in price_columns)
+    if {"open", "high", "low", "close"} <= set(frame.columns):
+        valid.extend((
+            pl.col("high") >= pl.max_horizontal("open", "close", "low"),
+            pl.col("low") <= pl.min_horizontal("open", "close"),
+        ))
+    if "volume" in frame.columns:
+        valid.extend((pl.col("volume").is_finite(), pl.col("volume") >= 0))
+    frame = frame.filter(pl.all_horizontal(valid))
+    return frame.select(
         *(column for column in CANONICAL_MINUTE_COLS if column in frame.columns and column != "amount"),
         pl.when(pl.col("amount").is_finite() & (pl.col("amount") >= 0)).then(pl.col("amount")).alias("amount")
         if "amount" in frame.columns else pl.lit(None, dtype=pl.Float64).alias("amount"),

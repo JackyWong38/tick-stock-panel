@@ -196,7 +196,12 @@ def _partition_anchor_ratio(minute_df: pl.DataFrame, daily_close: dict[str, floa
         .group_by("symbol")
         .agg(pl.col("close").last().alias("_last"))
     )
-    anchors = (
+    return _anchor_ratios(last_close, daily_close)
+
+
+def _anchor_ratios(last_close: pl.DataFrame, daily_close: dict[str, float]) -> pl.DataFrame:
+    """Match raw daily closes only to minute prices with a reliable session close."""
+    return (
         pl.DataFrame({"symbol": list(daily_close.keys()), "_raw": list(daily_close.values())})
         .join(last_close, on="symbol", how="inner")
         .with_columns((pl.col("_last") / pl.col("_raw")).alias("_k"))
@@ -207,7 +212,30 @@ def _partition_anchor_ratio(minute_df: pl.DataFrame, daily_close: dict[str, floa
         )
         .select("symbol", "_k")
     )
-    return anchors
+
+
+def _partition_closing_anchors(
+    minute_df: pl.DataFrame, daily_close: dict[str, float], trade_day: date,
+) -> tuple[pl.DataFrame, int]:
+    """Return anchors only for traded symbols with a >=14:59 bar."""
+    if minute_df.is_empty() or "datetime" not in minute_df.columns:
+        unverified = minute_df["symbol"].n_unique() if "symbol" in minute_df.columns else 0
+        return pl.DataFrame(schema={"symbol": pl.String, "_k": pl.Float64}), unverified
+    stamp = pl.col("datetime")
+    session = minute_df.filter(
+        (stamp.dt.date() == trade_day)
+        & stamp.dt.time().is_between(wall_time(14, 59), wall_time(15, 0))
+    )
+    summary = (
+        session.sort("datetime")
+        .group_by("symbol")
+        .agg(pl.col("datetime").max().alias("_end"), pl.col("close").last().alias("_last"))
+    )
+    observed = minute_df.filter(stamp.dt.date() == trade_day)["symbol"].unique()
+    traded_symbols = set(observed.to_list()) & set(daily_close)
+    complete = summary.filter(pl.col("symbol").is_in(list(traded_symbols)))
+    anchors = _anchor_ratios(complete.select("symbol", "_last"), daily_close)
+    return anchors, len(set(observed.to_list()) - set(anchors["symbol"].to_list()))
 
 
 def migrate_minute_to_raw(
@@ -224,11 +252,17 @@ def migrate_minute_to_raw(
     返回统计: partitions / converted_symbols / skipped_no_daily / failed / marked。
     """
     data_dir = Path(data_dir)
-    stats = {"partitions": 0, "converted_symbols": 0, "skipped_no_daily": 0, "failed": 0, "marked": False}
+    stats = {
+        "partitions": 0, "converted_symbols": 0, "skipped_no_daily": 0,
+        "skipped_incomplete": 0, "incomplete_dates": [], "failed": 0, "marked": False,
+    }
     if minute_basis_is_raw(data_dir):
         stats["marked"] = True
         return stats
 
+    from app.market_time import cn_today
+
+    today = cn_today()
     jobs: list[tuple[Path, Path]] = [
         (data_dir / "kline_minute", data_dir / "kline_daily"),
         (data_dir / "kline_etf_minute", data_dir / "kline_etf_daily"),
@@ -240,6 +274,9 @@ def migrate_minute_to_raw(
         for part_dir in partitions:
             trade_day = date.fromisoformat(part_dir.name[5:])
             stats["partitions"] += 1
+            # Today's observations cannot include future ex-rights events.
+            if trade_day >= today:
+                continue
             try:
                 daily_close = _daily_close_lookup(daily_root, trade_day)
                 if not daily_close:
@@ -248,9 +285,16 @@ def migrate_minute_to_raw(
                     continue
                 part = part_dir / "part.parquet"
                 df = pl.read_parquet(part, glob=False)
-                if df.is_empty() or "close" not in df.columns:
+                if df.is_empty():
                     continue
-                anchors = _partition_anchor_ratio(df, daily_close)
+                if "close" not in df.columns or "symbol" not in df.columns:
+                    stats["failed"] += 1
+                    continue
+                anchors, incomplete = _partition_closing_anchors(df, daily_close, trade_day)
+                if incomplete:
+                    stats["skipped_incomplete"] += incomplete
+                    if len(stats["incomplete_dates"]) < 20 and trade_day.isoformat() not in stats["incomplete_dates"]:
+                        stats["incomplete_dates"].append(trade_day.isoformat())
                 conv = anchors.filter((pl.col("_k") - 1.0).abs() > 1e-9)
                 if not conv.is_empty():
                     fixed = (
@@ -279,7 +323,7 @@ def migrate_minute_to_raw(
         # 任一分区缺日K锚点即不下标记 (数据未真正收敛): 标记一旦存在本函数即短路,
         # 被跳过的分区 (仍是拉取时前复权) 再也换算不到, 读取时却会被复权投影第二次。
         # 空库 (无分区) 可直接切换。
-        if stats["skipped_no_daily"] > 0:
+        if stats["skipped_no_daily"] > 0 or stats["skipped_incomplete"] > 0:
             return stats
         mark_minute_basis_raw(data_dir)
         stats["marked"] = True

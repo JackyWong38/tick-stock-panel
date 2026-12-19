@@ -103,6 +103,36 @@ def test_dated_repair_uses_configured_full_source_when_history_source_fails(repa
     assert env.store.get(job_id)["result"]["remaining_gaps"] == 0
 
 
+def test_etf_dated_gap_repair_uses_etf_storage_and_never_stock_fallback(repair_env, monkeypatch):
+    env = repair_env
+    day = date(2026, 12, 7)
+    monkeypatch.setattr(kline, "cn_today", lambda: day)
+    remaining = MagicMock(return_value=0)
+    fallback = MagicMock(return_value=0)
+    monkeypatch.setattr(kline.minute_gaps, "count_remaining_gaps", remaining)
+    monkeypatch.setattr(kline_sync, "repair_today_stock_minutes_from_full_source", fallback)
+    response = env.client.post("/api/kline/repair_minute_gaps", json={
+        "asset_type": "etf", "targets": [{"symbol": "510300.SH", "date": day.isoformat()}],
+    })
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    wait_for(lambda: env.store.get(job_id)["status"] == "succeeded")
+    assert env.sync.call_args.kwargs["asset_type"] == "etf"
+    assert remaining.call_args.args[0].name == "kline_etf_minute"
+    fallback.assert_not_called()
+    env.refresh.assert_called_once_with(env.repo, "kline_etf_minute")
+
+
+def test_minute_health_route_uses_separate_asset_partitions(repair_env, monkeypatch):
+    from app.services import minute_gaps
+    scan = MagicMock(return_value={"status": "ok", "coverage_status": "unknown"})
+    monkeypatch.setattr(minute_gaps, "scan_minute_gaps", scan)
+    assert repair_env.client.get("/api/kline/minute-gaps").status_code == 200
+    assert scan.call_args.args[0].name == "kline_minute"
+    assert repair_env.client.get("/api/kline/minute-gaps?asset_type=etf").status_code == 200
+    assert scan.call_args.args[0].name == "kline_etf_minute"
+
+
 def test_full_source_repair_fills_missing_bars_only(tmp_path, monkeypatch):
     day = date(2026, 12, 7)
     symbol = "920020.BJ"

@@ -19,6 +19,8 @@ const fixtures = vi.hoisted(() => ({
 
 vi.mock('@/lib/api', () => ({
   api: {
+    syncIndexDaily: async () => ({ status: 'partial', index_count: 32, rows_written: 120,
+      coverage: { status: 'partial', requested: 32, received: 30, missing_symbol_days: 12, earliest_gap: '2026-09-08' } }),
     marketCatalog: async (assetType: string) => ({
       complete: true,
       rows: assetType === 'etf' ? [
@@ -109,6 +111,20 @@ async function clickDay(day: string) {
   await act(async () => button!.click())
   await settle()
 }
+
+it('shows partial index history coverage after syncing', async () => {
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={client}><Indices /></QueryClientProvider></MemoryRouter>,
+  ))
+  await settle()
+  const button = [...host.querySelectorAll('button')].find(item => item.textContent?.includes('同步指数日K'))
+  expect(button).toBeDefined()
+  await act(async () => button!.click())
+  await settle()
+  expect(host.textContent).toContain('部分指数日K仍有缺口')
+  expect(host.textContent).toContain('缺失 12 个标的交易日')
+  expect(host.textContent).toContain('2026-09-08')
+})
 
 it('keeps selected dates isolated across delayed, out-of-order and cached responses', async () => {
   await act(async () => root.render(

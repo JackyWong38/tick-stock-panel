@@ -24,10 +24,11 @@ export function MinuteGapPanel({ hasCap = true, onJobStart, onReload }: {
   const qc = useQueryClient()
   const [filter, setFilter] = useState('')
   const [page, setPage] = useState(0)
+  const [assetType, setAssetType] = useState<'stock' | 'etf'>('stock')
 
   const gaps = useQuery({
-    queryKey: QK.minuteGaps,
-    queryFn: () => api.minuteGaps({ limit: 2000 }),
+    queryKey: assetType === 'stock' ? QK.minuteGaps : [...QK.minuteGaps, assetType],
+    queryFn: () => api.minuteGaps(assetType === 'stock' ? { limit: 2000 } : { limit: 2000, asset_type: assetType }),
     staleTime: 30_000,
   })
 
@@ -38,7 +39,7 @@ export function MinuteGapPanel({ hasCap = true, onJobStart, onReload }: {
   }, [all, filter])
   const repairTargets = useMemo(() => filtered.map(({ symbol, date }) => ({ symbol, date })), [filtered])
   const repair = useMutation({
-    mutationFn: (targets: typeof repairTargets) => api.repairMinuteGaps(targets),
+    mutationFn: (targets: typeof repairTargets) => assetType === 'stock' ? api.repairMinuteGaps(targets) : api.repairMinuteGaps(targets, assetType),
     onSuccess: (result, targets) => {
       qc.invalidateQueries({ queryKey: QK.pipelineJobs })
       toast(`已启动 ${targets.length} 条缺口的补拉，可在数据页查看进度`, 'success')
@@ -67,19 +68,36 @@ export function MinuteGapPanel({ hasCap = true, onJobStart, onReload }: {
 
   const summary = gaps.data?.summary_by_date ?? []
   const totalMissing = summary.reduce((n, c) => n + c.missing_bars, 0)
+  const completeDays = gaps.data?.complete_dates.length ?? 0
+  const unknownDays = gaps.data?.unknown_dates?.length ?? 0
+  const partialDays = summary.length
 
   return (
     <div className="space-y-4">
+      <label className="flex items-center gap-2 text-xs text-secondary">体检范围
+        <select aria-label="分钟体检资产类型" className="rounded-btn border border-border bg-base px-2 py-1 text-xs"
+          value={assetType} disabled={repair.isPending} onChange={e => {
+            setAssetType(e.target.value as 'stock' | 'etf'); setFilter(''); setPage(0)
+          }}>
+          <option value="stock">股票</option><option value="etf">ETF</option>
+        </select>
+      </label>
       <div className="flex flex-wrap items-center justify-between gap-3 text-[11px]">
         <div className="space-y-1.5">
           <span className="text-muted">
             扫描 {gaps.data?.scanned_dates ?? 0} 个交易日 · {gaps.data?.scanned_symbols ?? 0} 只标的
           </span>
+          <span className="block text-muted">
+            完整 {completeDays} 天 · 缺口 {partialDays} 天 · 无法核实 {unknownDays} 天
+          </span>
           {all.length === 0 ? (
-            <span className="flex items-center gap-1 text-bear">
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              未发现分钟数据缺口
-            </span>
+            gaps.data?.coverage_status === 'full' ? (
+              <span className="flex items-center gap-1 text-bear"><CheckCircle2 className="h-3.5 w-3.5" />已核实范围内未发现分钟数据缺口</span>
+            ) : gaps.data?.coverage_status === undefined ? (
+              <span className="flex items-center gap-1 text-warning"><AlertTriangle className="h-3.5 w-3.5" />未发现分钟数据缺口，覆盖待核实</span>
+            ) : (
+              <span className="flex items-center gap-1 text-warning"><AlertTriangle className="h-3.5 w-3.5" />有交易日缺少可核实的日线基准或分钟记录</span>
+            )
           ) : (
             <span className="flex items-center gap-1 text-warning">
               <AlertTriangle className="h-3.5 w-3.5" />

@@ -22,15 +22,20 @@ RATIO_BEFORE = 1.0 / EX_FACTOR  # 前复权: 除权日前一日价格 * 1/1.25
 
 def _minute_frame(symbol: str, day: date, price: float, rows: int = 3) -> pl.DataFrame:
     base = datetime(day.year, day.month, day.day, 9, 30)
+    times = [base.replace(minute=30 + i) for i in range(rows)]
+    # Migration fixtures need the independent completed-session anchor.
+    if not any(value.hour == 15 for value in times):
+        times.append(base.replace(hour=15, minute=0))
+    count = len(times)
     return pl.DataFrame({
-        "symbol": [symbol] * rows,
-        "datetime": [base.replace(minute=30 + i) for i in range(rows)],
-        "open": [price] * rows,
-        "high": [price * 1.01] * rows,
-        "low": [price * 0.99] * rows,
-        "close": [price] * rows,
-        "volume": [100.0] * rows,
-        "amount": [price * 100 * 100] * rows,  # volume(手)*100*price → VWAP=price
+        "symbol": [symbol] * count,
+        "datetime": times,
+        "open": [price] * count,
+        "high": [price * 1.01] * count,
+        "low": [price * 0.99] * count,
+        "close": [price] * count,
+        "volume": [100.0] * count,
+        "amount": [price * 100 * 100] * count,  # volume(手)*100*price → VWAP=price
     })
 
 
@@ -236,6 +241,40 @@ def test_migration_partial_missing_anchor_not_marked(tmp_path):
     assert abs(shown["close"][0] - raw_price * RATIO_BEFORE) < 1e-9
 
 
+def test_migration_does_not_use_intraday_price_as_session_close_anchor(tmp_path):
+    _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
+    day = date(2026, 6, 30)
+    part = _minute_frame(AA, day, 9.0, rows=2).head(2)
+    _write_minute_partition(tmp_path, day, part)
+    _write_daily_partition(tmp_path, day, {AA: 10.0})
+
+    stats = minute_adjust.migrate_minute_to_raw(tmp_path)
+
+    assert stats["skipped_incomplete"] == 1
+    assert stats["incomplete_dates"] == [day.isoformat()]
+    assert stats["marked"] is False
+    stored = pl.read_parquet(tmp_path / "kline_minute" / f"date={day.isoformat()}" / "part.parquet")
+    assert stored["close"].to_list() == [9.0, 9.0]
+
+
+def test_migration_ignores_post_close_rows_as_anchor(tmp_path):
+    _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
+    day = date(2026, 6, 30)
+    part = _minute_frame(AA, day, 9.0).with_columns(
+        pl.when(pl.col("datetime").dt.time() == datetime.min.time().replace(hour=15))
+        .then(pl.lit(datetime(2026, 6, 30, 16, 0)))
+        .otherwise(pl.col("datetime"))
+        .alias("datetime")
+    )
+    _write_minute_partition(tmp_path, day, part)
+    _write_daily_partition(tmp_path, day, {AA: 10.0})
+
+    stats = minute_adjust.migrate_minute_to_raw(tmp_path)
+
+    assert stats["skipped_incomplete"] == 1
+    assert stats["marked"] is False
+
+
 def test_migration_anchor_out_of_sane_range_rejected(tmp_path):
     """锚点偏离合理界 (数据异常) 不换算, 不产生破坏性写入。"""
     _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
@@ -245,7 +284,8 @@ def test_migration_anchor_out_of_sane_range_rejected(tmp_path):
     _write_daily_partition(tmp_path, day, {AA: 0.001})
 
     stats = minute_adjust.migrate_minute_to_raw(tmp_path)
-    assert stats["marked"] is True  # 分区处理完成 (仅未换算), 仍可收敛
+    assert stats["marked"] is False  # 异常锚点不能证明该分区已经采用原价
+    assert stats["skipped_incomplete"] == 1
     stored = pl.read_parquet(tmp_path / "kline_minute" / f"date={day.isoformat()}" / "part.parquet")
     assert abs(stored["close"][0] - 10.0) < 1e-12
 
@@ -254,8 +294,8 @@ def test_backtest_legacy_anchor_and_raw_partitions_use_exchange_prices(tmp_path)
     import pytest
 
     day = date(2026, 6, 30)
-    minute = _minute_frame(AA, day, 8.).with_columns(
-        pl.Series("datetime", [datetime(2026, 6, 30, 9, 31), datetime(2026, 6, 30, 14, 59),
+    minute = _minute_frame(AA, day, 8., rows=2).with_columns(
+        pl.Series("datetime", [datetime(2026, 6, 30, 9, 31), datetime(2026, 6, 30, 9, 32),
                                datetime(2026, 6, 30, 15, 0)]))
     _write_minute_partition(tmp_path, day, minute)
     _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])

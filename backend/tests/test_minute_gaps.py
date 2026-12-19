@@ -48,10 +48,12 @@ def _full_day(symbol: str) -> list[tuple[str, str]]:
 
 def test_complete_day_reports_no_gap(tmp_path):
     minute_dir = tmp_path / "kline_minute"
+    _write_daily(tmp_path / "kline_daily", "2026-10-22", "600519.SH", 1000)
     _write_partition(minute_dir, "2026-10-22", _full_day("600519.SH"))
     r = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
     assert r["gaps"] == []
     assert r["complete_dates"] == ["2026-10-22"]
+    assert r["coverage_status"] == "full"
 
 
 def test_partial_day_reported_with_time_range(tmp_path):
@@ -66,7 +68,7 @@ def test_partial_day_reported_with_time_range(tmp_path):
     assert g["date"] == "2026-10-20"
     assert g["actual_bars"] == 171
     assert g["expected_bars"] == FULL_DAY_BARS
-    assert g["missing_bars"] == 69
+    assert g["missing_bars"] == 70
     assert g["last_time"] == "13:49"
 
 
@@ -79,6 +81,51 @@ def test_tail_only_sequence_also_reported(tmp_path):
     assert len(r["gaps"]) == 1
     assert r["gaps"][0]["first_time"] == "14:38"
     assert r["gaps"][0]["last_time"] == "15:00"
+
+
+def test_complete_but_missing_a_middle_minute_is_reported(tmp_path):
+    minute_dir = tmp_path / "kline_minute"
+    rows = [row for row in _full_day("600519.SH") if row[1] != "10:12"]
+    _write_partition(minute_dir, "2026-10-22", rows)
+
+    result = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
+
+    gap = result["gaps"][0]
+    assert gap["actual_bars"] == 241
+    assert gap["covered_bars"] == 239
+    assert gap["missing_bars"] == 1
+
+
+def test_out_of_session_rows_do_not_hide_session_gaps(tmp_path):
+    minute_dir = tmp_path / "kline_minute"
+    rows = _full_day("600519.SH")
+    rows = [row for row in rows if row[1] != "10:12"]
+    rows.extend(("600519.SH", hm) for hm in ("11:31", "11:32", "12:00", "12:01"))
+    _write_partition(minute_dir, "2026-10-22", rows)
+
+    result = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
+
+    assert result["gaps"][0]["covered_bars"] == 239
+    assert result["gaps"][0]["missing_bars"] == 1
+
+
+def test_minute_reload_filter_rejects_bad_ohlc_and_out_of_session_rows():
+    from datetime import datetime
+    from app.services.kline_sync import _valid_reload_minutes
+
+    frame = pl.DataFrame({
+        "symbol": ["A.SH", "A.SH", "A.SH"],
+        "datetime": [datetime(2026, 10, 22, 9, 31), datetime(2026, 10, 22, 9, 32), datetime(2026, 10, 22, 12, 0)],
+        "open": [10.0, 10.0, 10.0], "high": [10.2, 9.0, 10.2],
+        "low": [9.9, 9.5, 9.9], "close": [10.1, 10.0, 10.1],
+        "volume": [1.0, 1.0, 1.0], "amount": [10.0, 10.0, 10.0],
+    })
+
+    filtered = _valid_reload_minutes(
+        frame, ["A.SH"], datetime(2026, 10, 22, 9, 25), datetime(2026, 10, 22, 15, 5),
+    )
+
+    assert filtered["datetime"].to_list() == [datetime(2026, 10, 22, 9, 31)]
 
 
 def test_symbol_filter_narrows_scan(tmp_path):
@@ -96,7 +143,7 @@ def test_summary_by_date_aggregates_missing_bars(tmp_path):
     r = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
     cell = r["summary_by_date"][0]
     assert cell["gap_symbols"] == 2
-    assert cell["missing_bars"] == (240 - 171) + (240 - 120)
+    assert cell["missing_bars"] == (240 - 170) + (240 - 120)
 
 
 def test_intraday_expected_scales_with_clock(tmp_path):
@@ -113,6 +160,51 @@ def test_missing_dir_returns_empty(tmp_path):
     r = scan_minute_gaps(tmp_path / "nope", today=_BJ, now_hm=(20, 0))
     assert r["gaps"] == []
     assert r["scanned_dates"] == 0
+
+
+def test_missing_entire_minute_symbol_is_reported_from_daily_universe(tmp_path):
+    minute_dir, daily_dir = tmp_path / "kline_minute", tmp_path / "kline_daily"
+    _write_partition(minute_dir, "2026-10-22", _full_day("A.SH"))
+    _write_daily(daily_dir, "2026-10-22", "A.SH", 1000)
+    _write_daily(daily_dir, "2026-10-22", "B.SH", 1000)
+
+    result = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
+
+    assert {gap["symbol"] for gap in result["gaps"]} == {"B.SH"}
+    assert result["gaps"][0]["covered_bars"] == 0
+    assert result["gaps"][0]["missing_bars"] == FULL_DAY_BARS
+
+
+def test_missing_entire_minute_partition_is_reported_as_unverified_gap(tmp_path):
+    minute_dir, daily_dir = tmp_path / "kline_minute", tmp_path / "kline_daily"
+    _write_daily(daily_dir, "2026-10-22", "600519.SH", 1000)
+
+    result = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0), dates=["2026-10-22"])
+
+    assert result["scanned_dates"] == 1
+    assert result["gaps"][0]["symbol"] == "600519.SH"
+    assert result["gaps"][0]["covered_bars"] == 0
+    assert result["coverage_status"] == "partial"
+
+
+def test_daily_history_without_requested_minute_range_remains_unknown(tmp_path):
+    daily_dir = tmp_path / "kline_daily"
+    _write_daily(daily_dir, "2026-10-22", "600519.SH", 1000)
+    result = scan_minute_gaps(tmp_path / "kline_minute", today=_BJ, now_hm=(20, 0))
+
+    assert result["coverage_status"] == "unknown"
+    assert result["gaps"] == []
+
+
+def test_complete_minute_rows_without_daily_baseline_are_unknown(tmp_path):
+    minute_dir = tmp_path / "kline_minute"
+    _write_partition(minute_dir, "2026-10-22", _full_day("600519.SH"))
+
+    result = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
+
+    assert result["gaps"] == []
+    assert result["unknown_dates"] == ["2026-10-22"]
+    assert result["coverage_status"] == "unknown"
 
 
 def _zero_activity(minute_dir: Path, trade_date: str, symbol: str) -> None:
@@ -137,7 +229,13 @@ def test_zero_activity_residue_is_separate_from_real_gaps(tmp_path, count):
     day = "2026-10-20"
     _write_partition(minute_dir, day, _full_day("002731.SZ")[:count] + _full_day("600519.SH")[:100])
     _zero_activity(minute_dir, day, "002731.SZ")
-    _write_daily(daily_dir, day, "600519.SH", 1000)
+    daily_part = daily_dir / f"date={day}" / "part.parquet"
+    daily_part.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": ["002731.SZ", "600519.SH"],
+        "volume": [0.0, 1000.0],
+        "amount": [0.0, 10000.0],
+    }).write_parquet(daily_part)
 
     r = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
 
@@ -189,7 +287,7 @@ def test_partial_day_with_activity_or_unknown_fields_keeps_gap(tmp_path, activit
             pl.when(pl.col("datetime") == df["datetime"][0]).then(value).otherwise(pl.col(column)).alias(column)
         )
     df.write_parquet(part)
-    _write_daily(daily_dir, day, "600519.SH", 1000)
+    _write_daily(daily_dir, day, "002731.SZ", 1000)
 
     r = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
 

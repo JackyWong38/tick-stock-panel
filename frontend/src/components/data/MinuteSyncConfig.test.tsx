@@ -270,6 +270,23 @@ it('单行补齐只提交该标的和交易日', async () => {
   expect(onJobStart).toHaveBeenCalledWith('repair-job')
 })
 
+it('切换 ETF 体检独立查询并按 ETF 路径补拉', async () => {
+  await render()
+  await click('数据体检')
+  const select = host.querySelector<HTMLSelectElement>('[aria-label="分钟体检资产类型"]')!
+  const etf = { ...rows[0], symbol: '510300.SH' }
+  vi.mocked(api.minuteGaps).mockResolvedValue({ ...report, gaps: [etf] })
+  await act(async () => {
+    select.value = 'etf'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await settle()
+  expect(api.minuteGaps).toHaveBeenLastCalledWith({ limit: 2000, asset_type: 'etf' })
+  expect(host.textContent).toContain('510300.SH')
+  await click('尝试补齐')
+  expect(api.repairMinuteGaps).toHaveBeenLastCalledWith([{ symbol: etf.symbol, date: etf.date }], 'etf')
+})
+
 it('一键补齐遵守代码筛选, 无匹配项时不能发起任务', async () => {
   await render()
   await click('数据体检')

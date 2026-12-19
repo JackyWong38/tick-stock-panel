@@ -112,7 +112,8 @@ def _index_df() -> pl.DataFrame:
         "symbol": ["000001.SH", "399001.SZ"],
         "date": ["2026-10-20", "2026-10-20"],
         "close": [3813.79, 13118.62],
-    })
+    }).with_columns(pl.col("close").alias("open"), pl.col("close").alias("high"),
+                    pl.col("close").alias("low"), pl.lit(100.0).alias("volume"))
 
 
 def _etf_df() -> pl.DataFrame:
@@ -149,6 +150,17 @@ def test_custom_index_daily_via_get_daily_only_provider(harness):
     assert rows == 2
     assert provider.iter_calls[0]["asset_type"] == "index"
     assert harness.tickflow_calls == []
+
+
+def test_index_stages_all_batches_before_publish(harness):
+    valid = _index_df()
+    invalid = valid.with_columns(pl.lit(-10.0).alias("high"))
+    _route(harness, _FakeProvider(frames=[valid, invalid]))
+    repo = _FakeRepo(harness.tmp_path)
+    with pytest.raises(kline_sync.ProviderRequestError, match="校验失败"):
+        index_sync.sync_and_persist_index_daily(repo, _Caps(ok=False))
+    assert repo.index_rows == [] and repo.index_enriched == []
+    assert not list(harness.tmp_path.glob(".index_daily_*"))
 
 
 def test_custom_provider_stock_only_falls_back_to_tickflow(harness):

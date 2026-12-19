@@ -4,16 +4,21 @@
 (None/Free 档均可用,无需 quote.pool 权限);付费档可额外用
 quotes.get_by_universes 作为补充来源。日K统一走 klines.batch。
 """
+
 from __future__ import annotations
 
-import logging
 import gc
-from collections.abc import Callable
-from datetime import datetime, timedelta
+import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import polars as pl
 
 from app.indicators.pipeline import compute_enriched
+from app.market_time import CN_TZ, cn_now
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.services import kline_sync, preferences
 from app.tickflow.capabilities import Cap, CapabilitySet
@@ -25,6 +30,140 @@ logger = logging.getLogger(__name__)
 
 # exchanges.get_instruments 查询的交易所(沪深京)
 _EXCHANGES = ["SH", "SZ", "BJ"]
+_GAP_LOOKBACK = timedelta(days=365)
+
+
+def daily_source_available(capset: CapabilitySet, asset_type: str = "index") -> bool:
+    """Whether the configured daily source can attempt this asset class."""
+    provider_name = preferences.get_daily_data_provider()
+    if provider_name != "tickflow":
+        from app.data_providers import custom as custom_sources
+
+        if custom_sources.provider_has_dataset(provider_name, "daily"):
+            return True
+    return capset.has(Cap.KLINE_DAILY_BATCH)
+
+
+@contextmanager
+def _daily_staging(
+    root: Path, asset: str
+) -> Iterator[tuple[list[Path], Callable[[pl.DataFrame], int]]]:
+    """Do not publish a partial custom-source batch when a later request fails."""
+    with TemporaryDirectory(dir=root, prefix=f".{asset}_daily_") as temporary:
+        paths: list[Path] = []
+
+        def stage(frame: pl.DataFrame) -> int:
+            from app.services.data_integrity import invalid_daily_rows
+
+            try:
+                invalid = invalid_daily_rows(frame)
+            except ValueError as exc:
+                raise kline_sync.ProviderRequestError("指数日K字段不完整，已保留本地数据") from exc
+            if not invalid.is_empty():
+                raise kline_sync.ProviderRequestError("指数日K数据校验失败，已保留本地数据")
+            path = Path(temporary) / f"{len(paths)}.parquet"
+            frame.with_columns(pl.col("date").cast(pl.Date, strict=False)).write_parquet(path)
+            paths.append(path)
+            return frame.height
+
+        yield paths, stage
+
+
+def _daily_gaps(
+    folder: Path,
+    symbols: list[str],
+    start: date,
+    end: date,
+    staged_paths: list[Path] | None = None,
+    coverage: dict | None = None,
+) -> dict[date, set[str]]:
+    """Find missing symbol/day keys without inferring gaps before a symbol's first bar."""
+    if start > end:
+        return {}
+    universe = set(symbols)
+    files: dict[date, Path] = {}
+    for path in folder.glob("date=*/part.parquet"):
+        try:
+            day = date.fromisoformat(path.parent.name[5:])
+        except ValueError:
+            continue
+        if day <= end:
+            files[day] = path
+    present_by_day: dict[date, set[str]] = {}
+    for day, path in files.items():
+        present_by_day[day] = universe.intersection(
+            pl.read_parquet(path, columns=["symbol"], glob=False)["symbol"].to_list()
+        )
+    for path in staged_paths or []:
+        frame = pl.read_parquet(path, columns=["symbol", "date"], glob=False)
+        for row in frame.select(pl.col("symbol"), pl.col("date").cast(pl.Date)).iter_rows(named=True):
+            day = row["date"]
+            if day <= end and row["symbol"] in universe:
+                present_by_day.setdefault(day, set()).add(row["symbol"])
+    gaps: dict[date, set[str]] = {}
+    observed_days = set(present_by_day)
+    from app.services.data_integrity import _trading_calendar
+
+    calendar = _trading_calendar()
+    if coverage is not None:
+        coverage["calendar_confirmed"] = bool(calendar and min(calendar) <= start and max(calendar) >= end)
+    expected_days = (
+        {day for day in calendar if start <= day <= end}
+        if calendar is not None else set()
+    )
+    seen: set[str] = set()
+    for day in sorted(observed_days | expected_days):
+        present = present_by_day.get(day, set())
+        if day >= start:
+            expected = seen | present
+            missing = expected - present
+            if missing:
+                gaps[day] = missing
+        seen.update(present)
+    return gaps
+
+
+def _retry_daily_gaps(provider, gaps, *, asset_type: str, on_chunk_done, stage) -> int:
+    keys = pl.DataFrame(
+        [(symbol, day) for day, missing in gaps.items() for symbol in sorted(missing)],
+        schema={"symbol": pl.String, "date": pl.Date},
+        orient="row",
+    )
+    start = datetime.combine(min(gaps), datetime.min.time(), CN_TZ)
+    end = datetime.combine(max(gaps), datetime.max.time(), CN_TZ)
+    received = 0
+    for frame in _iter_custom_daily_frames(
+        provider,
+        sorted(set(keys["symbol"])),
+        asset_type,
+        start,
+        end,
+        on_chunk_done,
+    ):
+        if frame is None or frame.is_empty():
+            continue
+        frame = frame.with_columns(pl.col("date").cast(pl.Date)).join(
+            keys, on=["symbol", "date"], how="semi"
+        )
+        if frame.is_empty():
+            continue
+        received += stage(frame)
+    return received
+
+
+def _report_index_coverage(folder, symbols, start, end, received, coverage) -> None:
+    if coverage is None:
+        return
+    missing = set(symbols) - received
+    gaps = _daily_gaps(folder, symbols, start, end, coverage=coverage)
+    coverage.update(requested=len(set(symbols)), received=len(received), missing=len(missing),
+                    missing_examples=sorted(missing)[:10])
+    coverage.pop("missing_symbol_days", None)
+    coverage.pop("earliest_gap", None)
+    if gaps:
+        coverage.update(missing_symbol_days=sum(map(len, gaps.values())), earliest_gap=min(gaps).isoformat())
+    coverage["status"] = ("empty" if not received else "partial" if missing or gaps
+                          else "full" if coverage.get("calendar_confirmed") else "unknown")
 
 
 def _quotes_to_index_instruments(resp) -> pl.DataFrame:
@@ -47,10 +186,12 @@ def _quotes_to_index_instruments(resp) -> pl.DataFrame:
             symbol = item.get("symbol")
             if not symbol:
                 continue
-            rows.append({
-                "symbol": str(symbol),
-                "name": ext.get("name") or item.get("name") or str(symbol),
-            })
+            rows.append(
+                {
+                    "symbol": str(symbol),
+                    "name": ext.get("name") or item.get("name") or str(symbol),
+                }
+            )
         df = pl.DataFrame(rows)
 
     if df.is_empty() or "symbol" not in df.columns:
@@ -65,13 +206,17 @@ def _quotes_to_index_instruments(resp) -> pl.DataFrame:
         else:
             df = df.with_columns(pl.col("symbol").cast(pl.Utf8).alias("name"))
 
-    result = df.select([
-        pl.col("symbol").cast(pl.Utf8),
-        pl.col("name").cast(pl.Utf8),
-    ]).with_columns([
-        pl.col("symbol").str.split(".").list.first().alias("code"),
-        pl.lit("index").alias("asset_type"),
-    ])
+    result = df.select(
+        [
+            pl.col("symbol").cast(pl.Utf8),
+            pl.col("name").cast(pl.Utf8),
+        ]
+    ).with_columns(
+        [
+            pl.col("symbol").str.split(".").list.first().alias("code"),
+            pl.lit("index").alias("asset_type"),
+        ]
+    )
     return result.unique(subset=["symbol"], keep="last").sort("symbol")
 
 
@@ -92,10 +237,12 @@ def _fetch_instruments_by_type(instrument_type: str, asset_type_label: str) -> p
                 symbol = item.get("symbol")
                 if not symbol:
                     continue
-                rows.append({
-                    "symbol": str(symbol),
-                    "name": item.get("name") or str(symbol),
-                })
+                rows.append(
+                    {
+                        "symbol": str(symbol),
+                        "name": item.get("name") or str(symbol),
+                    }
+                )
         except Exception as e:  # noqa: BLE001
             logger.warning("get_instruments(%s, type=%s) failed: %s", ex, instrument_type, e)
 
@@ -104,10 +251,12 @@ def _fetch_instruments_by_type(instrument_type: str, asset_type_label: str) -> p
 
     return (
         pl.DataFrame(rows)
-        .with_columns([
-            pl.col("symbol").str.split(".").list.first().alias("code"),
-            pl.lit(asset_type_label).alias("asset_type"),
-        ])
+        .with_columns(
+            [
+                pl.col("symbol").str.split(".").list.first().alias("code"),
+                pl.lit(asset_type_label).alias("asset_type"),
+            ]
+        )
         .unique(subset=["symbol"], keep="last")
         .sort("symbol")
     )
@@ -141,6 +290,7 @@ def sync_index_instruments(
         capset = None
         try:
             from app.tickflow import policy
+
             capset = policy.detect_capabilities(force=False)
         except Exception:  # noqa: BLE001
             pass
@@ -162,12 +312,20 @@ def sync_index_instruments(
 
     total = 0
     if index_parts:
-        index_inst = pl.concat(index_parts, how="diagonal_relaxed").unique(subset=["symbol"], keep="last").sort("symbol")
+        index_inst = (
+            pl.concat(index_parts, how="diagonal_relaxed")
+            .unique(subset=["symbol"], keep="last")
+            .sort("symbol")
+        )
         if not index_inst.is_empty():
             repo.save_index_instruments(index_inst)
             total += index_inst.height
     if etf_parts:
-        etf_inst = pl.concat(etf_parts, how="diagonal_relaxed").unique(subset=["symbol"], keep="last").sort("symbol")
+        etf_inst = (
+            pl.concat(etf_parts, how="diagonal_relaxed")
+            .unique(subset=["symbol"], keep="last")
+            .sort("symbol")
+        )
         if not etf_inst.is_empty():
             repo.save_etf_instruments(etf_inst)
             total += etf_inst.height
@@ -196,8 +354,12 @@ def _iter_custom_daily_frames(provider, symbols, asset_type, start_time, end_tim
     asset_type 按内部契约传 "index"/"etf"; 只服务股票的源 (fuyao/tdxquant/amber
     对 asset_type≠stock 一律空手而归) 由此自然表达「不支持」, 由调用方回退。"""
     yield from kline_sync.iter_custom_daily_frames(
-        provider, symbols, asset_type=asset_type, start_time=start_time,
-        end_time=end_time, on_chunk_done=on_chunk_done,
+        provider,
+        symbols,
+        asset_type=asset_type,
+        start_time=start_time,
+        end_time=end_time,
+        on_chunk_done=on_chunk_done,
     )
 
 
@@ -210,7 +372,9 @@ def _sync_custom_daily(
     start_time: datetime,
     end_time: datetime,
     on_chunk_done: Callable[[int, int], None] | None,
-    persist_frame: Callable[[pl.DataFrame], int],
+    stage: Callable[[pl.DataFrame], int] | None = None,
+    persist_frame: Callable[[pl.DataFrame], int] | None = None,
+    coverage: dict | None = None,
 ) -> int:
     """日K源为自定义 provider 时接管指数/ETF 日K同步 (#502)。
 
@@ -223,33 +387,59 @@ def _sync_custom_daily(
       "asset_type 仅接受 stock, 其余空手而归(上层回退)"), 告警后回退,
       与修复前行为一致, 不静默吞掉。
 
-    persist_frame 接收一帧原始日K并完成 append_*_daily + enriched 落盘,
-    返回行数 —— 指数/ETF 各自复用与 TickFlow 路径相同的落盘逻辑, 不另起一套。
+    stage 接收一帧原始日K并暂存，只有所有批次成功后才发布正式分区。
     """
     provider_name = preferences.get_daily_data_provider()
     if provider_name == "tickflow":
         return -1
     from app.data_providers import custom as custom_sources
+
     if not custom_sources.provider_has_dataset(provider_name, "daily"):
         return -1
 
     provider = custom_sources.get_provider(provider_name)
+    store_frame = stage or persist_frame
+    if store_frame is None:
+        raise ValueError("自定义日K同步缺少数据落盘处理函数")
     total_rows = 0
+    received: set[str] = set()
     for raw in _iter_custom_daily_frames(
-        provider, symbols, asset_type, start_time, end_time, on_chunk_done,
+        provider,
+        symbols,
+        asset_type,
+        start_time,
+        end_time,
+        on_chunk_done,
     ):
         if raw is None or raw.is_empty():
             continue
-        total_rows += persist_frame(raw)
+        if "symbol" not in raw.columns or not raw["symbol"].is_in(symbols).all():
+            raise kline_sync.ProviderRequestError("自定义指数日K源返回了未请求的标的")
+        received.update(raw["symbol"].unique().to_list())
+        total_rows += store_frame(raw)
         logger.info("%s daily synced (custom %s): +%d rows", asset_label, provider_name, raw.height)
         del raw
         gc.collect()
+    missing = set(symbols) - received
+    if coverage is not None:
+        coverage.update(
+            requested=len(set(symbols)),
+            received=len(received),
+            missing=len(missing),
+            missing_examples=sorted(missing)[:10],
+            status=("partial" if missing else "full") if received else "empty",
+        )
     if total_rows > 0:
-        repo.refresh_index_views()
         return total_rows
+    dataset = getattr(getattr(provider, "config", None), "datasets", {}).get("daily")
+    if getattr(dataset, "asset_type_param", None):
+        raise kline_sync.ProviderRequestError(
+            f"自定义{asset_label}日K未返回数据，请检查资产类型和日期范围"
+        )
     logger.warning(
         "自定义源 %s 未返回%s日K数据 (源仅服务股票时属预期), 本轮回退 TickFlow",
-        provider_name, asset_label,
+        provider_name,
+        asset_label,
     )
     return -1
 
@@ -262,6 +452,8 @@ def sync_and_persist_index_daily(
     end_date: datetime | None = None,
     symbols_override: list[str] | None = None,
     on_chunk_done: Callable[[int, int], None] | None = None,
+    coverage: dict | None = None,
+    retry_gaps: bool = False,
 ) -> int:
     """同步指数/ETF 日K到独立 parquet,并计算 enriched。
 
@@ -284,7 +476,7 @@ def sync_and_persist_index_daily(
             return 0
         symbols = sorted(set(instruments["symbol"].to_list()))
 
-    end_time = end_date or datetime.now()
+    end_time = end_date or cn_now()
     start_time = start_date or (end_time - timedelta(days=365))
 
     def _persist_index_frame(raw: pl.DataFrame) -> int:
@@ -294,46 +486,115 @@ def sync_and_persist_index_daily(
         del enriched
         return raw.height
 
-    # 自定义日K源优先接管指数日K (#502): 路由判定在 TickFlow 能力检查之前,
-    # 纯自定义源部署 (未配置 TickFlow) 也能同步; 空手而归时回退下方 TickFlow 路径。
-    custom_rows = _sync_custom_daily(
-        repo, symbols,
-        asset_type="index", asset_label="指数",
-        start_time=start_time, end_time=end_time,
-        on_chunk_done=on_chunk_done,
-        persist_frame=_persist_index_frame,
-    )
-    if custom_rows >= 0:
-        return custom_rows
-
-    if not capset.has(Cap.KLINE_DAILY_BATCH):
-        kline_sync._log_cap_unavailable("daily", "指数/ETF 日K同步")
-        return 0
-    limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
-    batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
-
-    total_rows = 0
-    chunks = chunked(symbols, batch_size)
-    for i, chunk in enumerate(chunks):
-        sleep_between_batches(i, limit.rpm)
-        raw = kline_sync.sync_daily_batch(
-            chunk,
-            count=count,
-            batch_size=None,
+    folder = repo.store.data_dir / "kline_index_daily"
+    with _daily_staging(repo.store.data_dir, "index") as (paths, stage):
+        custom_rows = _sync_custom_daily(
+            repo,
+            symbols,
+            asset_type="index",
+            asset_label="指数",
             start_time=start_time,
             end_time=end_time,
+            on_chunk_done=on_chunk_done,
+            stage=stage,
+            coverage=coverage,
         )
-        if raw.is_empty():
-            continue
+        if custom_rows >= 0:
+            try:
+                since = end_time.date() - _GAP_LOOKBACK if retry_gaps else start_time.date()
+                initial_count = len(paths)
+                gaps = (
+                    _daily_gaps(folder, symbols, since, end_time.date(), paths, coverage)
+                    if retry_gaps else {}
+                )
+                if gaps:
+                    if coverage is not None:
+                        coverage["status"] = "partial"
+                        coverage["missing_symbol_days"] = sum(map(len, gaps.values()))
+                        coverage["earliest_gap"] = min(gaps).isoformat()
+                    if retry_gaps:
+                        provider_name = preferences.get_daily_data_provider()
+                        from app.data_providers import custom as custom_sources
 
-        total_rows += _persist_index_frame(raw)
-        logger.info("index/etf daily synced: %d/%d chunks, +%d rows", i + 1, len(chunks), raw.height)
-        if on_chunk_done:
-            on_chunk_done(i + 1, len(chunks))
-        del raw
-        gc.collect()
-    repo.refresh_index_views()
-    return total_rows
+                        provider = custom_sources.get_provider(provider_name)
+                        custom_rows += _retry_daily_gaps(
+                            provider,
+                            gaps,
+                            asset_type="index",
+                            on_chunk_done=on_chunk_done,
+                            stage=stage,
+                        )
+                received = set()
+                repaired: dict[date, set[str]] = {}
+                for i, path in enumerate(paths):
+                    raw = pl.read_parquet(path, glob=False)
+                    received.update(raw["symbol"].unique().to_list())
+                    if i < initial_count:
+                        _persist_index_frame(raw)
+                    else:
+                        repo.append_index_daily(raw)
+                        for row in raw.select("symbol", pl.col("date").cast(pl.Date)).iter_rows(named=True):
+                            repaired.setdefault(row["date"], set()).add(row["symbol"])
+                if repaired:
+                    from app.indicators.pipeline import recompute_daily_symbols
+                    try:
+                        recompute_daily_symbols(repo, "index", start=min(repaired),
+                                               symbols=sorted(set().union(*repaired.values())))
+                    except Exception:
+                        from app.services import daily_health, data_integrity
+                        daily_health.record_issues(repo.store.data_dir, [
+                            data_integrity.IntegrityIssue(day, "kline_index_daily", "unconfirmed",
+                                tuple(sorted(codes)), "指数补拉后指标重算未完成")
+                            for day, codes in repaired.items()
+                        ])
+                        raise
+            finally:
+                repo.refresh_index_views()
+            _report_index_coverage(folder, symbols, since, end_time.date(), received, coverage)
+            return custom_rows
+
+        if not capset.has(Cap.KLINE_DAILY_BATCH):
+            kline_sync._log_cap_unavailable("daily", "指数日K同步")
+            return 0
+        limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
+        batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
+        total_rows = 0
+        chunks = chunked(symbols, batch_size)
+        for i, chunk in enumerate(chunks):
+            sleep_between_batches(i, limit.rpm)
+            failures: list[str] = []
+            raw = kline_sync.sync_daily_batch(
+                chunk,
+                count=count,
+                batch_size=None,
+                start_time=start_time,
+                end_time=end_time,
+                failed_out=failures,
+            )
+            if failures:
+                raise kline_sync.ProviderRequestError(
+                    f"指数日K获取失败，涉及 {len(failures)} 只标的"
+                )
+            if raw.is_empty():
+                continue
+            total_rows += stage(raw)
+            logger.info(
+                "index daily synced: %d/%d chunks, +%d rows", i + 1, len(chunks), raw.height
+            )
+            if on_chunk_done:
+                on_chunk_done(i + 1, len(chunks))
+            del raw
+            gc.collect()
+        try:
+            received = set()
+            for path in paths:
+                raw = pl.read_parquet(path, glob=False)
+                received.update(raw["symbol"].unique().to_list())
+                _persist_index_frame(raw)
+        finally:
+            repo.refresh_index_views()
+        _report_index_coverage(folder, symbols, start_time.date(), end_time.date(), received, coverage)
+        return total_rows
 
 
 def _load_etf_factors(repo: KlineRepository) -> pl.DataFrame:
@@ -357,7 +618,12 @@ def etf_adj_factor_window_start(adj_path, history_start: datetime) -> datetime:
     if not adj_path.exists():
         return history_start
     try:
-        max_date = pl.scan_parquet(adj_path, glob=False).select(pl.col("trade_date").max()).collect().item()
+        max_date = (
+            pl.scan_parquet(adj_path, glob=False)
+            .select(pl.col("trade_date").max())
+            .collect()
+            .item()
+        )
     except Exception as e:
         logger.warning("读取 ETF 除权因子最新日期失败, 回退日K历史起点: %s", e)
         return history_start
@@ -443,7 +709,8 @@ def sync_and_persist_etf_daily(
         repo.append_etf_daily(raw)
         batch_factors = (
             factors.filter(pl.col("symbol").is_in(frame_symbols))
-            if not factors.is_empty() else factors
+            if not factors.is_empty()
+            else factors
         )
         # 前复权 ratio = cum/total, 新除权事件会改写全部历史价。只用本次拉取
         # 窗口算 enriched 时, 拆分日前的分区停在未复权价, 日K 留下跳空。
@@ -457,9 +724,12 @@ def sync_and_persist_etf_daily(
 
     # 自定义日K源优先接管 ETF 日K (#502), 语义与上方指数分支一致
     custom_rows = _sync_custom_daily(
-        repo, symbols,
-        asset_type="etf", asset_label="ETF",
-        start_time=start_time, end_time=end_time,
+        repo,
+        symbols,
+        asset_type="etf",
+        asset_label="ETF",
+        start_time=start_time,
+        end_time=end_time,
         on_chunk_done=on_chunk_done,
         persist_frame=_persist_etf_frame,
     )

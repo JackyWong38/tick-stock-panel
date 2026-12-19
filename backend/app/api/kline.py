@@ -8,7 +8,7 @@ import math
 from collections.abc import Callable
 from datetime import date, timedelta
 from functools import lru_cache, partial
-from typing import Optional
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -1425,6 +1425,9 @@ async def sync_minute(request: Request):
 @router.post("/repair_minute_gaps")
 async def repair_minute_gaps(request: Request, body: dict):
     """定向批量补拉缺口标的, 返回现有管道任务 ID; 不承诺源窗口外的缺口可补齐。"""
+    asset_type = body.get("asset_type", "stock")
+    if asset_type not in ("stock", "etf"):
+        raise HTTPException(status_code=400, detail="分钟缺口仅支持股票或 ETF")
     repair_targets: dict[date, list[str]] = {}
     if "targets" in body:
         targets = body["targets"]
@@ -1453,11 +1456,12 @@ async def repair_minute_gaps(request: Request, body: dict):
         raise HTTPException(status_code=400, detail="标的代码必须是非空字符串")
     symbols = list(dict.fromkeys(symbol.strip() for symbol in symbols))
     repo = request.app.state.repo
-    if any(repo.resolve_asset_type(symbol) != "stock" for symbol in symbols):
-        raise HTTPException(status_code=400, detail="分钟缺口补拉仅支持股票, ETF 和指数请使用各自的数据入口")
+    if any(repo.resolve_asset_type(symbol) != asset_type for symbol in symbols):
+        raise HTTPException(status_code=400, detail="缺口标的需与所选股票或 ETF 类型一致")
     quotes = getattr(request.app.state, "quote_service", None)
     return await trigger_minute_sync(
         repo, request.app.state.capabilities, override_days=10, repair_symbols=symbols, repair_targets=repair_targets or None,
+        repair_asset_type=asset_type,
         on_minute_updated=getattr(quotes, "notify_data_updated", None),
     )
 
@@ -1497,6 +1501,7 @@ async def reload_minute_day(request: Request, body: dict):
 async def trigger_minute_sync(
     repo, capset, *, override_days=None, extend_flag=None, repair_symbols: list[str] | None = None,
     repair_targets: dict[date, list[str]] | None = None,
+    repair_asset_type: Literal["stock", "etf"] = "stock",
     reload_target: tuple[date, dict[kline_sync.AssetType, list[str]]] | None = None,
     date_range: tuple[date, date] | None = None,
     on_minute_updated: Callable[[str], None] | None = None,
@@ -1591,17 +1596,17 @@ async def trigger_minute_sync(
                         for group_index, (day, group) in enumerate(repair_targets.items()):
                             on_chunk = partial(_on_chunk, group_index=group_index)
                             on_chunk(0, 1, day.isoformat())
-                            minute_dir = repo.store.data_dir / "kline_minute"
+                            minute_dir = repo.store.data_dir / ("kline_etf_minute" if repair_asset_type == "etf" else "kline_minute")
                             provider_error = None
                             try:
                                 added += kline_sync.sync_and_persist_minute(
-                                    group, repo, capset, repair_date=day, asset_type="stock", on_chunk_done=on_chunk,
+                                    group, repo, capset, repair_date=day, asset_type=repair_asset_type, on_chunk_done=on_chunk,
                                     expected_source=source,
                                 )
                             except ProviderRequestError as exc:
                                 provider_error = exc
                             gap_count = minute_gaps.count_remaining_gaps(minute_dir, day, group, cn_now())
-                            if gap_count:
+                            if gap_count and repair_asset_type == "stock":
                                 recovered = kline_sync.repair_today_stock_minutes_from_full_source(repo, day, group)
                                 if recovered:
                                     added += recovered
@@ -1630,7 +1635,7 @@ async def trigger_minute_sync(
                 finally:
                     if repair_symbols is not None:
                         # 补拉分块已写入的数据在失败/取消后也要可见, 刷新仍占用原执行槽。
-                        _refresh_single_view(repo, "kline_minute")
+                        _refresh_single_view(repo, "kline_etf_minute" if repair_asset_type == "etf" else "kline_minute")
 
             result = await loop.run_in_executor(_long_task_executor, run_with_capacity, job_id, _run)
             if not explicit_request:
@@ -1728,6 +1733,7 @@ def get_minute_gaps(
     symbols: str | None = Query(None, description="逗号分隔, 只看这些标的"),
     dates: str | None = Query(None, description="逗号分隔 YYYY-MM-DD, 只看这些交易日"),
     limit: int = Query(500, ge=1, le=2000, description="最多返回的缺口行数"),
+    asset_type: Literal["stock", "etf"] = "stock",
 ):
     """分钟数据缺口体检: 列出本地分区中分钟 K 不完整的 (标的, 交易日)。
 
@@ -1740,7 +1746,7 @@ def get_minute_gaps(
     repo = request.app.state.repo
     now = cn_now()
     return scan_minute_gaps(
-        repo.store.data_dir / "kline_minute",
+        repo.store.data_dir / ("kline_etf_minute" if asset_type == "etf" else "kline_minute"),
         today=cn_today(),
         now_hm=(now.hour, now.minute),
         symbols=[s.strip() for s in symbols.split(",") if s.strip()] if symbols else None,

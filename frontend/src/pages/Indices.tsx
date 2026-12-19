@@ -7,6 +7,7 @@ import { QK } from '@/lib/queryKeys'
 import { useCapabilities } from '@/lib/useSharedQueries'
 import type { OHLC } from '@/lib/chart-types'
 import { PageHeader } from '@/components/PageHeader'
+import { IndexSyncFeedback } from '@/components/data/IndexSyncFeedback'
 import { LightweightDaily } from '@/components/charts/LightweightDaily'
 import { LightweightIntraday } from '@/components/charts/LightweightIntraday'
 
@@ -332,7 +333,7 @@ function MarketInstruments({ assetType }: { assetType: MarketAssetType }) {
 
           {daily.isLoading && <div className="py-10 text-center text-sm text-muted">日K加载中…</div>}
           {daily.isError && <div className="py-4 text-sm text-danger">日K加载失败</div>}
-          {syncDaily.isError && <div className="py-4 text-sm text-danger">本地指数日K同步失败</div>}
+          <IndexSyncFeedback result={syncDaily.data} error={syncDaily.error} />
           {!daily.isLoading && !daily.isError && chartRows.length === 0 && (
             <div className="rounded-card bg-elevated p-6 text-center text-sm text-muted">
               {selectedSymbol ? '所选日期范围内暂无日K数据。' : '从列表选择一个标的查看行情。'}

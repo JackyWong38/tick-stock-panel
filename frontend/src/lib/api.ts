@@ -300,6 +300,8 @@ export interface MinuteGapRow {
   date: string
   actual_bars: number
   expected_bars: number
+  /** 按早午连续交易分钟核实的覆盖数, 避免首尾多余根数掩盖中间缺口 */
+  covered_bars?: number
   missing_bars: number
   /** 现有数据的首/末分钟 (HH:MM), 用于显示"仅到 13:49" */
   first_time: string | null
@@ -431,6 +433,21 @@ export interface IndexInstrument {
 }
 
 export type MarketAssetType = 'index' | 'etf'
+
+export interface IndexDailySyncResult {
+  status: string
+  index_count: number
+  rows_written: number
+  coverage?: {
+    status: string
+    requested?: number
+    received?: number
+    missing?: number
+    missing_examples?: string[]
+    missing_symbol_days?: number
+    earliest_gap?: string
+  } | null
+}
 
 export interface MarketCatalogItem extends IndexInstrument {
   exchange: string
@@ -3724,17 +3741,20 @@ export const api = {
 
   /** 分钟数据缺口体检: 列出本地分区中分钟 K 不完整的 (标的, 交易日)。
    *  只发现不补齐 — 超出上游历史窗口的缺口补不回来, 前端据此标注。 */
-  minuteGaps: (params?: { symbols?: string[]; dates?: string[]; limit?: number }) => {
+  minuteGaps: (params?: { symbols?: string[]; dates?: string[]; limit?: number; asset_type?: 'stock' | 'etf' }) => {
     const q = new URLSearchParams()
     if (params?.symbols?.length) q.set('symbols', params.symbols.join(','))
     if (params?.dates?.length) q.set('dates', params.dates.join(','))
     if (params?.limit) q.set('limit', String(params.limit))
+    if (params?.asset_type) q.set('asset_type', params.asset_type)
     const qs = q.toString()
     return request<{
       status: string
       scanned_dates: number
       scanned_symbols: number
       complete_dates: string[]
+      unknown_dates?: string[]
+      coverage_status?: 'full' | 'partial' | 'unknown'
       inactive_symbol_days?: number
       gaps: MinuteGapRow[]
       summary_by_date: { date: string; gap_symbols: number; missing_bars: number; expected_bars: number }[]
@@ -4141,9 +4161,9 @@ export const api = {
     ),
   syncIndexInstruments: () =>
     request<{ status: string; count: number }>('/api/index/sync_instruments', { method: 'POST' }),
-  syncIndexDaily: (days = 365) =>
-    request<{ status: string; index_count: number; rows_written: number }>(
-      `/api/index/sync_daily?days=${days}`,
+  syncIndexDaily: (days = 365, retryGaps = false) =>
+    request<IndexDailySyncResult>(
+      `/api/index/sync_daily?days=${days}&retry_gaps=${retryGaps}`,
       { method: 'POST' },
     ),
   syncSymbol: (symbol: string, days = 250) =>
@@ -4172,10 +4192,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ date, symbols }),
     }),
-  repairMinuteGaps: (targets: Pick<MinuteGapRow, 'symbol' | 'date'>[] | string[]) =>
+  repairMinuteGaps: (targets: Pick<MinuteGapRow, 'symbol' | 'date'>[] | string[], assetType: 'stock' | 'etf' = 'stock') =>
     request<{ status: string; job_id: string }>('/api/kline/repair_minute_gaps', {
       method: 'POST',
-      body: JSON.stringify(typeof targets[0] === 'string' ? { symbols: targets } : { targets }),
+      body: JSON.stringify({ ...(typeof targets[0] === 'string' ? { symbols: targets } : { targets }), asset_type: assetType }),
     }),
   clearMinute: () =>
     request<{ status: string; removed: number }>('/api/kline/clear_minute', {
