@@ -251,9 +251,9 @@ def test_financial_sync_merges_history(tmp_path: Path):
     row = merged2.filter(
         (pl.col("symbol") == "600000.SH") & (pl.col("period_end") == "2025-12-31")
     )
-    assert row.height == 1
-    assert row["roe"].item() == 9.5
-    assert merged2.height == 2  # 修正不增加行数
+    assert row["roe"].to_list() == [9.0, 9.5]
+    assert merged2.height == 3
+    assert fs._merge_report_history(merged2, revised).equals(merged2)
 
 
 def test_financial_sync_merge_unknown_announce_date_does_not_win():

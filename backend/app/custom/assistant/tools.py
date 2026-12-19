@@ -475,6 +475,7 @@ def _get_stock_analysis(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
 
 def _get_financials(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from app.services.financial_sync import FINANCIAL_TABLES, get_financial_df
+    from app.services.financial_versions import select_reports
 
     symbol = _validate_symbol(args.get("symbol"))
     table = str(args.get("table") or "metrics")
@@ -486,19 +487,16 @@ def _get_financials(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     df = get_financial_df(ctx.data_dir, table)
     if df is None or df.is_empty():
         return {"symbol": symbol, "table": table, "rows": [], "note": "本地暂无财务数据, 可在数据页同步。"}
-    sub = df.filter(pl.col("symbol") == symbol)
-    if sub.is_empty():
+    if df.filter(pl.col("symbol") == symbol).is_empty():
         return {"symbol": symbol, "table": table, "rows": [], "note": "本地财务数据中没有该标的。"}
-    # 本地财务表的报告期列是 period_end; 物理行序取决于同步路径, 须显式排序后再取最近 N 期
-    sort_col = next((c for c in ("period_end", "report_date", "end_date", "ann_date", "date") if c in sub.columns), None)
-    if sort_col:
-        sub = sub.sort(sort_col)
-    sub = sub.tail(periods)
+    cutoff = date.fromisoformat(str(args["as_of"])) if args.get("as_of") else None
+    sub = select_reports(df, symbol, table, periods, as_of=cutoff)
     if sub.height:
         nulls = dict(zip(sub.columns, sub.null_count().row(0), strict=True))
-        keep = [c for c in sub.columns if nulls.get(c, 0) < sub.height]
-        if keep:
-            sub = sub.select(keep)
+        version = [c for c in ("symbol", "period_end", "announce_date", "selected_announce_date",
+                               "versions_available", "restated") if c in sub.columns]
+        keep = [c for c in sub.columns if c not in version and nulls.get(c, 0) < sub.height]
+        sub = sub.select(*version, *keep)
     rows = _rows(sub, periods)
     return {"symbol": symbol, "table": table, "count": len(rows), "rows": rows}
 
@@ -1438,6 +1436,7 @@ def _local_tool_schemas() -> list[dict[str, Any]]:
                 "symbol": {"type": "string", "description": "证券代码"},
                 "table": {"type": "string", "enum": ["metrics", "income", "balance_sheet", "cash_flow", "shares"], "description": "报表类型, 默认 metrics"},
                 "periods": {"type": "integer", "description": "最近 N 个报告期 (1-8, 默认 4)"},
+                "as_of": {"type": "string", "description": "可选，按 YYYY-MM-DD 查询当日已公告版本"},
             },
             ["symbol"],
         ),

@@ -142,6 +142,12 @@ def _write_table(table: str, df: pl.DataFrame, data_dir: Path) -> int:
     if df.is_empty() or "symbol" not in df.columns:
         return 0
 
+    # Keep distinct announcement versions, including restatements. Version
+    # selection belongs to readers so historical backtests remain point-in-time.
+    df = _merge_report_history(df)
+    if df.is_empty():
+        return 0
+
     # 写入 Parquet (全量覆盖)
     out_dir = data_dir / "financials" / table
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -168,37 +174,42 @@ def _sync_table(
 
 
 def _merge_report_history(*frames: pl.DataFrame) -> pl.DataFrame:
-    """按 (symbol, period_end) 合并各报告期, 同期多行逐列取最新非空值。
-
-    语义(区分"覆盖"与"填空"): 每列独立取 announce_date 最新的非空值 —
-    新同步行有值则覆盖旧值, 新行缺的列(如 fuyao 不提供的字段)由旧行补齐,
-    实现多数据源并集共存。历史报告期不可变, 合并不会引入过期数据。
-    无 announce_date 的帧按输入顺序, 后写优先(与旧行为 keep="last" 一致);
-    公告日为空视为最旧, 不得压过带公告日的行。
-    """
-    valid = [
-        frame
-        for frame in frames
-        if not frame.is_empty() and {"symbol", "period_end"} <= set(frame.columns)
-    ]
-    if not valid:
+    """Append each distinct report row and retain announcement versions."""
+    nonempty = [frame for frame in frames if not frame.is_empty()]
+    if not nonempty:
         return pl.DataFrame()
-    merged = (
-        pl.concat(valid, how="diagonal_relaxed")
-        .filter(pl.col("symbol").is_not_null() & pl.col("period_end").is_not_null())
-    )
-    sort_keys = ["symbol", "period_end"] + (
-        ["announce_date"] if "announce_date" in merged.columns else []
-    )
-    # 公告日为空排在最前: 排到最后会让"公告日未知"的旧行在逐列 last() 时胜出,
-    # 产出 announce_date 是新公告、数值却是旧值的自相矛盾行。symbol/period_end
-    # 已在上面过滤掉空值, 不受该参数影响。
-    merged = merged.sort(sort_keys, nulls_last=False)
-    value_cols = [c for c in merged.columns if c not in ("symbol", "period_end")]
-    return (
-        merged.group_by("symbol", "period_end")
-        .agg([pl.col(c).drop_nulls().last() for c in value_cols])
-        .sort(["symbol", "period_end"])
+    if any(not {"symbol", "period_end"} <= set(frame.columns) for frame in nonempty):
+        raise ValueError("财务记录缺少标的或报告期，已保留原文件")
+    merged = pl.concat(nonempty, how="diagonal_relaxed").drop_nulls(["symbol", "period_end"])
+    unique = merged.unique(maintain_order=True)
+    keys = ["symbol", "period_end"]
+    if "announce_date" in unique.columns:
+        keys.append("announce_date")
+    if "announce_date" not in unique.columns:
+        return unique.sort(keys, nulls_last=True, maintain_order=True)
+
+    unknown = unique.filter(pl.col("announce_date").is_null())
+    known = unique.filter(pl.col("announce_date").is_not_null())
+    values = [column for column in unique.columns if column not in keys]
+    if known.is_empty() or not values:
+        return unique.sort(keys, nulls_last=True, maintain_order=True)
+
+    conflict_columns = [
+        pl.col(column).drop_nulls().n_unique().alias(f"_conflict_{index}")
+        for index, column in enumerate(values)
+    ]
+    conflicts = known.group_by(keys).agg(conflict_columns)
+    conflict_rows = conflicts.filter(
+        pl.any_horizontal(pl.col(column) > 1 for column in conflicts.columns if column.startswith("_conflict_"))
+    ).select(keys)
+    separate = known.join(conflict_rows, on=keys, how="semi")
+    compatible = known.join(conflict_rows, on=keys, how="anti")
+    if not compatible.is_empty():
+        compatible = compatible.group_by(keys).agg(
+            [pl.col(column).drop_nulls().first().alias(column) for column in values]
+        )
+    return pl.concat([unknown, separate, compatible], how="diagonal_relaxed").sort(
+        keys, nulls_last=True, maintain_order=True
     )
 
 
@@ -213,8 +224,11 @@ def _sync_history_table_for_symbols(
     与 shares 同一模式。若改为 latest_only 全量覆盖, 历史各期会在每次同步时
     被冲掉, 财务因子将永远只有单期快照, 任何回测都是未来函数。
     """
-    existing = get_financial_df(data_dir, table)
-    if existing.is_empty() or not {"symbol", "period_end"} <= set(existing.columns):
+    # A corrupt existing file must fail instead of looking like a first sync
+    # and getting replaced with only the provider's newest batch.
+    path = data_dir / "financials" / table / "part.parquet"
+    existing = pl.read_parquet(path, glob=False) if path.is_file() else pl.DataFrame()
+    if existing.is_empty():
         return _sync_table(table, symbols, data_dir, capset, latest_only=False)
 
     existing_symbols = set(existing["symbol"].drop_nulls().to_list())
@@ -226,8 +240,10 @@ def _sync_history_table_for_symbols(
     )
     current_symbols = [symbol for symbol in symbols if symbol in existing_symbols]
     latest = _fetch_table(table, current_symbols, capset, latest_only=True)
-    merged = _merge_report_history(existing, missing_history, latest)
-    return _write_table(table, merged, data_dir)
+    incoming = [frame for frame in (missing_history, latest) if not frame.is_empty()]
+    if any(not {"symbol", "period_end"} <= set(frame.columns) for frame in incoming):
+        raise ValueError("财务记录缺少标的或报告期，已保留原文件")
+    return _write_table(table, pl.concat([existing, *incoming], how="diagonal_relaxed"), data_dir)
 
 
 def sync_metrics(data_dir: Path, capset: CapabilitySet) -> int:

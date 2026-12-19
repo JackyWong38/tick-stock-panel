@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import date
 
 import polars as pl
 from fastapi import APIRouter, HTTPException, Request
@@ -9,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.services.financial_sync import FINANCIAL_TABLES, get_financial_df
+from app.services.financial_versions import ReportConflictError, select_reports
 from app.services.financial_analyzer import analyze_financials_stream
 from app.services import ai_reports
 from app.services.ndjson_heartbeat import with_heartbeat
@@ -32,6 +34,22 @@ def _require_financial(capset) -> None:
     if not _financial_allowed(capset):
         from app.tickflow.capabilities import CapabilityDenied
         raise CapabilityDenied(Cap.FINANCIAL)
+
+
+def _table_data(request: Request, table: str, symbol: str | None, as_of: date | None, raw: bool) -> dict:
+    if as_of is not None and (not symbol or raw):
+        raise HTTPException(422, "按公告日查询需指定证券代码及报表版本视图")
+    df = get_financial_df(request.app.state.repo.store.data_dir, table)
+    if df.is_empty():
+        return {"data": []}
+    if symbol is not None:
+        df = df.filter(pl.col("symbol") == symbol)
+        if not raw:
+            try:
+                df = select_reports(df, symbol, table, max(1, df.height), as_of=as_of)
+            except ReportConflictError as exc:
+                raise HTTPException(409, str(exc)) from exc
+    return {"data": df.to_dicts()}
 
 
 @router.get("/status")
@@ -72,73 +90,48 @@ def financial_status(request: Request):
 
 
 @router.get("/metrics")
-def get_metrics(request: Request, symbol: str | None = None):
+def get_metrics(request: Request, symbol: str | None = None, as_of: date | None = None, raw: bool = False):
     """查询核心财务指标。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
-    df = get_financial_df(request.app.state.repo.store.data_dir, "metrics")
-    if df.is_empty():
-        return {"data": []}
-    if symbol:
-        df = df.filter(pl.col("symbol") == symbol)
-    return {"data": df.to_dicts()}
+    return _table_data(request, "metrics", symbol, as_of, raw)
 
 
 @router.get("/income")
-def get_income(request: Request, symbol: str | None = None):
+def get_income(request: Request, symbol: str | None = None, as_of: date | None = None, raw: bool = False):
     """查询利润表。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
-    df = get_financial_df(request.app.state.repo.store.data_dir, "income")
-    if df.is_empty():
-        return {"data": []}
-    if symbol:
-        df = df.filter(pl.col("symbol") == symbol)
-    return {"data": df.to_dicts()}
+    return _table_data(request, "income", symbol, as_of, raw)
 
 
 @router.get("/balance-sheet")
-def get_balance_sheet(request: Request, symbol: str | None = None):
+def get_balance_sheet(request: Request, symbol: str | None = None, as_of: date | None = None, raw: bool = False):
     """查询资产负债表。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
-    df = get_financial_df(request.app.state.repo.store.data_dir, "balance_sheet")
-    if df.is_empty():
-        return {"data": []}
-    if symbol:
-        df = df.filter(pl.col("symbol") == symbol)
-    return {"data": df.to_dicts()}
+    return _table_data(request, "balance_sheet", symbol, as_of, raw)
 
 
 @router.get("/cash-flow")
-def get_cash_flow(request: Request, symbol: str | None = None):
+def get_cash_flow(request: Request, symbol: str | None = None, as_of: date | None = None, raw: bool = False):
     """查询现金流量表。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
-    df = get_financial_df(request.app.state.repo.store.data_dir, "cash_flow")
-    if df.is_empty():
-        return {"data": []}
-    if symbol:
-        df = df.filter(pl.col("symbol") == symbol)
-    return {"data": df.to_dicts()}
+    return _table_data(request, "cash_flow", symbol, as_of, raw)
 
 
 @router.get("/shares")
-def get_shares(request: Request, symbol: str | None = None):
+def get_shares(request: Request, symbol: str | None = None, as_of: date | None = None, raw: bool = False):
     """查询历史股本表。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
-    df = get_financial_df(request.app.state.repo.store.data_dir, "shares")
-    if df.is_empty():
-        return {"data": []}
-    if symbol:
-        df = df.filter(pl.col("symbol") == symbol)
-    return {"data": df.to_dicts()}
+    return _table_data(request, "shares", symbol, as_of, raw)
 
 
 @router.post("/sync/{table}")
