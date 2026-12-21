@@ -291,6 +291,42 @@ def test_minute_strategy_rejects_fallback_and_accepts_confirmed_same_day_bars(re
     assert store.picks("minute", SECOND, None, 20, 0)["total"] == 1
 
 
+def test_leader_review_uses_candidate_history_and_reports_auction_gap(review, monkeypatch):
+    from datetime import timedelta
+    from app.strategy import leader_board
+
+    service, repo, engine, store = review
+    sid = "leader_board_1_to_2"
+    engine.add(sid, timeframe="1m")
+    engine.get(sid).meta["screener_only"] = True
+    base_context = service.screener.build_strategy_context
+    prepared = pl.DataFrame()
+
+    def context(*args, **kwargs):
+        value = base_context(*args, **kwargs)
+        if kwargs.get("timeframe") == "1m":
+            value.history = pl.DataFrame()
+            value.strategy_minute_history = {sid: prepared}
+            value.input_warnings = {sid: ["无目标日 09:25–09:30 可用竞价终态，或昨收参考价不一致"]}
+        return value
+
+    partition = repo.store.data_dir / "kline_minute" / f"date={FIRST}"
+    partition.mkdir(parents=True)
+    (partition / "part.parquet").touch()
+    monkeypatch.setattr(service.screener, "build_strategy_context", context)
+    tick(service, repo, FIRST)
+    assert store.run_status(FIRST)[sid] == "error"
+    summary = next(item for item in store.summaries() if item["strategy_id"] == sid)
+    assert "竞价终态" in summary["last_error"]
+    first = datetime.combine(FIRST, leader_board.FIRST_BAR)
+    last = datetime.combine(FIRST, leader_board.LAST_ENTRY)
+    stamps = [first + timedelta(minutes=i) for i in range(int((last-first).total_seconds()/60)+1)]
+    prepared = pl.DataFrame({"symbol": [SYMBOL] * len(stamps), "datetime": stamps})
+    tick(service, repo, FIRST)
+    assert store.run_status(FIRST)[sid] == "ok"
+    assert store.picks(sid, FIRST, None, 20, 0)["total"] == 1
+
+
 def test_review_router_initializes_and_exposes_endpoints(tmp_path, monkeypatch):
     app = FastAPI()
     app.state.repo = Repo(tmp_path)

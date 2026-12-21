@@ -23,6 +23,7 @@ from app.services.minute_adjust import compute_ratio_pairs
 from app.services.pipeline_jobs import job_store
 from app.services.screener import ScreenerService, enriched_history_days
 from app.strategy import config as strategy_config
+from app.strategy import leader_board
 
 from .lifecycle import advance
 from .store import ReviewStore
@@ -512,7 +513,8 @@ class ReviewService:
             if timeframe == "1m"
             else None
         )
-        if minute_version == ():
+        leader_review = timeframe == "1m" and sid in leader_board.STRATEGY_IDS
+        if minute_version == () and not leader_review:
             raise ValueError("等待当日全市场分钟K同步")
         context = self.screener.build_strategy_context(
             self.engine,
@@ -523,7 +525,34 @@ class ReviewService:
             overrides_map=overrides_map,
             current=current,
         )
-        if timeframe == "1m":
+        if leader_review:
+            # The board strategies use an auction-qualified candidate frame, not
+            # the generic full-market context.history or its afternoon coverage.
+            history = context.strategy_minute_history.get(sid)
+            notes = context.input_warnings.get(sid, [])
+            if history is None or history.is_empty():
+                if "前收连板、换手、主线或市场宽度条件未满足" not in notes:
+                    raise ValueError("；".join(notes) or "等待打板策略专属竞价及分钟K输入")
+                # The verified prior-session filter had no eligible candidates.
+                return revision, rules, self.engine.run(sid, context, params=params, overrides=overrides)
+            if minute_version == () or not {"symbol", "datetime"} <= set(history.columns):
+                raise ValueError("缺少目标交易日原价分钟K")
+            history = history.filter(pl.col("datetime").dt.date() == day)
+            start = datetime.combine(day, leader_board.FIRST_BAR)
+            end = datetime.combine(day, leader_board.LAST_ENTRY)
+            expected = int((end - start).total_seconds() / 60) + 1
+            counts = history.filter(pl.col("datetime").is_between(start, end)).group_by("symbol").agg(
+                pl.col("datetime").n_unique().alias("count")
+            )
+            if history.is_empty() or counts.height != history["symbol"].n_unique() or counts.filter(pl.col("count") < expected).height:
+                raise ValueError("打板候选的有效入场时段分钟K覆盖不足")
+            if sid in leader_board.FLOW_STRATEGIES:
+                if "historical_cum_lots" not in history.columns or not history["historical_cum_lots"].is_not_null().any():
+                    raise ValueError("；".join(notes) or "缺少打板量能基准")
+                if params.get("require_orderflow") and ("active_delta_pct" not in history.columns or not history["active_delta_pct"].is_not_null().any()):
+                    raise ValueError("；".join(notes) or "缺少可核验的逐笔主动买卖方向")
+            context = replace(context, strategy_minute_history={**context.strategy_minute_history, sid: history})
+        elif timeframe == "1m":
             history = context.history
             if history is None or history.is_empty() or "datetime" not in history.columns:
                 raise ValueError("等待当日全市场分钟K同步")
