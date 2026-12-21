@@ -15,7 +15,7 @@ from tivelo_contracts.errors import TiveloError
 from tivelo_market_cn.calendar import CNCalendar
 from tivelo_market_cn.presets import compile_calendar, installed_calendar_presets
 
-from app.custom.paper_execution.snapshot import RISK_FIELDS, definition_revision
+from app.custom.paper_execution.snapshot import RISK_FIELDS, WJ_STRATEGY_LIMITS, definition_revision
 from app.market_time import CN_TZ
 from app.services import preferences, screener_work, strategy_run_queue
 from app.services.daily_health import DailyIntegrityError
@@ -53,14 +53,16 @@ def _calendar(year: int) -> CNCalendar | None:
 
 
 def _timeframe(meta: dict) -> str | None:
-    if meta.get("screener_only") or "stock" not in meta.get("asset_types", ["stock"]):
-        return None
-    if meta.get("paper_close_confirmed_only"):
+    if "stock" not in meta.get("asset_types", ["stock"]):
         return None
     timeframes = meta.get("timeframes", ["1d"])
     if meta.get("execution_backend") == "minute_filter":
         return "1m" if "1m" in timeframes else None
     return "1d" if "1d" in timeframes else None
+
+
+def _review_mode(meta: dict) -> str:
+    return "observation" if meta.get("screener_only") or meta.get("paper_close_confirmed_only") else "trade"
 
 
 def _rules(strategy, overrides: dict) -> dict:
@@ -137,6 +139,8 @@ class ReviewService:
         self.data_dir = Path(repo.store.data_dir)
         self.screener = ScreenerService(repo)
         self.message: str | None = None
+        self.target_date: date | None = None
+        self.collecting = False
 
     def summaries(self) -> dict:
         saved = {item["strategy_id"]: item for item in self.store.summaries()}
@@ -160,14 +164,12 @@ class ReviewService:
                 ("last_run_date", "last_run_status", "last_error", "win_rate", "avg_return")
             )
             timeframe = _timeframe(meta)
+            mode = _review_mode(meta)
             message = item.get("last_error")
             if timeframe is None:
-                if meta.get("screener_only"):
-                    message = "该策略仅用于选股观察"
-                elif meta.get("paper_close_confirmed_only"):
-                    message = "该策略的开盘价格约束由模拟盘验证"
-                else:
-                    message = "该策略的资产类型或周期暂不支持复盘"
+                message = "该策略的资产类型或周期暂不支持复盘"
+            elif mode == "observation" and not message:
+                message = "专属执行或观察策略，记录候选及参考收益"
             active.append(
                 item
                 | {
@@ -175,6 +177,7 @@ class ReviewService:
                     "name": meta.get("name") or sid,
                     "availability": "ready" if timeframe else "unsupported",
                     "timeframe": timeframe,
+                    "review_mode": mode,
                     "message": message,
                 }
             )
@@ -183,8 +186,23 @@ class ReviewService:
             for item in saved.values()
         )
         seen = self.store.observed_through()
+        tracked = {item["strategy_id"] for item in active if item["availability"] == "ready"}
+        statuses = self.store.run_status(self.target_date) if self.target_date else {}
+        counts = self.store.run_pick_counts(self.target_date) if self.target_date else {}
+        completed = sum(statuses.get(sid) == "ok" for sid in tracked)
+        failed = sum(statuses.get(sid) == "error" for sid in tracked)
+        for item in active:
+            sid = item["strategy_id"]
+            if self.target_date and sid in tracked:
+                item["target_run_status"] = statuses.get(sid)
+                item["target_pick_count"] = counts.get(sid, 0) if statuses.get(sid) == "ok" else None
         return {
             "as_of": seen.isoformat() if seen else None,
+            "target_date": self.target_date.isoformat() if self.target_date else None,
+            "collecting": self.collecting,
+            "coverage": {"total": len(tracked), "completed": completed, "failed": failed,
+                         "waiting": len(tracked) - completed - failed,
+                         "with_picks": sum(counts.get(sid, 0) > 0 for sid in tracked)},
             "message": self.message,
             "strategies": active,
         }
@@ -210,6 +228,12 @@ class ReviewService:
         schedule = preferences.get_pipeline_schedule()
         close = max(_FIRST_CLOSE, time(schedule["hour"], schedule["minute"]))
         cutoff = today if now.time() >= close else today - timedelta(days=1)
+        latest = self.repo.latest_enriched_date()
+        target = latest if latest and latest <= cutoff else None
+        if latest and latest > cutoff and hasattr(self.repo, "execute_one"):
+            row = self.repo.execute_one("SELECT max(date) FROM kline_daily WHERE date <= ?", [cutoff])
+            target = row[0] if row and isinstance(row[0], date) else None
+        self.target_date = target if target and target >= self.store.activated_on else None
         if quote_status.get("paused"):
             self.message = "等待盘后行情同步完成"
             return
@@ -226,23 +250,21 @@ class ReviewService:
                     return
             day += timedelta(days=1)
 
-        # A newly registered strategy or a transient strategy error may still be captured
-        # today after other strategies have already completed the daily observation pass.
-        if cursor == today and not self.stopping.is_set():
-            self._process(today, today, cursor, quote_status, advance_cursor=False)
+        # Revisit the latest confirmed session, including weekends/restarts. Only
+        # absent or failed runs are collected; successful runs remain immutable.
+        if self.target_date and cursor == self.target_date and not self.stopping.is_set():
+            self._process(self.target_date, today, cursor, quote_status, advance_cursor=False)
 
     def _process(self, day, today, cursor, quote_status, *, advance_cursor: bool) -> bool:
-        capture = {}
-        if day == today:
-            status = self.store.run_status(day)
-            capture = {
-                meta["id"]: meta
-                for meta in self.engine.list_strategies()
-                if _timeframe(meta) and status.get(meta["id"]) != "ok"
-            }
+        status = self.store.run_status(day)
+        capture = {
+            meta["id"]: meta
+            for meta in self.engine.list_strategies()
+            if _timeframe(meta) and status.get(meta["id"]) != "ok"
+        }
         active = self.store.active_before(day) if advance_cursor else []
         if not capture and not active:
-            if day < today and advance_cursor:
+            if advance_cursor:
                 return self.store.save_day(day, [], expected_previous=cursor)
             return True
         if (
@@ -255,9 +277,10 @@ class ReviewService:
             self.message = "等待当日全市场收盘行情确认"
             return False
 
+        self.collecting = True
         try:
             with strategy_run_queue.MANAGER.execution():
-                self._collect(day, capture, active, cursor, advance_cursor=advance_cursor)
+                self._collect(day, capture, active, cursor, advance_cursor=advance_cursor, reconstructed=day < today)
         except AwaitingDailyDataError as exc:
             self.message = f"{day.isoformat()} {exc}"
             return False
@@ -267,10 +290,12 @@ class ReviewService:
         except screener_work.WorkBusyError as exc:
             self.message = str(exc)
             return False
+        finally:
+            self.collecting = False
         self.message = None
         return True
 
-    def _collect(self, day, capture, active, cursor, *, advance_cursor: bool) -> None:
+    def _collect(self, day, capture, active, cursor, *, advance_cursor: bool, reconstructed: bool = False) -> None:
         if self.stopping.is_set():
             return
         identity = screener_work.hard_identity(self.repo, self.engine, "stock")
@@ -288,7 +313,7 @@ class ReviewService:
             if not self.engine.has(sid):
                 continue
             try:
-                timeframe = _timeframe(capture[sid]) if sid in capture else "1d"
+                timeframe = _timeframe(capture[sid]) if sid in capture else _timeframe(self.engine.get(sid).meta) or "1d"
                 evaluations[sid] = self._evaluate(sid, day, current, available_history, timeframe)
             except (ValueError, pl.exceptions.PolarsError) as exc:
                 failures[sid] = str(exc)[:500]
@@ -342,8 +367,7 @@ class ReviewService:
             raise AwaitingDailyDataError("行情刚刚更新，等待重算")
         if self.stopping.is_set():
             return
-        if advance_cursor and not self.store.save_day(day, updates, expected_previous=cursor):
-            return
+        signal_prices = dict(current.select("symbol", "raw_close").iter_rows())
         for sid, meta in capture.items():
             if self.stopping.is_set():
                 return
@@ -353,6 +377,11 @@ class ReviewService:
                 self.store.save_run(day, sid, name, "", [], error=failures.get(sid, "策略不可用"))
                 continue
             revision, rules, result = evaluated
+            rules = dict(rules, reconstructed=reconstructed)
+            observation_only = _review_mode(meta) == "observation"
+            if observation_only:
+                horizon = rules.get("max_hold_days") or WJ_STRATEGY_LIMITS.get(sid, {}).get("max_hold_days") or 5
+                rules.update(observation_only=True, observation_days=horizon, native_exit=False, exit_signals=[])
             picks = {
                 symbol: {
                     "symbol": symbol,
@@ -363,7 +392,18 @@ class ReviewService:
                 for row in result.rows
                 if (symbol := row.get("symbol"))
             }
+            if observation_only:
+                for symbol, pick in picks.items():
+                    price = signal_prices.get(symbol)
+                    if price is None or not math.isfinite(price) or price <= 0:
+                        pick.update(status="unfilled", issue="信号日参考价格缺失", exit_reason="observation_unavailable")
+                    else:
+                        pick.update(status="observing", entry_date=day.isoformat(), entry_price=price,
+                                    last_date=day.isoformat(), last_price=price, entry_scale=1.0,
+                                    peak_price=price, return_pct=0.0)
             self.store.save_run(day, sid, name, revision, list(picks.values()))
+        if advance_cursor:
+            self.store.save_day(day, updates, expected_previous=cursor)
 
     def _market(self, day: date, active: list[dict]) -> tuple[pl.DataFrame, dict]:
         if (self.repo.latest_enriched_date() or date.min) < day:

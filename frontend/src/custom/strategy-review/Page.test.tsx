@@ -9,6 +9,7 @@ import { QK } from '@/lib/queryKeys'
 vi.mock('@/lib/api', () => ({
   api: {
     strategyReviewStrategies: vi.fn(),
+    strategyReviewRefresh: vi.fn(),
     strategyReviewPicks: vi.fn(),
     strategyReviewObservations: vi.fn(),
   },
@@ -24,6 +25,7 @@ const strategy: StrategyReviewStrategy = {
   strategy_id: 'daily_breakout',
   name: '日线突破',
   availability: 'ready',
+  review_mode: 'trade',
   message: null,
   last_run_date: '2026-11-30',
   last_run_status: 'ok',
@@ -83,14 +85,17 @@ const observation: StrategyReviewObservation = {
   event: 'max_hold',
 }
 
-function setup({ strategies = [strategy], total = 1 }: { strategies?: StrategyReviewStrategy[]; total?: number } = {}) {
+function setup({ strategies = [strategy], total = 1, overview }: {
+  strategies?: StrategyReviewStrategy[]; total?: number
+  overview?: { as_of: string; target_date: string; collecting: boolean; coverage: { total: number; completed: number; failed: number; waiting: number; with_picks: number } }
+} = {}) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const host = document.createElement('div')
   document.body.append(host)
   const root = createRoot(host)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })
   const filters = { strategy_id: undefined, signal_date: undefined, status: undefined, limit: 50, offset: 0 }
-  client.setQueryData(QK.strategyReviewStrategies, { as_of: '2026-11-30', strategies })
+  client.setQueryData(QK.strategyReviewStrategies, { as_of: '2026-11-30', strategies, ...overview })
   client.setQueryData(QK.strategyReviewPicks(filters), { items: [pick], total })
   return {
     host,
@@ -113,6 +118,7 @@ function setup({ strategies = [strategy], total = 1 }: { strategies?: StrategyRe
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(api.strategyReviewStrategies).mockResolvedValue({ as_of: '2026-11-30', strategies: [strategy] })
+  vi.mocked(api.strategyReviewRefresh).mockResolvedValue({ status: 'queued' })
   vi.mocked(api.strategyReviewPicks).mockResolvedValue({ items: [pick], total: 1 })
   vi.mocked(api.strategyReviewObservations).mockResolvedValue({ items: [observation] })
 })
@@ -191,6 +197,41 @@ it('shows strategy win rate and daily tracking, loading observations only when e
     expect(api.strategyReviewObservations).toHaveBeenCalledWith(pick.id)
     expect(ui.host.textContent).toContain('达到持有期限')
     expect(ui.host.textContent).not.toContain('max_hold')
+  } finally {
+    await ui.dispose()
+  }
+})
+
+it('shows review coverage, separates observations, and queues latest-day completion', async () => {
+  const observationStrategy: StrategyReviewStrategy = {
+    ...strategy, strategy_id: 'observe_me', name: '观察策略', review_mode: 'observation',
+    observation_count: 4, reconstructed_count: 1,
+  }
+  vi.mocked(api.strategyReviewStrategies).mockResolvedValue({
+    as_of: '2026-11-30', target_date: '2026-12-01', collecting: false,
+    coverage: { total: 2, completed: 2, failed: 0, waiting: 0, with_picks: 1 },
+    strategies: [strategy, observationStrategy],
+  })
+  const ui = setup({ strategies: [strategy, observationStrategy], overview: {
+    as_of: '2026-11-30', target_date: '2026-12-01', collecting: false,
+    coverage: { total: 2, completed: 2, failed: 0, waiting: 0, with_picks: 1 },
+  } })
+  try {
+    await ui.render()
+    expect(ui.host.textContent).toContain('完成 2/2')
+    expect(ui.host.textContent).toContain('观察策略')
+    expect(ui.host.textContent).toContain('历史补录')
+    const mode = ui.host.querySelector<HTMLSelectElement>('[aria-label="复盘策略类型"]')!
+    await act(async () => {
+      mode.value = 'observation'
+      mode.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(ui.host.textContent).toContain('观察策略')
+    const strategyTable = ui.host.querySelector<HTMLTableElement>('table[aria-labelledby="strategy-performance-title"]')!
+    expect(strategyTable.textContent).not.toContain('日线突破')
+    const supplement = Array.from(ui.host.querySelectorAll('button')).find(button => button.textContent?.includes('补录最近交易日'))!
+    await ui.click(supplement)
+    expect(api.strategyReviewRefresh).toHaveBeenCalledOnce()
   } finally {
     await ui.dispose()
   }

@@ -26,6 +26,8 @@ _PUBLIC_FIELDS = (
     "return_pct",
     "issue",
     "rules",
+    "observation_only",
+    "reconstructed",
     "stop_price",
     "target_price",
 )
@@ -180,7 +182,10 @@ class ReviewStore:
                 status TEXT NOT NULL CHECK (status IN ('pending', 'observing', 'closed', 'unfilled')),
                 payload_json TEXT NOT NULL,
                 eligible_return REAL GENERATED ALWAYS AS (
-                    CASE WHEN status = 'closed' AND NOT coalesce(json_extract(payload_json, '$.signal_gap'), 0)
+                    CASE WHEN status = 'closed'
+                              AND NOT coalesce(json_extract(payload_json, '$.rules.observation_only'), 0)
+                              AND NOT coalesce(json_extract(payload_json, '$.rules.reconstructed'), 0)
+                              AND NOT coalesce(json_extract(payload_json, '$.signal_gap'), 0)
                               AND json_type(payload_json, '$.return_pct') IN ('integer', 'real')
                          THEN json_extract(payload_json, '$.return_pct') END
                 ) STORED,
@@ -232,6 +237,16 @@ class ReviewStore:
                 (run_date,),
             ).fetchall()
         return {row["strategy_id"]: row["status"] for row in rows}
+
+    def run_pick_counts(self, day: date) -> dict[str, int]:
+        """Return unique saved picks per strategy for one signal day."""
+        run_date = _day(day, "day")
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT strategy_id, COUNT(*) AS picks FROM picks WHERE signal_date = ? GROUP BY strategy_id",
+                (run_date,),
+            ).fetchall()
+        return {str(row["strategy_id"]): int(row["picks"]) for row in rows}
 
     def save_run(
         self,
@@ -416,23 +431,51 @@ class ReviewStore:
                         count(*) FILTER (WHERE status = 'observing') AS observing,
                         count(*) FILTER (WHERE status = 'closed') AS closed,
                         count(*) FILTER (WHERE status = 'unfilled') AS unfilled,
-                        count(*) FILTER (WHERE status = 'closed' AND eligible_return IS NULL) AS incomplete,
-                        count(*) FILTER (WHERE eligible_return > 0) AS wins,
-                        count(*) FILTER (WHERE eligible_return < 0) AS losses,
-                        count(*) FILTER (WHERE eligible_return = 0) AS flat,
-                        avg(eligible_return) AS avg_return,
-                        1.0 * count(*) FILTER (WHERE eligible_return > 0) / nullif(count(eligible_return), 0) AS win_rate
+                        count(*) FILTER (WHERE coalesce(json_extract(payload_json, '$.rules.observation_only'), 0)) AS observation_count,
+                        count(*) FILTER (WHERE coalesce(json_extract(payload_json, '$.rules.reconstructed'), 0)) AS reconstructed_count,
+                        count(*) FILTER (WHERE status = 'closed' AND
+                            NOT coalesce(json_extract(payload_json, '$.rules.observation_only'), 0) AND
+                            NOT coalesce(json_extract(payload_json, '$.rules.reconstructed'), 0) AND
+                            (coalesce(json_extract(payload_json, '$.signal_gap'), 0) OR
+                             coalesce(json_type(payload_json, '$.return_pct'), 'missing') NOT IN ('integer', 'real'))) AS incomplete,
+                        count(*) FILTER (WHERE NOT coalesce(json_extract(payload_json, '$.rules.observation_only'), 0) AND
+                            NOT coalesce(json_extract(payload_json, '$.rules.reconstructed'), 0) AND eligible_return > 0) AS wins,
+                        count(*) FILTER (WHERE NOT coalesce(json_extract(payload_json, '$.rules.observation_only'), 0) AND
+                            NOT coalesce(json_extract(payload_json, '$.rules.reconstructed'), 0) AND eligible_return < 0) AS losses,
+                        count(*) FILTER (WHERE NOT coalesce(json_extract(payload_json, '$.rules.observation_only'), 0) AND
+                            NOT coalesce(json_extract(payload_json, '$.rules.reconstructed'), 0) AND eligible_return = 0) AS flat,
+                        avg(CASE WHEN NOT coalesce(json_extract(payload_json, '$.rules.observation_only'), 0) AND
+                            NOT coalesce(json_extract(payload_json, '$.rules.reconstructed'), 0) THEN eligible_return END) AS avg_return,
+                        1.0 * count(*) FILTER (WHERE NOT coalesce(json_extract(payload_json, '$.rules.observation_only'), 0) AND
+                            NOT coalesce(json_extract(payload_json, '$.rules.reconstructed'), 0) AND eligible_return > 0) /
+                            nullif(count(CASE WHEN NOT coalesce(json_extract(payload_json, '$.rules.observation_only'), 0) AND
+                                NOT coalesce(json_extract(payload_json, '$.rules.reconstructed'), 0) THEN eligible_return END), 0) AS win_rate
                     FROM picks GROUP BY strategy_id
+                ), observation_results AS (
+                    SELECT strategy_id, count(*) AS observation_settled,
+                        avg(json_extract(payload_json, '$.return_pct')) AS observation_avg_return,
+                        1.0 * count(*) FILTER (WHERE json_extract(payload_json, '$.return_pct') > 0)
+                            / count(*) AS observation_up_rate
+                    FROM picks WHERE status = 'closed'
+                        AND coalesce(json_extract(payload_json, '$.rules.observation_only'), 0)
+                        AND NOT coalesce(json_extract(payload_json, '$.data_gap'), 0)
+                        AND json_type(payload_json, '$.return_pct') IN ('integer', 'real')
+                    GROUP BY strategy_id
                 )
                 SELECT r.strategy_id, r.strategy_name AS name, r.run_date AS last_run_date,
                     r.status AS last_run_status, r.error AS last_error,
                     coalesce(t.total, 0) AS total, coalesce(t.pending, 0) AS pending,
                     coalesce(t.observing, 0) AS observing, coalesce(t.closed, 0) AS closed,
                     coalesce(t.unfilled, 0) AS unfilled, coalesce(t.incomplete, 0) AS incomplete,
+                    coalesce(t.observation_count, 0) AS observation_count,
+                    coalesce(t.reconstructed_count, 0) AS reconstructed_count,
                     coalesce(t.wins, 0) AS wins, coalesce(t.losses, 0) AS losses, coalesce(t.flat, 0) AS flat,
-                    t.avg_return, t.win_rate
+                    t.avg_return, t.win_rate,
+                    coalesce(o.observation_settled, 0) AS observation_settled,
+                    o.observation_avg_return, o.observation_up_rate
                 FROM latest JOIN runs r USING (strategy_id, run_date)
                 LEFT JOIN totals t USING (strategy_id)
+                LEFT JOIN observation_results o USING (strategy_id)
                 ORDER BY r.run_date DESC, r.strategy_id
             """).fetchall()
         return [dict(row) for row in rows]

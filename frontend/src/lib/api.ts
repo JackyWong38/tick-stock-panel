@@ -553,6 +553,7 @@ export interface StrategyReviewStrategy {
   strategy_id: string
   name: string
   availability: 'ready' | 'unsupported' | 'archived'
+  review_mode?: 'trade' | 'observation'
   timeframe?: '1d' | '1m' | null
   message: string | null
   last_run_date: string | null
@@ -568,6 +569,31 @@ export interface StrategyReviewStrategy {
   flat: number
   win_rate: number | null
   avg_return: number | null
+  observation_count?: number
+  observation_settled?: number
+  observation_avg_return?: number | null
+  observation_up_rate?: number | null
+  reconstructed_count?: number
+  observation_days?: number | null
+  target_run_status?: 'ok' | 'error' | null
+  target_pick_count?: number | null
+}
+
+export interface StrategyReviewCoverage {
+  total: number
+  completed: number
+  failed: number
+  waiting: number
+  with_picks: number
+}
+
+export interface StrategyReviewOverview {
+  as_of: string | null
+  target_date?: string | null
+  collecting?: boolean
+  coverage?: StrategyReviewCoverage
+  message?: string | null
+  strategies: StrategyReviewStrategy[]
 }
 
 export interface StrategyReviewRules {
@@ -579,6 +605,9 @@ export interface StrategyReviewRules {
   trailing_take_profit_drawdown: number | null
   exit_signals: string[]
   native_exit?: boolean
+  observation_only?: boolean
+  observation_days?: number
+  reconstructed?: boolean
 }
 
 export interface StrategyReviewPick {
@@ -5417,9 +5446,11 @@ export const api = {
 
   // ===== 策略复盘 =====
   strategyReviewStrategies: () =>
-    request<{ as_of: string | null; message?: string | null; strategies: StrategyReviewStrategy[] }>(
+    request<StrategyReviewOverview>(
       '/api/custom/strategy-review/strategies', { quiet: true },
     ),
+  strategyReviewRefresh: () =>
+    request<{ status: 'queued' }>('/api/custom/strategy-review/refresh', { method: 'POST', quiet: true }),
 
   strategyReviewPicks: (filters: {
     strategy_id?: string

@@ -193,6 +193,55 @@ def test_missing_market_data_and_failed_strategies_retry_without_duplicate_picks
     assert [sid for sid, *_ in engine.calls] == ["failed", "first", "failed"]
 
 
+def test_observation_strategies_are_captured_without_simulated_entry(review):
+    service, repo, engine, store = review
+    engine.add("observer", max_hold_days=2)
+    engine.get("observer").meta["screener_only"] = True
+    engine.add("auction", max_hold_days=2)
+    engine.get("auction").meta["paper_close_confirmed_only"] = True
+    tick(service, repo, FIRST)
+    assert store.run_status(FIRST) == {"auction": "ok", "first": "ok", "observer": "ok"}
+    record = store.picks("observer", FIRST, None, 20, 0)["items"][0]
+    assert record["status"] == "observing"
+    assert record["entry_date"] == FIRST.isoformat()
+    assert record["entry_price"] == 10
+    assert record["rules"]["observation_only"] is True
+    tick(service, repo, SECOND)
+    tick(service, repo, THIRD)
+    record = store.picks("observer", FIRST, None, 20, 0)["items"][0]
+    assert record["status"] == "closed"
+    assert record["exit_reason"] == "observation_complete"
+    assert record["return_pct"] == pytest.approx(.1)
+    summary = next(item for item in service.summaries()["strategies"] if item["strategy_id"] == "observer")
+    assert summary["availability"] == "ready" and summary["review_mode"] == "observation"
+    assert summary["wins"] == 0 and summary["win_rate"] is None
+    assert summary["observation_settled"] == 1 and summary["observation_up_rate"] == 1
+    assert summary["observation_avg_return"] == pytest.approx(.1)
+
+
+def test_revisits_latest_confirmed_day_after_restart_and_catches_missed_sessions(review):
+    service, repo, engine, store = review
+    tick(service, repo, SECOND)
+    assert store.run_status(FIRST)["first"] == "ok"
+    assert store.picks("first", FIRST, None, 20, 0)["items"][0]["rules"]["reconstructed"] is True
+    engine.add("late", max_hold_days=2)
+    service.tick(datetime.combine(THIRD, time(8), tzinfo=CN_TZ), {})
+    assert store.run_status(SECOND)["late"] == "ok"
+    assert store.picks("late", SECOND, None, 20, 0)["total"] == 1
+    coverage = service.summaries()["coverage"]
+    assert coverage == {"total": 2, "completed": 2, "failed": 0, "waiting": 0, "with_picks": 2}
+    service.tick(datetime.combine(THIRD, time(8), tzinfo=CN_TZ), {})
+    assert store.picks("late", SECOND, None, 20, 0)["total"] == 1
+
+
+def test_completed_empty_run_advances_cursor_after_interrupted_collection(review):
+    service, repo, engine, store = review
+    store.save_run(FIRST, "first", "First", "revision", [])
+    tick(service, repo, FIRST)
+    assert store.observed_through() == FIRST
+    assert engine.calls == []
+
+
 def test_persisted_close_pipeline_allows_capture_after_realtime_service_restarts(
     review, monkeypatch
 ):
@@ -242,7 +291,7 @@ def test_minute_strategy_rejects_fallback_and_accepts_confirmed_same_day_bars(re
     assert store.picks("minute", SECOND, None, 20, 0)["total"] == 1
 
 
-def test_review_router_initializes_and_exposes_read_only_endpoints(tmp_path, monkeypatch):
+def test_review_router_initializes_and_exposes_endpoints(tmp_path, monkeypatch):
     app = FastAPI()
     app.state.repo = Repo(tmp_path)
     app.state.strategy_engine = Engine()
@@ -256,6 +305,7 @@ def test_review_router_initializes_and_exposes_read_only_endpoints(tmp_path, mon
         prefix = "/api/custom/strategy-review"
         payload = client.get(f"{prefix}/strategies").json()
         assert payload["strategies"][0]["strategy_id"] == "demo"
+        assert client.post(f"{prefix}/refresh").json() == {"status": "queued"}
         assert client.get(f"{prefix}/picks", params={"limit": 10}).json() == {
             "items": [],
             "total": 0,

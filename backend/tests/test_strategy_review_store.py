@@ -213,6 +213,28 @@ def test_summaries_exclude_signal_gaps_from_settled_performance(tmp_path):
     assert summary["avg_return"] == pytest.approx((0.1 - 0.05 + 0.0) / 3)
 
 
+def test_observation_and_reconstructed_picks_remain_visible_but_exclude_trade_stats(tmp_path):
+    store = ReviewStore(tmp_path, date(2026, 1, 2))
+    day = date(2026, 3, 5)
+    store.save_run(day, "alpha", "Alpha", "rev-1", [
+        {"symbol": "TRADE", "status": "closed", "return_pct": .1},
+        {"symbol": "OBS", "status": "closed", "return_pct": .4,
+         "rules": {"observation_only": True, "observation_days": 5}},
+        {"symbol": "OLD", "status": "closed", "return_pct": -.2,
+         "rules": {"reconstructed": True}},
+    ])
+    summary = store.summaries()[0]
+    assert summary["total"] == 3
+    assert summary["observation_count"] == 1
+    assert summary["reconstructed_count"] == 1
+    assert summary["wins"] == 1 and summary["losses"] == 0
+    assert summary["win_rate"] == 1
+    assert summary["avg_return"] == pytest.approx(.1)
+    assert store.run_pick_counts(day) == {"alpha": 3}
+    visible = store.picks(None, None, None, 10, 0)["items"]
+    assert {row["symbol"] for row in visible} == {"TRADE", "OBS", "OLD"}
+
+
 def test_unknown_schema_fails_closed(tmp_path):
     database = tmp_path / "user_data/extensions/strategy_review/review.sqlite3"
     database.parent.mkdir(parents=True)

@@ -87,6 +87,27 @@ def test_pending_entry_fills_next_open_and_does_not_mutate_input():
     }
 
 
+def test_observation_only_uses_signal_close_and_closes_after_requested_window():
+    pick = _pick(status="observing", rules={"observation_only": True, "observation_days": 2},
+                 signal_date="2026-12-01", entry_date="2026-12-01", entry_price=10.0,
+                 last_date="2026-12-01", last_price=10.0, hold_days=0)
+    first, obs1 = advance(pick, "2026-12-02", _bar(10.1, 10.4, 10.0, 10.2, up=10.2), signal_exit=True)
+    assert first["status"] == "observing"
+    assert first["hold_days"] == 1
+    assert first["return_pct"] == pytest.approx(.02)
+    assert first["exit_date"] is None
+    assert obs1["event"] == "observation"
+    assert obs1["stop_price"] is None and obs1["target_price"] is None
+
+    closed, obs2 = advance(first, "2026-12-03", _bar(10.2, 10.5, 10.1, 10.4), signal_exit=True)
+    assert closed["status"] == "closed"
+    assert closed["hold_days"] == 2
+    assert closed["exit_reason"] == "observation_complete"
+    assert closed["exit_price"] == 10.4
+    assert closed["return_pct"] == pytest.approx(.04)
+    assert obs2["event"] == "observation_complete"
+
+
 @pytest.mark.parametrize(
     ("bar", "reason"),
     [

@@ -22,17 +22,20 @@ logger = logging.getLogger(__name__)
 
 def build_router() -> APIRouter:
     service: ReviewService | None = None
+    wake: threading.Event | None = None
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal service
+        nonlocal service, wake
         stopping = threading.Event()
+        requested = threading.Event()
         thread = None
         try:
             repo = app.state.repo
             store = ReviewStore(Path(repo.store.data_dir), cn_now().date())
             active = ReviewService(repo, app.state.strategy_engine, store, stopping)
             service = active
+            wake = requested
 
             def run():
                 # Only one collector scans the market, even with multiple serving processes.
@@ -44,7 +47,8 @@ def build_router() -> APIRouter:
                                 try:
                                     lease.execute("BEGIN EXCLUSIVE")
                                 except sqlite3.OperationalError:
-                                    stopping.wait(90)
+                                    requested.wait(90)
+                                    requested.clear()
                                     continue
                                 acquired = True
                             try:
@@ -52,7 +56,8 @@ def build_router() -> APIRouter:
                                 active.tick(cn_now(), quotes.status() if quotes else {})
                             except Exception:
                                 logger.exception("strategy review worker failed")
-                            stopping.wait(90)
+                            requested.wait(90)
+                            requested.clear()
                     finally:
                         if acquired:
                             lease.rollback()
@@ -65,9 +70,11 @@ def build_router() -> APIRouter:
             yield
         finally:
             stopping.set()
+            requested.set()
             if thread is not None:
                 thread.join(timeout=3)
             service = None
+            wake = None
 
     router = APIRouter(
         prefix="/api/custom/strategy-review", tags=["strategy-review"], lifespan=lifespan
@@ -81,6 +88,14 @@ def build_router() -> APIRouter:
     @router.get("/strategies")
     def strategies() -> dict:
         return get_service().summaries()
+
+    @router.post("/refresh")
+    def refresh() -> dict:
+        get_service()
+        if wake is None:
+            raise HTTPException(503, "策略复盘采集器尚未就绪")
+        wake.set()
+        return {"status": "queued"}
 
     @router.get("/picks")
     def picks(

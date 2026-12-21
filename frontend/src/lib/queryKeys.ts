@@ -215,6 +215,7 @@ export const QK = {
 
   // 策略复盘 (查询参数进入 key, 避免跨策略/日期/状态显示旧结果)
   strategyReviewStrategies: ['strategy-review', 'strategies'] as const,
+  strategyReviewRefresh: ['strategy-review', 'refresh'] as const,
   strategyReviewPicks: (filters: {
     strategy_id?: string
     signal_date?: string

@@ -40,6 +40,9 @@ def advance(
     if last_day is not None and current_day <= last_day:
         return state, None
 
+    if (state.get("rules") or {}).get("observation_only") is True:
+        return _advance_observation(state, day, bar)
+
     if status == "pending":
         if isinstance(bar, dict) and bar.get("suspended") is True:
             state.update(
@@ -166,6 +169,43 @@ def advance(
     observation = _observation(day, prices, state["return_pct"], state, "hold")
     _queue_close_exit(state, day, signal_exit, observation)
     return state, observation
+
+
+def _advance_observation(state: dict, day: str, bar: dict | None) -> tuple[dict, dict | None]:
+    """Track a signal-day close reference through a finite close-to-close window."""
+    if state.get("status") != "observing":
+        return state, None
+    prices = _valid_bar(bar)
+    if prices is None:
+        if isinstance(bar, dict) and bar.get("suspended") is True:
+            state["issue"] = f"{day} 停牌，未计入观察天数"
+            return state, {"date": day, "event": "observation_suspended"}
+        state["data_gap"] = True
+        state["issue"] = f"{day} 观察期日线缺失或无效，该样本不计入交易胜率"
+        return state, {"date": day, "event": "observation_missing_bar"}
+    reference = _price(state.get("entry_price"))
+    signal_date = _optional_day(state.get("signal_date"))
+    window = _positive_int((state.get("rules") or {}).get("observation_days"))
+    if reference is None or signal_date is None or window is None:
+        state["issue"] = f"{day} 观察样本缺少收盘参考价、信号日期或有效观察期限"
+        return state, None
+
+    state["hold_days"] = int(state.get("hold_days") or 0) + 1
+    state["last_date"] = day
+    state["last_price"] = prices["close"]
+    state["return_pct"] = (prices["close"] * prices["scale"]) / reference - 1
+    state["issue"] = None
+    event = "observation"
+    if state["hold_days"] >= window:
+        state.update(status="closed", exit_date=day, exit_price=prices["close"],
+                     exit_reason="observation_complete")
+        event = "observation_complete"
+    return state, {
+        "date": day, "open": prices["open"], "high": prices["high"],
+        "low": prices["low"], "close": prices["close"],
+        "return_pct": state["return_pct"], "stop_price": None,
+        "target_price": None, "event": event,
+    }
 
 
 def _queue_close_exit(state: dict, day: str, signal_exit: bool | None, observation: dict) -> None:

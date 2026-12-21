@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity, AlertTriangle, ArrowDown, ArrowUp, CalendarDays, Check, ChevronDown,
-  ChevronsUpDown, Layers3, RefreshCw,
+  ChevronsUpDown, Layers3, RefreshCw, Search,
 } from 'lucide-react'
 import { api, type StrategyReviewObservation, type StrategyReviewPick, type StrategyReviewPickSort, type StrategyReviewPickStatus, type StrategyReviewStrategy } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
@@ -77,13 +77,15 @@ function SummaryMetric({ label, value, caption, valueClass }: {
 }
 
 function availabilityLabel(strategy: StrategyReviewStrategy) {
-  if (strategy.availability === 'unsupported') return '暂不支持'
+  if (strategy.review_mode === 'observation') return '观察型'
+  if (strategy.availability === 'unsupported') return '暂无信号口径'
   if (strategy.availability === 'archived') return '已归档'
   return strategy.timeframe === '1m' ? '分钟策略' : '日线策略'
 }
 
 function AvailabilityBadge({ strategy }: { strategy: StrategyReviewStrategy }) {
-  const tone = strategy.availability === 'unsupported' ? 'text-warning'
+  const tone = strategy.review_mode === 'observation' ? 'text-accent'
+    : strategy.availability === 'unsupported' ? 'text-warning'
     : strategy.availability === 'archived' ? 'text-muted' : 'text-secondary'
   return <span className={tone}>{availabilityLabel(strategy)}</span>
 }
@@ -156,8 +158,18 @@ function StrategyPerformanceRow({ strategy, selected, onSelect }: {
       <td className="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums">{strategy.last_run_date ?? '—'}</td>
       <td className="min-w-[130px] max-w-[260px] space-y-0.5 px-3 py-2.5 text-[10px] text-warning">
         {(strategy.message || strategy.last_run_status === 'error') && <div>{strategy.message || '最近一次策略计算未成功'}</div>}
+        {strategy.target_run_status === 'ok' && <div className="text-secondary">最近交易日命中 {strategy.target_pick_count ?? 0} 条</div>}
+        {strategy.target_run_status === null && <div>等待最近交易日计算</div>}
+        {strategy.target_run_status === undefined && strategy.last_run_status === 'ok' && strategy.total === 0 && <div>已完成计算，当日没有命中</div>}
+        {strategy.review_mode === 'observation' && <div>观察型规则：跟踪参考表现，不按实际开盘成交统计胜率</div>}
+        {(strategy.observation_count ?? 0) > 0 && <div>{strategy.observation_count} 条观察样本，单独统计参考收益</div>}
+        {(strategy.observation_settled ?? 0) > 0 && <div className="text-secondary">观察到期 {strategy.observation_settled} 条 · 上涨率 {fmtPct(strategy.observation_up_rate ?? null)} · 平均参考收益 {fmtPct(strategy.observation_avg_return ?? null)}</div>}
+        {(strategy.reconstructed_count ?? 0) > 0 && <div>{strategy.reconstructed_count} 条历史补录</div>}
         {strategy.incomplete > 0 && <div>{strategy.incomplete} 条已结束记录数据不足，未计入胜率</div>}
-        {!strategy.message && strategy.last_run_status !== 'error' && strategy.incomplete === 0 && <span className="text-muted">—</span>}
+        {strategy.last_run_status === 'error' && !strategy.message && <div>计算失败，请查看后端错误状态并重试</div>}
+        {!strategy.message && strategy.last_run_status !== 'error' && strategy.incomplete === 0
+          && !(strategy.observation_count ?? 0) && !(strategy.reconstructed_count ?? 0)
+          && strategy.review_mode !== 'observation' && strategy.last_run_status !== 'ok' && <span className="text-muted">—</span>}
       </td>
     </tr>
   )
@@ -288,6 +300,7 @@ function PickRow({ pick, expanded, onToggle }: {
   expanded: boolean
   onToggle: () => void
 }) {
+  const observationOnly = pick.rules.observation_only === true
   const entryLabel = pick.entry_price == null ? pick.status === 'pending' ? '待次日入场' : '—' : `${pick.entry_date ?? '—'} · ${fmtPrice(pick.entry_price)}`
   const latestLabel = pick.status === 'closed' ? fmtPrice(pick.exit_price) : fmtPrice(pick.last_price)
   return (
@@ -297,6 +310,12 @@ function PickRow({ pick, expanded, onToggle }: {
         <td className="max-w-[150px] px-3 py-2.5">
           <div className="truncate text-[11px] text-foreground" title={pick.strategy_name}>{pick.strategy_name}</div>
           <div className="mt-0.5 truncate font-mono text-[9px] text-muted" title={pick.strategy_id}>{pick.strategy_id}</div>
+          <div className="mt-1 flex flex-wrap gap-1">
+            <span className={cn('rounded px-1 py-0.5 text-[9px]', observationOnly ? 'bg-accent/10 text-accent' : 'bg-elevated text-muted')}>
+              {observationOnly ? '观察参考' : '交易规则'}
+            </span>
+            {pick.rules.reconstructed && <span className="rounded bg-warning/10 px-1 py-0.5 text-[9px] text-warning">历史补录</span>}
+          </div>
         </td>
         <td className="px-3 py-2.5">
           <button
@@ -313,13 +332,13 @@ function PickRow({ pick, expanded, onToggle }: {
         <td className="whitespace-nowrap px-3 py-2.5 text-[10px] text-secondary">{entryLabel}</td>
         <td className="whitespace-nowrap px-3 py-2.5 text-right">
           <div className={cn('font-mono text-[11px] font-medium tabular-nums', priceColorClass(pick.return_pct))}>{fmtPct(pick.return_pct)}</div>
-          <div className="mt-0.5 text-[9px] text-muted">{latestLabel}{pick.status === 'closed' ? ' 退出' : ' 最新'}</div>
+          <div className="mt-0.5 text-[9px] text-muted">{observationOnly ? '参考收益' : '毛收益'} · {latestLabel}{pick.status === 'closed' ? ' 退出' : ' 最新'}</div>
         </td>
         <td className="px-3 py-2.5 text-right font-mono text-[10px] tabular-nums text-secondary">{fmtPrice(pick.stop_price)}</td>
         <td className="px-3 py-2.5 text-right font-mono text-[10px] tabular-nums text-secondary">{fmtPrice(pick.target_price)}</td>
         <td className="whitespace-nowrap px-3 py-2.5 text-right">
           <div className="font-mono text-[11px] tabular-nums text-foreground">{pick.hold_days}</div>
-          <div className="text-[9px] text-muted">交易日</div>
+          <div className="text-[9px] text-muted">{observationOnly ? '观察日' : '交易日'}</div>
         </td>
         <td className="px-2 py-2.5 text-right">
           <button
@@ -339,7 +358,10 @@ function PickRow({ pick, expanded, onToggle }: {
 }
 
 export function StrategyReviewPage() {
+  const qc = useQueryClient()
   const [strategyId, setStrategyId] = useState('')
+  const [strategySearch, setStrategySearch] = useState('')
+  const [reviewMode, setReviewMode] = useState<'' | 'trade' | 'observation'>('')
   const [signalDate, setSignalDate] = useState('')
   const [status, setStatus] = useState<'' | StrategyReviewPickStatus>('')
   const [offset, setOffset] = useState(0)
@@ -352,6 +374,13 @@ export function StrategyReviewPage() {
     queryFn: api.strategyReviewStrategies,
     staleTime: 30_000,
     refetchInterval: 60_000,
+  })
+  const supplement = useMutation({
+    mutationFn: api.strategyReviewRefresh,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: QK.strategyReviewStrategies })
+      void qc.invalidateQueries({ queryKey: ['strategy-review', 'picks'] })
+    },
   })
   const filters = {
     strategy_id: strategyId || undefined,
@@ -372,7 +401,12 @@ export function StrategyReviewPage() {
   const strategies = strategiesQuery.data?.strategies ?? []
   const orderedStrategies = useMemo(() => {
     const read = STRATEGY_SORT[strategySort.key]
-    return [...strategies].sort((left, right) => {
+    const search = strategySearch.trim().toLocaleLowerCase()
+    return strategies.filter(row => {
+      const modeMatches = !reviewMode || (row.review_mode ?? 'trade') === reviewMode
+      const searchMatches = !search || `${row.name} ${row.strategy_id}`.toLocaleLowerCase().includes(search)
+      return modeMatches && searchMatches
+    }).sort((left, right) => {
       const a = read(left)
       const b = read(right)
       if (a == null) return b == null ? 0 : 1
@@ -380,7 +414,7 @@ export function StrategyReviewPage() {
       const order = typeof a === 'number' && typeof b === 'number' ? a - b : NAME_ORDER.compare(String(a), String(b))
       return strategySort.direction === 'asc' ? order : -order
     })
-  }, [strategies, strategySort])
+  }, [strategies, strategySort, strategySearch, reviewMode])
   const picks = picksQuery.data?.items ?? []
   const total = picksQuery.data?.total ?? 0
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -391,11 +425,13 @@ export function StrategyReviewPage() {
       pending: acc.pending + item.pending,
       observing: acc.observing + item.observing,
       closed: acc.closed + item.closed,
+      observations: acc.observations + (item.observation_count ?? 0),
+      reconstructed: acc.reconstructed + (item.reconstructed_count ?? 0),
       settled: acc.settled + settled,
       wins: acc.wins + item.wins,
       avgReturnTotal: acc.avgReturnTotal + (item.avg_return ?? 0) * settled,
     }
-  }, { pending: 0, observing: 0, closed: 0, settled: 0, wins: 0, avgReturnTotal: 0 }), [strategies])
+  }, { pending: 0, observing: 0, observations: 0, reconstructed: 0, closed: 0, settled: 0, wins: 0, avgReturnTotal: 0 }), [strategies])
   const overallWinRate = summary.settled > 0 ? summary.wins / summary.settled : null
   const overallAvgReturn = summary.settled > 0 ? summary.avgReturnTotal / summary.settled : null
   const refresh = () => { void Promise.all([strategiesQuery.refetch(), picksQuery.refetch()]) }
@@ -415,6 +451,17 @@ export function StrategyReviewPage() {
         title="策略复盘"
         subtitle="每日策略信号 · 次日入场 · 多交易日止盈止损跟踪"
         right={(
+          <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => supplement.mutate()}
+            disabled={supplement.isPending || strategiesQuery.data?.collecting}
+            title="补录最近已确认的交易日和从上次记录后遗漏的日期"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-btn bg-accent px-3 py-1.5 text-[11px] text-white transition-colors hover:bg-accent/90 disabled:opacity-50"
+          >
+            <RefreshCw className={cn('h-3.5 w-3.5', supplement.isPending && 'animate-spin')} />
+            {supplement.isPending ? '已排队…' : '补录最近交易日'}
+          </button>
           <button
             type="button"
             onClick={refresh}
@@ -423,6 +470,7 @@ export function StrategyReviewPage() {
           >
             <RefreshCw className={cn('h-3.5 w-3.5', (strategiesQuery.isFetching || picksQuery.isFetching) && 'animate-spin')} />刷新
           </button>
+          </div>
         )}
       />
 
@@ -430,16 +478,28 @@ export function StrategyReviewPage() {
         <div className="mx-auto flex max-w-[1500px] flex-col gap-4">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-accent/20 bg-accent/5 px-3 py-2 text-[10px] leading-4 text-secondary">
             <Activity className="h-3.5 w-3.5 shrink-0 text-accent" />
-            收盘后归档信号，下一交易日开盘模拟入场并遵守 T+1。收益为单条记录的理论毛收益，胜率包含已结算且数据完整的持平记录。
-            {strategiesQuery.data?.as_of && <span className="ml-auto whitespace-nowrap text-muted">已跟踪至 {strategiesQuery.data.as_of}</span>}
+            已支持策略逐日复盘，收盘确认后按次日开盘与策略退出规则跟踪；观察型策略独立统计参考表现。
+            {strategiesQuery.data?.as_of && <span className="ml-auto whitespace-nowrap text-muted">已记录至 {strategiesQuery.data.as_of}</span>}
           </div>
+          {(strategiesQuery.data?.coverage || strategiesQuery.data?.target_date) && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border bg-surface px-3 py-2 text-[10px] text-secondary">
+            <span>最近交易日 {strategiesQuery.data?.target_date ?? '—'}</span>
+            {strategiesQuery.data?.coverage && <>
+              <span>完成 {strategiesQuery.data.coverage.completed}/{strategiesQuery.data.coverage.total}</span>
+              <span>失败 {strategiesQuery.data.coverage.failed}</span>
+              <span>等待 {strategiesQuery.data.coverage.waiting}</span>
+              <span>有选股 {strategiesQuery.data.coverage.with_picks}</span>
+            </>}
+            {strategiesQuery.data?.collecting && <span role="status" className="text-accent">正在补录</span>}
+          </div>}
           {strategiesQuery.data?.message && <p className="text-xs text-warning">{strategiesQuery.data.message}</p>}
+          {supplement.isError && <p role="alert" className="text-xs text-danger">补录失败：{supplement.error.message}</p>}
+          {supplement.isSuccess && <p role="status" className="text-xs text-accent">最近交易日已加入复盘队列，结果会自动刷新。</p>}
 
           <dl aria-label="策略复盘汇总" className="grid grid-cols-2 gap-px overflow-hidden rounded-btn border border-border bg-surface sm:grid-cols-4">
-            <SummaryMetric label="纳入复盘的策略" value={strategiesQuery.isPending ? '—' : String(strategies.filter(item => item.availability !== 'unsupported').length)} caption="包含已归档策略的历史记录" />
-            <SummaryMetric label="待入场 / 跟踪中" value={strategiesQuery.isPending ? '—' : String(summary.pending + summary.observing)} caption={`待入场 ${summary.pending} · 跟踪中 ${summary.observing}`} />
-            <SummaryMetric label="已结束记录" value={strategiesQuery.isPending ? '—' : String(summary.closed)} caption={`平均收益 ${fmtPct(overallAvgReturn)}`} />
-            <SummaryMetric label="整体胜率" value={strategiesQuery.isPending ? '—' : fmtPct(overallWinRate)} caption={`盈利 ${summary.wins} / 有效结算 ${summary.settled}`} valueClass={priceColorClass(overallWinRate)} />
+            <SummaryMetric label="当前策略总数" value={strategiesQuery.isPending ? '—' : String(strategies.filter(item => item.availability !== 'archived').length)} caption={`规则复盘 ${strategies.filter(item => (item.review_mode ?? 'trade') === 'trade' && item.availability !== 'archived').length} · 观察 ${strategies.filter(item => item.review_mode === 'observation').length}`} />
+            <SummaryMetric label="待入场 / 跟踪中" value={strategiesQuery.isPending ? '—' : String(summary.pending + summary.observing)} caption={`待入场 ${summary.pending} · 持有 ${summary.observing} · 观察 ${summary.observations}`} />
+            <SummaryMetric label="已结束记录" value={strategiesQuery.isPending ? '—' : String(summary.closed)} caption={`规则均值 ${fmtPct(overallAvgReturn)} · 历史补录 ${summary.reconstructed} 条（不计入胜率）`} />
+            <SummaryMetric label="整体胜率" value={strategiesQuery.isPending ? '—' : fmtPct(overallWinRate)} caption={`盈利 ${summary.wins} / 有效结算 ${summary.settled} · 观察 ${summary.observations}`} valueClass={priceColorClass(overallWinRate)} />
           </dl>
 
           <section className="rounded-card border border-border bg-surface p-3 sm:p-4" aria-labelledby="strategy-performance-title">
@@ -448,7 +508,19 @@ export function StrategyReviewPage() {
                 <h2 id="strategy-performance-title" className="text-sm font-semibold text-foreground">策略表现</h2>
                 <p className="mt-0.5 text-[10px] text-muted">点击表头排序，点击策略名筛选下方信号。</p>
               </div>
-              {strategyId && <button type="button" className="text-[10px] text-accent hover:underline" onClick={() => changeStrategy('')}>清除策略筛选</button>}
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="relative">
+                  <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                  <input aria-label="搜索所有复盘策略" placeholder="搜索策略名称或ID" value={strategySearch}
+                    onChange={event => setStrategySearch(event.target.value)}
+                    className="h-8 w-44 rounded-md border border-border bg-base pl-7 pr-2 text-[10px] text-secondary outline-none focus:border-accent/50" />
+                </label>
+                <select aria-label="复盘策略类型" value={reviewMode} onChange={event => setReviewMode(event.target.value as typeof reviewMode)}
+                  className="h-8 rounded-md border border-border bg-base px-2 text-[10px] text-secondary">
+                  <option value="">全部策略</option><option value="trade">实盘规则复盘</option><option value="observation">观察策略复盘</option>
+                </select>
+                {strategyId && <button type="button" className="text-[10px] text-accent hover:underline" onClick={() => changeStrategy('')}>清除策略筛选</button>}
+              </div>
             </div>
             {strategiesQuery.isPending ? (
               <div className="h-20 animate-pulse rounded-btn bg-elevated/50" role="status" aria-label="正在读取策略统计" />
@@ -462,12 +534,13 @@ export function StrategyReviewPage() {
                   <thead className="sticky top-0 z-10 bg-elevated text-[10px] text-muted"><tr>
                     {STRATEGY_COLUMNS.map(column => <SortHeader key={column.key} column={column} sort={strategySort}
                       onSort={(key, first) => setStrategySort(value => nextSort(value, key, first))} />)}
-                    <th scope="col" className="px-3 py-2.5 font-medium">说明</th>
+                    <th scope="col" className="px-3 py-2.5 font-medium">复盘说明</th>
                   </tr></thead>
                   <tbody>
                     {orderedStrategies.map(strategy => <StrategyPerformanceRow key={strategy.strategy_id} strategy={strategy}
                       selected={strategyId === strategy.strategy_id}
                       onSelect={() => changeStrategy(strategyId === strategy.strategy_id ? '' : strategy.strategy_id)} />)}
+                    {orderedStrategies.length === 0 && <tr><td colSpan={STRATEGY_COLUMNS.length + 1} className="px-3 py-6 text-center text-xs text-muted">当前筛选没有匹配策略</td></tr>}
                   </tbody>
                 </table>
               </div>
