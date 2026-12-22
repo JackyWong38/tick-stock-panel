@@ -2521,11 +2521,11 @@ async def sound_packs_upload(request: Request, file: UploadFile = File(...)) -> 
     stem = re.sub(r"[^\w\-.()\u4e00-\u9fff]", "_", Path(raw).stem).strip("._")[:40] or "pack"
     name = f"{stem}{suffix}"
 
-    data = await file.read()
+    data = await file.read(_SOUND_PACK_MAX_BYTES + 1)
     if len(data) > _SOUND_PACK_MAX_BYTES:
         raise HTTPException(
             status_code=400,
-            detail=f"文件超过 {_SOUND_PACK_MAX_BYTES // 1024 // 1024}MB 上限 (当前 {len(data) / 1024 / 1024:.1f}MB)",
+            detail=f"文件超过 {_SOUND_PACK_MAX_BYTES // 1024 // 1024}MB 上限",
         )
     if not data:
         raise HTTPException(status_code=400, detail="空文件")

@@ -4,10 +4,11 @@ from __future__ import annotations
 import logging
 from logging.handlers import RotatingFileHandler
 
+import httpx
 import pytest
 
-from app.logfile import attach_rotating_log
 from app.config import settings
+from app.logfile import attach_rotating_log
 
 
 @pytest.fixture()
@@ -82,6 +83,39 @@ def test_unwritable_data_dir_only_warns(tmp_path, monkeypatch, caplog, no_leaked
 
     assert "文件日志初始化失败" in caplog.text
     assert len(logging.getLogger().handlers) == before_count
+
+
+@pytest.mark.parametrize("filename", ["backend.log", "desktop.log"])
+async def test_http_client_secrets_not_logged(filename, data_dir, no_leaked_handlers, caplog):
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="httpx")
+    caplog.set_level(logging.DEBUG, logger="httpcore")
+    attach_rotating_log(filename, max_mb=10, backup_count=3)
+
+    url = "https://example.invalid/webhook/fake-private-path?key=fake-private-key"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    with httpx.Client(transport=transport) as client:
+        assert client.post(url).status_code == 200
+    async with httpx.AsyncClient(transport=transport) as client:
+        assert (await client.post(url)).status_code == 200
+    logging.getLogger("httpcore.http11").debug("fake-private-header")
+    logging.getLogger("httpx").warning("HTTP client warning")
+    logging.getLogger("app.logfile").info("application info")
+
+    file_log = (data_dir / "logs" / filename).read_text(encoding="utf-8")
+    for output in (file_log, caplog.text):
+        assert "fake-private" not in output
+        assert "HTTP client warning" in output
+        assert "application info" in output
+
+
+def test_http_logging_keeps_stricter_level(data_dir, no_leaked_handlers, caplog):
+    caplog.set_level(logging.ERROR, logger="httpx")
+    caplog.set_level(logging.CRITICAL, logger="httpcore")
+    attach_rotating_log("backend.log", max_mb=10, backup_count=3)
+
+    assert logging.getLogger("httpx").level == logging.ERROR
+    assert logging.getLogger("httpcore").level == logging.CRITICAL
 
 
 # ── Windows 占用韧性: 滚动降级与停用 (用户反馈终端被 WinError 32 刷屏) ──

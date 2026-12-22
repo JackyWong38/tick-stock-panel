@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import stat
 import zipfile
 from pathlib import Path
 
@@ -95,7 +97,9 @@ def src_env(tmp_path, monkeypatch):
     _write(root / "sound_packs" / "ding.mp3", b"ID3fakeaudio")
     _write(root / "user_data" / "alerts.jsonl", '{"msg": "m"}\n')
     _write(root / "user_data" / "assistant_sessions.json", '{"sessions": []}')
-    _write(root / "user_data" / "auth.json", json.dumps({"password_hash": "h", "sessions": {}}))
+    _write(root / "user_data" / "auth.json", json.dumps({
+        "password_hash": "ab" * 32, "password_salt": "cd" * 16, "sessions": {},
+    }))
     # 派生/临时数据, 任何情况下都不应进入备份
     _write(root / "user_data" / "strategy_cache.json", '{"derived": 1}')
     _write(root / "user_data" / "task_registry.json", '{"tasks": []}')
@@ -104,10 +108,13 @@ def src_env(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _reset_store_caches(monkeypatch):
-    """preferences/secrets 是 mtime 签名缓存, 换 data_dir 前后都要清, 防串台。"""
+    """换 data_dir 前后清理各 store 的运行时缓存, 防串台。"""
     from app.config import settings
     from app.data_providers.custom import loader
-    from app.services import preferences
+    from app.services import auth, preferences
+
+    monkeypatch.setattr(auth, "_sessions", {})
+    monkeypatch.setattr(auth, "_configured_cache", None)
 
     # 导出生效配置时不能读到开发机的凭据或已加载插件。
     for field, info in type(settings).model_fields.items():
@@ -467,7 +474,9 @@ def test_reject_invalid_archives(src_env):
             if not isinstance(manifest, bytes):
                 manifest = json.dumps(manifest)
             zf.writestr("manifest.json", manifest)
-            zf.writestr(filename, content)
+            info = zipfile.ZipInfo(filename)
+            info.filename = filename  # 构造原始非法路径, 避免 Windows 写入时自动转换反斜杠。
+            zf.writestr(info, content)
         return out.getvalue()
 
     good_manifest = {
@@ -478,6 +487,10 @@ def test_reject_invalid_archives(src_env):
         config_backup.inspect_archive(_zip_with_manifest("../evil.py", "x", good_manifest))
     with pytest.raises(config_backup.ConfigBackupError, match="路径"):
         config_backup.inspect_archive(_zip_with_manifest("..\\evil.py", "x", good_manifest))
+    with pytest.raises(config_backup.ConfigBackupError, match="路径"):
+        config_backup.inspect_archive(_zip_with_manifest("user_data\\monitor_rules\\rule.json", "{}", good_manifest))
+    with pytest.raises(config_backup.ConfigBackupError, match="路径"):
+        config_backup.inspect_archive(_zip_with_manifest("user_data/monitor_rules/rule.json\x00ignored", "{}", good_manifest))
     with pytest.raises(config_backup.ConfigBackupError, match="路径"):
         config_backup.inspect_archive(_zip_with_manifest("/etc/passwd", "x", good_manifest))
     with pytest.raises(config_backup.ConfigBackupError, match="版本"):
@@ -496,6 +509,33 @@ def test_reject_invalid_archives(src_env):
             b"x" * (config_backup.MAX_FILE_BYTES + 1),
             good_manifest,
         ))
+
+
+@pytest.mark.parametrize("limit, extra_entry", [("MAX_FILE_BYTES", False), ("MAX_TOTAL_BYTES", True)])
+def test_archive_includes_manifest_in_size_limits(src_env, monkeypatch, limit, extra_entry):
+    manifest = json.dumps({"format": config_backup.BACKUP_FORMAT, "version": 1})
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        zf.writestr("manifest.json", manifest)
+        if extra_entry:
+            zf.writestr("user_data/monitor_rules/new.json", "{}")
+    monkeypatch.setattr(config_backup, limit, len(manifest) - 1 if not extra_entry else len(manifest))
+    with pytest.raises(config_backup.ConfigBackupError, match="上限"):
+        config_backup.inspect_archive(out.getvalue())
+
+
+@pytest.mark.parametrize("name", ["manifest.json", "user_data/monitor_rules/new.json"])
+def test_archive_rejects_duplicate_members(src_env, name):
+    manifest = json.dumps({"format": config_backup.BACKUP_FORMAT, "version": 1})
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        zf.writestr("manifest.json", manifest)
+        if name != "manifest.json":
+            zf.writestr(name, "{}")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            zf.writestr(name, manifest if name == "manifest.json" else '{"id": "different"}')
+    with pytest.raises(config_backup.ConfigBackupError, match="重复"):
+        config_backup.inspect_archive(out.getvalue())
 
 
 def test_inspect_counts_out_of_scope_entries(src_env):
@@ -572,6 +612,85 @@ def test_apply_conflict_default_skip_and_overwrite(src_env):
     strategies2 = next(c for c in result2["categories"] if c["key"] == "strategies")
     assert strategies2["imported"] == 3
     assert local.read_text(encoding="utf-8") == SAFE_STRATEGY
+
+
+def test_apply_preserves_text_bytes_from_crlf_archive(src_env, tmp_path_factory, monkeypatch):
+    sources = {
+        "strategies/custom/custom_demo.py": SAFE_STRATEGY.replace("\n", "\r\n").encode(),
+        "user_data/alerts.jsonl": '{"消息": "测试"}\r\n{"seq": 2}\r\n'.encode(),
+        "data_sources/my_src.yaml": b"name: my_src\r\nbase_url: https://x\r\n",
+        "ext_pages/mypage/bundle.js": b"export default function P() {\r\n  return null;\r\n}\r\n",
+    }
+    for name, payload in sources.items():
+        _write(src_env / name, payload)
+    archive, _ = config_backup.build_backup(categories={"strategies", "history", "data_sources", "ext_pages"})
+    root = _fresh_env(tmp_path_factory, monkeypatch)
+    result = config_backup.apply_archive(archive)
+    assert all(not c["failed"] for c in result["categories"])
+    for name, payload in sources.items():
+        assert (root / name).read_bytes() == payload
+
+
+def test_invalid_utf8_text_payload_does_not_overwrite(tmp_path):
+    target = _write(tmp_path / "bundle.js", b"previous")
+    with pytest.raises(UnicodeDecodeError):
+        config_backup._write_payload(target, b"\xff")
+    assert target.read_bytes() == b"previous"
+
+
+def test_auth_backup_restore_replaces_local_credentials_and_sessions(src_env, tmp_path_factory, monkeypatch):
+    from app.services import auth
+
+    auth.set_password("source-password")
+    backed_up_token = auth.verify_and_create_session("source-password")
+    assert backed_up_token
+    archive, _ = config_backup.build_backup(categories={"auth"})
+    root = _fresh_env(tmp_path_factory, monkeypatch)
+    auth.set_password("local-password")
+    local_token = auth.verify_and_create_session("local-password")
+    assert local_token
+    path = root / "user_data/auth.json"
+    before = path.read_bytes()
+
+    assert config_backup.apply_archive(archive, categories=set())["skipped_unselected"] == 1
+    skipped = config_backup.apply_archive(archive)["categories"][0]
+    assert skipped["skipped_conflict"] == 1
+    assert path.read_bytes() == before
+    assert auth.is_valid_session(local_token)
+
+    result = config_backup.apply_archive(archive, allow_overwrite=True)["categories"][0]
+    assert result["imported"] == 1 and not result["failed"]
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert auth.is_configured()
+    assert not auth.is_valid_session(local_token)
+    assert auth.is_valid_session(backed_up_token)
+    assert auth.verify_and_create_session("local-password") is None
+    assert auth.verify_and_create_session("source-password")
+
+
+def test_apply_invalid_auth_backup_preserves_credentials_and_imports_other_entries(src_env):
+    from app.services import auth
+
+    auth.set_password("local-password")
+    local_token = auth.verify_and_create_session("local-password")
+    assert local_token
+    path = src_env / "user_data/auth.json"
+    before = path.read_bytes()
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({
+            "format": config_backup.BACKUP_FORMAT, "version": config_backup.BACKUP_VERSION,
+        }))
+        zf.writestr("user_data/auth.json", '{"password_hash": "fake-invalid-hash"}')
+        zf.writestr("analysis_menus/new.json", '{"id": "new"}')
+    result = config_backup.apply_archive(out.getvalue(), allow_overwrite=True)
+    by_key = {c["key"]: c for c in result["categories"]}
+    assert by_key["auth"]["imported"] == 0 and by_key["auth"]["failed"]
+    assert "fake-invalid-hash" not in by_key["auth"]["failed"][0]["error"]
+    assert by_key["analysis_menus"]["imported"] == 1
+    assert path.read_bytes() == before
+    assert auth.is_valid_session(local_token)
 
 
 def test_apply_preferences_merges_not_replaces(src_env):

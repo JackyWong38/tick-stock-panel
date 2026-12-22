@@ -330,10 +330,19 @@ def test_plain_zip_can_supply_dependencies_for_separately_uploaded_strategy(env,
     assert result["imported"] == 3
 
 
-@pytest.mark.parametrize("name", ["../策略.py", "/策略.py", "包/../策略.py", "包\\策略.py"])
+@pytest.mark.parametrize("name", ["../策略.py", "/策略.py", "包/../策略.py", "包\\策略.py", "策略.py\x00ignored"])
 def test_plain_zip_rejects_unsafe_paths(env, name):
+    # ZipInfo normalizes backslashes on Windows; encode the intended raw member name.
+    info = zipfile.ZipInfo(name)
+    info.filename = name
+    with io.BytesIO() as buffer:
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr(info, strategy("custom_a"))
+        blob = buffer.getvalue()
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        assert archive.infolist()[0].orig_filename == name
     with pytest.raises(resource_bundle.ResourceBundleError, match=r"路径|条目"):
-        inspect(loose_zip({name: strategy("custom_a").encode()}))
+        inspect(blob)
 
 
 def test_plain_zip_rejects_duplicate_entries(env):

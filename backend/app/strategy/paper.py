@@ -658,12 +658,13 @@ def create_order(
             "trade_reason": deepcopy(trade_reason) if trade_reason is not None else {
                 "code": "manual_order", "label": "手动下单",
             } if source == "manual" else None,
-            "execution_constraints": deepcopy(execution_constraints) if execution_constraints is not None else None,
             "execution_date": None,
             "execution_at": None,
             "execution_time_kind": "unknown",
             "execution_time_is_representative": False,
         }
+        if execution_constraints is not None:
+            order["execution_constraints"] = deepcopy(execution_constraints)
         save_order(data_dir, order, account_id)
         return order, None
 

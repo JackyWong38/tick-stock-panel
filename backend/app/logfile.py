@@ -97,6 +97,12 @@ def attach_rotating_log(filename: str, *, max_mb: int, backup_count: int) -> Non
     任何失败只 warning 不抛 —— 日志落盘永远不阻断启动
     (对齐 main.py / desktop.py 两处调用点原有的容错语义)。
     """
+    # HTTP client INFO/DEBUG records may contain complete webhook URLs and headers.
+    # Set the levels even when the file handler cannot be attached.
+    for name in ("httpx", "httpcore"):
+        http_logger = logging.getLogger(name)
+        http_logger.setLevel(max(http_logger.getEffectiveLevel(), logging.WARNING))
+
     try:
         from app.config import settings
 

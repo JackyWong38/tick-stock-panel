@@ -26,8 +26,6 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from app.services.fs_utils import atomic_write_text
-
 logger = logging.getLogger(__name__)
 
 BACKUP_FORMAT = "tick-config-backup"
@@ -438,11 +436,26 @@ def _parse_archive(data: bytes) -> _ParsedArchive:
     except zipfile.BadZipFile as e:
         raise ConfigBackupError("不是有效的 ZIP 备份文件") from e
     with zf:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
+        infos = zf.infolist()
         if len(infos) > MAX_ENTRIES:
             raise ConfigBackupError(f"备份条目数超过上限 ({len(infos)} > {MAX_ENTRIES})")
+        total = 0
+        seen: set[str] = set()
+        for info in infos:
+            if info.orig_filename != info.filename:
+                raise ConfigBackupError(f"非法条目路径: {info.orig_filename!r}")
+            if info.filename in seen:
+                raise ConfigBackupError(f"备份包含重复条目: {info.filename}")
+            seen.add(info.filename)
+            total += info.file_size
+            if total > MAX_TOTAL_BYTES:
+                raise ConfigBackupError(f"备份解压总量超过 {MAX_TOTAL_BYTES // 1024 // 1024}MB 上限")
+            if info.file_size > MAX_FILE_BYTES:
+                raise ConfigBackupError(f"条目 {info.filename} 超过单文件 {MAX_FILE_BYTES // 1024 // 1024}MB 上限")
+            if not info.is_dir() and _safe_rel(info.filename).as_posix() != info.filename:
+                raise ConfigBackupError(f"非法条目路径: {info.filename!r}")
         try:
-            manifest = json.loads(zf.read("manifest.json"))
+            manifest = json.loads(_read_entry(zf, "manifest.json"))
         except KeyError as e:
             raise ConfigBackupError("备份缺少 manifest.json") from e
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -456,16 +469,10 @@ def _parse_archive(data: bytes) -> _ParsedArchive:
         data_dir = _data_dir()
         entries: list[_Entry] = []
         out_of_scope: list[str] = []
-        total = 0
         for info in infos:
-            if info.filename == "manifest.json":
+            if info.is_dir() or info.filename == "manifest.json":
                 continue
-            total += info.file_size
-            if total > MAX_TOTAL_BYTES:
-                raise ConfigBackupError(f"备份解压总量超过 {MAX_TOTAL_BYTES // 1024 // 1024}MB 上限")
-            if info.file_size > MAX_FILE_BYTES:
-                raise ConfigBackupError(f"条目 {info.filename} 超过单文件 {MAX_FILE_BYTES // 1024 // 1024}MB 上限")
-            rel = _safe_rel(info.filename)
+            rel = PurePosixPath(info.filename)
             cls = _classify(rel, data_dir)
             if cls is None:
                 out_of_scope.append(info.filename)
@@ -626,16 +633,15 @@ def _write_bytes_atomic(target: Path, payload: bytes) -> None:
     replace_with_retry(tmp, target)
 
 
-# 文本类后缀走 atomic_write_text; 其余 (parquet/音频等二进制) 走字节原子写。
+# 文本类先校验 UTF-8，再保留归档字节，避免 Windows 换行转换改变原始内容。
 _TEXT_SUFFIXES = frozenset({".py", ".json", ".jsonl", ".yaml", ".yml", ".js"})
 
 
 def _write_payload(target: Path, payload: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.suffix.lower() in _TEXT_SUFFIXES:
-        atomic_write_text(target, payload.decode("utf-8"))
-    else:
-        _write_bytes_atomic(target, payload)
+        payload.decode("utf-8")
+    _write_bytes_atomic(target, payload)
 
 
 def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Iterable[str] | None = None) -> dict[str, Any]:
@@ -744,13 +750,18 @@ def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Ite
 
     for entry, payload in plain_entries:
         try:
-            _validate_payload(entry, payload)
-            if entry.category == "strategy_pool":
-                from app.services import strategy_pool
+            if entry.category == "auth":
+                from app.services import auth as auth_store
 
-                strategy_pool.restore_snapshot(json.loads(payload), allow_overwrite=allow_overwrite)
+                auth_store.restore_from_backup(_validate_json_object(payload, what="访问凭证 "))
             else:
-                _write_payload(entry.target, payload)
+                _validate_payload(entry, payload)
+                if entry.category == "strategy_pool":
+                    from app.services import strategy_pool
+
+                    strategy_pool.restore_snapshot(json.loads(payload), allow_overwrite=allow_overwrite)
+                else:
+                    _write_payload(entry.target, payload)
         except (ConfigBackupError, ValueError, OSError, UnicodeDecodeError) as e:
             _result(entry.category)["failed"].append({"file": entry.name, "error": str(e)})
             continue
@@ -761,12 +772,6 @@ def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Ite
         # 导入完成即知道定义能不能算, 不用等回测报错才发现。
         if entry.category in ("custom_signals", "custom_factors"):
             _result(entry.category).setdefault("smoke", []).append(_smoke_entry(entry, payload))
-
-    # auth.json 是外部写入的凭证文件, 进程内密码/会话缓存需要重读。
-    if results.get("auth", {}).get("imported"):
-        from app.services import auth as auth_store
-
-        auth_store.invalidate_runtime_caches()
 
     # 偏好/密钥最后落: merge 语义 (备份键覆盖本地同名键, 本地新增键保留),
     # 走各 store 的 save (自带锁、0600 与缓存失效)。

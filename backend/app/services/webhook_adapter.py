@@ -95,6 +95,13 @@ def _truncate_to_bytes(text: str, max_bytes: int, suffix: str = "…") -> str:
 _FEISHU_MAX_ATTEMPTS = 3
 
 
+def _safe_business_code(code: object) -> int | str:
+    """Only log bounded integer codes from untrusted webhook responses."""
+    if type(code) is int and -(2**31) <= code < 2**31:
+        return code
+    return "unknown"
+
+
 def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int = _FEISHU_MAX_ATTEMPTS) -> bool:
     """发送飞书 webhook 请求并判定成败 (供 text / card 共用)。
 
@@ -130,16 +137,16 @@ def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int
                     if code == 0:
                         return True
                     # 业务失败(签名错/格式错等): 重试无益, 直接失败
-                    logger.warning("飞书推送业务失败(不重试): %s", data)
+                    logger.warning("飞书推送业务失败(不重试): code=%s", _safe_business_code(code))
                     return False
                 return True  # 200 且 JSON 非 dict, 视为成功
             # 4xx 客户端错误(URL 失效等): 不重试; 5xx: 落入重试
-            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            last_err = f"HTTP {resp.status_code}"
             if resp.status_code < 500:
                 logger.warning("飞书推送失败(不重试, 客户端错误): %s", last_err)
                 return False
         except Exception as e:  # noqa: BLE001 — 网络/超时, 可重试
-            last_err = str(e)
+            last_err = type(e).__name__
 
         if attempt < max_attempts:
             time.sleep(min(2 ** (attempt - 1), 3))  # 退避: 1s, 2s
@@ -283,14 +290,14 @@ def _post_wecom(webhook_url: str, payload: dict) -> bool:
                     # errcode=0 表示成功; 45009=频率限制, 其它非零=业务失败
                     if data.get("errcode") == 0:
                         return True
-                    logger.warning("企业微信推送业务失败: %s", data)
+                    logger.warning("企业微信推送业务失败: code=%s", _safe_business_code(data.get("errcode")))
                     return False
             except ValueError:
                 return True
-        logger.warning("企业微信推送 HTTP %s: %s", resp.status_code, resp.text[:200])
+        logger.warning("企业微信推送 HTTP %s", resp.status_code)
         return False
     except Exception as e:  # noqa: BLE001
-        logger.warning("企业微信 Webhook 推送失败: %s", e)
+        logger.warning("企业微信 Webhook 推送失败: %s", type(e).__name__)
         return False
 
 
@@ -408,12 +415,12 @@ def send_custom(
             )
             if 200 <= response.status_code < 300:
                 return True
-            last_err = f"HTTP {response.status_code}: {response.text[:200]}"
+            last_err = f"HTTP {response.status_code}"
             if response.status_code < 500:
                 logger.warning("第三方 Webhook 推送失败(不重试): %s", last_err)
                 return False
-        except Exception as exc:  # Network failures are retryable and must not escape.
-            last_err = str(exc)
+        except Exception as exc:  # noqa: BLE001 — Network failures are retryable and must not escape.
+            last_err = type(exc).__name__
         if attempt < max_attempts:
             time.sleep(min(2 ** (attempt - 1), 3))
 

@@ -246,15 +246,14 @@ def change_password(req: ChangePasswordIn, request: Request) -> dict:
     ip = _client_ip(request)
     _check_login_rate_limit(ip)
 
-    # 验证旧密码
-    new_token = auth.verify_and_create_session(req.old_password)
-    if not new_token:
+    # 服务层在提交前再次确认会话和旧凭证，防止覆盖并发的改密/恢复。
+    result = auth.change_password(token, req.old_password, req.new_password)
+    if result == "invalid_session":
+        raise HTTPException(status_code=401, detail="请先登录")
+    if result == "not_configured":
+        raise HTTPException(status_code=409, detail="尚未设置访问密码")
+    if result == "invalid_password":
         _record_login_fail(ip)
         raise HTTPException(status_code=401, detail="旧密码错误")
-    # 临时 token 用完即弃
-    auth.revoke_session(new_token)
     _clear_login_fails(ip)
-
-    # 改密码(set_password 会清空所有会话)
-    auth.set_password(req.new_password)
     return {"ok": True, "message": "密码已修改, 请重新登录"}

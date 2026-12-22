@@ -49,7 +49,7 @@ def export_backup(categories: str = "") -> Response:
 
 
 async def _read_upload(file: UploadFile) -> bytes:
-    data = await file.read()
+    data = await file.read(config_backup.MAX_ARCHIVE_BYTES + 1)
     if not data:
         raise HTTPException(status_code=400, detail="空文件")
     if len(data) > config_backup.MAX_ARCHIVE_BYTES:

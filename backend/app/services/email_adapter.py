@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import smtplib
+import ssl
 import time
 from contextlib import suppress
 from email.message import EmailMessage
@@ -75,12 +76,12 @@ def send_email(
         smtp = None
         try:
             if security == "ssl":
-                smtp = smtplib.SMTP_SSL(host, port, timeout=10)
+                smtp = smtplib.SMTP_SSL(host, port, timeout=10, context=ssl.create_default_context())
             else:
                 smtp = smtplib.SMTP(host, port, timeout=10)
                 if security == "starttls":
                     smtp.ehlo()
-                    smtp.starttls()
+                    smtp.starttls(context=ssl.create_default_context())
                     smtp.ehlo()
             if username:
                 smtp.login(username, password)
@@ -92,8 +93,9 @@ def send_email(
                 with suppress(Exception):
                     smtp.close()
             return True
-        except Exception as exc:  # SMTP/network errors must not escape
-            last_err = str(exc)
+        except Exception as exc:  # noqa: BLE001 - SMTP/network errors must not escape
+            # SMTP responses can echo credentials, addresses, or message content.
+            last_err = type(exc).__name__
             if smtp is not None:
                 with suppress(Exception):
                     smtp.close()

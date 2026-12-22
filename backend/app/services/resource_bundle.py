@@ -544,7 +544,11 @@ def _metadata(name: str, payload: bytes) -> dict:
 
 
 def _zip_entries(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
-    entries = [info for info in archive.infolist() if not info.is_dir()]
+    infos = archive.infolist()
+    for info in infos:
+        if info.orig_filename != info.filename:
+            raise StrategyBundleError(f"非法条目路径: {info.orig_filename!r}")
+    entries = [info for info in infos if not info.is_dir()]
     if len(entries) > config_backup.MAX_ENTRIES:
         raise StrategyBundleError("资源包条目数超过上限")
     seen = set()

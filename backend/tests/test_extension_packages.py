@@ -48,7 +48,11 @@ def startup(context):
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
         for name, payload in files.items():
-            archive.writestr(name, payload)
+            # Windows ZipInfo normalizes backslashes during construction. Keep
+            # the requested raw member name so the reader sees malformed paths.
+            info = zipfile.ZipInfo(name)
+            info.filename = name
+            archive.writestr(info, payload)
     return data.getvalue()
 
 
@@ -154,11 +158,14 @@ def test_digest_revision_version_and_compatibility_guards(tmp_path):
 
 @pytest.mark.parametrize("name", ["../escape.py", "/tmp/evil.py", "a\\evil.py", "a/../x.py", "CON.py", "x.dll", "backend/extension.py/child.py"])
 def test_invalid_archive_paths_and_payloads_are_rejected(tmp_path, name):
+    data = bundle(extra={name: "pass"})
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert name in {info.orig_filename for info in archive.infolist()}
     with pytest.raises(ValueError):
-        ExtensionPackageStore(tmp_path).inspect(bundle(extra={name: "pass"}))
+        ExtensionPackageStore(tmp_path).inspect(data)
 
 
-def test_symlink_and_corrupt_state_cannot_escape_or_block_other_packages(tmp_path):
+def test_archive_symlink_and_corrupt_state_cannot_block_other_packages(tmp_path):
     store = ExtensionPackageStore(tmp_path)
     data = io.BytesIO(bundle())
     with zipfile.ZipFile(data, "a") as archive:
@@ -174,9 +181,19 @@ def test_symlink_and_corrupt_state_cannot_escape_or_block_other_packages(tmp_pat
     app, client = boot(tmp_path)
     assert client.get("/api/extensions/demo.research/status").status_code == 200
     assert len(store.list_installed(app.state.managed_extension_versions)) == 2
+
+
+def test_directory_symlink_cannot_escape_package_root(tmp_path):
+    store = ExtensionPackageStore(tmp_path)
+    store.root.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    (store.root / "evil.extension").symlink_to(outside, target_is_directory=True)
+    try:
+        (store.root / "evil.extension").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows does not grant the privilege to create symbolic links")
     with pytest.raises(ValueError):
         store.manage("evil.extension", "remove")
     assert outside.exists()
@@ -286,6 +303,10 @@ def test_full_app_registers_managed_packages_before_quote_service_starts(tmp_pat
     script = """
 from fastapi.testclient import TestClient
 from app.main import app, QuoteService
+from app.services import market_events
+# This test exercises extension startup, not external news requests. Isolate the
+# immediate scheduler run so an unavailable vendor cannot delay process exit.
+market_events.scheduled_sync = lambda _data_dir: None
 original = QuoteService.boot_check
 def check_ready(self):
     assert app.state.extension_registry.frozen

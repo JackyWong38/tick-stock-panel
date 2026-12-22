@@ -1106,7 +1106,9 @@ def export_strategy_bundle(strategy_id: str, request: Request):
 @router.post("/bundle/inspect")
 async def inspect_strategy_bundle(file: UploadFile = _BUNDLE_FILE):
     """导入预览: 条目清单 (create/conflict) + 缺失依赖预警, 不落盘。"""
-    data = await file.read()
+    from app.services.config_backup import MAX_ARCHIVE_BYTES
+
+    data = await file.read(MAX_ARCHIVE_BYTES + 1)
     try:
         return await run_in_threadpool(_bundle_service().inspect_bundle, data)
     except _bundle_service().StrategyBundleError as e:
@@ -1118,7 +1120,9 @@ async def apply_strategy_bundle(
     request: Request, file: UploadFile = _BUNDLE_FILE, allow_overwrite: bool = Form(False)
 ):
     """导入策略包: 复用配置备份的校验/写盘/导入即冒烟/热重载管线。"""
-    data = await file.read()
+    from app.services.config_backup import MAX_ARCHIVE_BYTES
+
+    data = await file.read(MAX_ARCHIVE_BYTES + 1)
     return await run_in_threadpool(_apply_strategy_bundle, request, data, allow_overwrite)
 
 
