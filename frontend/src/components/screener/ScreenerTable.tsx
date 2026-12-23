@@ -356,12 +356,13 @@ export function ScreenerTable({
       }
       case 'score': {
         const numCls = 'px-3 py-2 text-right num tabular-nums'
+        const coldScore = typeof r.lg_score === 'number' && Number.isFinite(r.lg_score)
         const showSizingScore = activeStrategy && 'sizing_score' in r && r.sizing_score !== r.score
         return (
           <td key={col.id} className={numCls}>
             {r.score != null ? (
               <span className={r.score >= 70 ? 'text-accent font-medium' : r.score >= 50 ? 'text-amber-400' : 'text-secondary'}>
-                {Number(r.score).toFixed(1)}
+                {coldScore ? Number(r.lg_score).toFixed(6) : Number(r.score).toFixed(1)}
               </span>
             ) : (
               <span className="text-muted">—</span>

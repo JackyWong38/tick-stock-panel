@@ -568,6 +568,12 @@ class ReviewService:
         result = self.engine.run(sid, context, params=params, overrides=overrides)
         if result.as_of != day:
             raise ValueError("策略结果与复盘交易日不一致")
+        from app.strategy.lengong_inputs import LENGONG_UNAVAILABLE_PREFIX, STRATEGY_ID as LENGONG_ID
+
+        if sid == LENGONG_ID:
+            missing = next((note for note in result.warnings if note.startswith(LENGONG_UNAVAILABLE_PREFIX)), None)
+            if missing:
+                raise ValueError(missing)
         if (
             timeframe == "1m"
             and screener_work.source_version(self.repo, "stock", "1m", day) != minute_version

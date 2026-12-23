@@ -682,6 +682,12 @@ class ScreenerService:
             history = self._load_enriched_history(as_of, history_bars)
         observations, notes = {}, {}
         has_book_matrix_features = False
+        from app.strategy.lengong_inputs import STRATEGY_ID as LENGONG_ID, prepare_lengong_observations
+
+        if self.asset_type == "stock" and LENGONG_ID in strategy_ids:
+            observations[LENGONG_ID], notes[LENGONG_ID] = prepare_lengong_observations(
+                self.repo.store.data_dir, current, as_of,
+            )
         if self.asset_type == "stock" and current is not None and not current.is_empty():
             if scan_inputs.PRICE_HOURLY in strategy_ids:
                 features = scan_inputs.hourly_features(self.repo, current, as_of)
@@ -690,9 +696,10 @@ class ScreenerService:
                     notes[scan_inputs.PRICE_HOURLY] = ["目标日暂无完整 60 分钟 K 线，尚不能确认多周期突破"]
             flow_ids = scan_inputs.ORDER_FLOW_IDS.intersection(strategy_ids)
             if flow_ids:
-                observations, flow_notes = scan_inputs.order_flow_observations(
+                flow_observations, flow_notes = scan_inputs.order_flow_observations(
                     self.repo, as_of, current, history, flow_ids,
                 )
+                observations.update(flow_observations)
                 notes.update(flow_notes)
             if sentiment_ids and history is not None:
                 features, themes_ready = scan_inputs.daily_sentiment_features(self.repo, current, history, as_of)

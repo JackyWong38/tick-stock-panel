@@ -38,7 +38,14 @@ def source_version(repo, asset_type: str, timeframe: str, as_of: date) -> object
     if timeframe == "1d":
         getter = getattr(repo, "get_enriched_generation_snapshot", None)
         if callable(getter):
-            return getter(asset_type).through(as_of)
+            version = getter(asset_type).through(as_of)
+            if asset_type == "stock":
+                from app.strategy.lengong_inputs import source_fingerprint
+
+                fingerprint = source_fingerprint(Path(repo.store.data_dir), as_of)
+                if fingerprint is not None:
+                    return (version, fingerprint)
+            return version
     folder = {"stock": "kline_minute", "etf": "kline_etf_minute", "index": "kline_index_minute"}[asset_type]
     partition = Path(repo.store.data_dir) / folder / f"date={as_of}"
     return tuple((p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in sorted(partition.glob("*.parquet")))
